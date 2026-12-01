@@ -56,10 +56,26 @@ pub struct Page {
     pub poll_gate: Arc<tokio::sync::Mutex<()>>,
     pub revision: u64,
     pub remote: Option<Arc<Mutex<Remote>>>,
+    #[cfg(target_os = "macos")]
+    load_error: Arc<Mutex<Option<&'static str>>>,
+    #[cfg(target_os = "macos")]
+    load_notice: Arc<Mutex<Option<&'static str>>>,
 }
 impl Page {
+    fn load_error(&self) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        { *self.load_error.lock().unwrap() }
+        #[cfg(not(target_os = "macos"))]
+        { None }
+    }
+    fn load_notice(&self) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        { *self.load_notice.lock().unwrap() }
+        #[cfg(not(target_os = "macos"))]
+        { None }
+    }
     pub fn public(&self) -> Value {
-        json!({"id":self.id,"sessionId":self.session,"mode":self.mode,"url":self.url,"title":self.title,"picked":self.picked,"picking":self.picking,"revision":self.revision})
+        json!({"id":self.id,"sessionId":self.session,"mode":self.mode,"url":self.url,"title":self.title,"picked":self.picked,"picking":self.picking,"revision":self.revision,"loadError":self.load_error(),"loadNotice":self.load_notice()})
     }
 }
 #[derive(Default)]
@@ -70,10 +86,14 @@ pub struct BrowserState {
     visible: Option<String>,
     traces: HashMap<String, TraceHistory>,
     trace_order: VecDeque<String>,
+    #[cfg(target_os = "macos")]
+    popup_opening: HashMap<String, usize>,
 }
 const TRACE_CACHE_SESSIONS: usize = 16;
 const TRACE_IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const TRACE_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+#[cfg(all(target_os = "macos", feature = "desktop-tests", debug_assertions))]
+static TEST_POPUP_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct OpenReservation(Arc<Core>);
 impl OpenReservation {
@@ -248,6 +268,82 @@ fn get(core: &Core, args: &Value) -> Result<Page> {
 fn changed(core: &Core, p: &Page) {
     core.emit("browser", p.public());
 }
+
+#[cfg(target_os = "macos")]
+fn popup_target(address: &url::Url) -> bool {
+    matches!(address.scheme(), "http" | "https") && address.username().is_empty() && address.password().is_none()
+}
+
+#[cfg(target_os = "macos")]
+fn queue_popup(core: Arc<Core>, opener: String, address: url::Url, pending: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    if pending.swap(true, Ordering::SeqCst) { return; }
+    struct Pending(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Pending { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
+    struct Reservation { core: Arc<Core>, session: String }
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            let mut browser = self.core.browsers.lock().unwrap();
+            if let Some(count) = browser.popup_opening.get_mut(&self.session) {
+                *count -= 1;
+                if *count == 0 { browser.popup_opening.remove(&self.session); }
+            }
+            self.core.browser_opening.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let task: std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>> = Box::pin(async move {
+        let _pending = Pending(pending);
+        let admitted = (|| -> Result<(String, Reservation)> {
+            let _operation = core.operations.lock().unwrap();
+            let mut browser = core.browsers.lock().unwrap();
+            let parent = browser.pages.get(&opener).context("Tarayıcı sekmesi kapandı")?;
+            let session = parent.session.clone();
+            // Automatic new-window requests cannot create an unbounded set of tabs.
+            // Count registered pages and reservations from every opener of this session.
+            if browser.pages.len() + browser.popup_opening.values().sum::<usize>() >= 64
+                || browser.pages.values().filter(|p|p.session == session).count()
+                    + browser.popup_opening.get(&session).copied().unwrap_or(0) >= 16 {
+                bail!("Yeni sekme açılamadı. Birkaç sekmeyi kapatıp yeniden dene.");
+            }
+            *browser.popup_opening.entry(session.clone()).or_default() += 1;
+            core.browser_opening.fetch_add(1, Ordering::SeqCst);
+            Ok((session.clone(), Reservation { core: core.clone(), session }))
+        })();
+        let result = async {
+            let (sid, _reservation) = admitted?;
+            #[cfg(all(feature = "desktop-tests", debug_assertions))]
+            if std::env::var("WORKFLOW_TEST_MODE").as_deref() == Ok("1") {
+                let start = Instant::now();
+                while core.directory.join("popup-admission-test-hold").is_file() && start.elapsed() < Duration::from_secs(5) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            core.session(&sid)?;
+            let page = native_page(&core, &sid, address).await?;
+            let owned = core.browsers.lock().unwrap().pages.get(&opener).is_some_and(|p|p.session == sid);
+            if !owned || core.session(&sid).is_err() {
+                if let Some(view) = core.app.get_webview(&page.label) { let _ = view.close(); }
+                core.browsers.lock().unwrap().pages.remove(&page.id);
+                return Ok::<_,anyhow::Error>(());
+            }
+            core.browsers.lock().unwrap().active.insert(sid, page.id.clone());
+            if let Some(parent) = core.browsers.lock().unwrap().pages.get(&opener) {
+                *parent.load_notice.lock().unwrap() = None;
+                changed(&core, parent);
+            }
+            changed(&core, &page);
+            Ok(())
+        }.await;
+        if result.is_err() {
+            if let Some(parent) = core.browsers.lock().unwrap().pages.get(&opener) {
+                *parent.load_notice.lock().unwrap() = Some("Yeni sekme açılamadı. Birkaç sekmeyi kapatıp yeniden dene.");
+                changed(&core, parent);
+            }
+        }
+    });
+    tauri::async_runtime::spawn(task);
+}
+
 async fn cdp(core: &Arc<Core>, p: &Page, method: &str, params: Value) -> Result<Value> {
     if let Some(remote) = p.remote.clone() {
         let method = method.to_string();
@@ -402,6 +498,10 @@ async fn native_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
         poll_gate: Arc::new(tokio::sync::Mutex::new(())),
         revision: 0,
         remote: None,
+        #[cfg(target_os = "macos")]
+        load_error: Arc::new(Mutex::new(None)),
+        #[cfg(target_os = "macos")]
+        load_notice: Arc::new(Mutex::new(None)),
     };
     let (window, app) = (
         core.app
@@ -411,13 +511,30 @@ async fn native_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
     );
     let directory = core.directory.join("browser-profiles").join(sid);
     fs::create_dir_all(&directory)?;
-    let builder=tauri::webview::WebviewBuilder::new(&label,WebviewUrl::External(address)).data_directory(directory).initialization_script("if(/json|text\\/plain/.test(document.contentType)){addEventListener('DOMContentLoaded',()=>{document.documentElement.style.background='#f8fafc';document.documentElement.style.color='#17202a';document.body.style.color='#17202a';});}");
+    // Observe native navigation failures before starting even a very fast request.
+    #[cfg(target_os = "macos")]
+    let initial = url::Url::parse("about:blank")?;
+    #[cfg(not(target_os = "macos"))]
+    let initial = address.clone();
+    let builder=tauri::webview::WebviewBuilder::new(&label,WebviewUrl::External(initial)).data_directory(directory).initialization_script("if(/json|text\\/plain/.test(document.contentType)){addEventListener('DOMContentLoaded',()=>{document.documentElement.style.background='#f8fafc';document.documentElement.style.color='#17202a';document.body.style.color='#17202a';});}");
     #[cfg(target_os = "macos")]
     let builder = {
         let c = core.clone();
         let page_id = p.id.clone();
+        let popup_core = Arc::downgrade(core);
+        let opener = p.id.clone();
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         builder.data_store_identifier(crate::platform::macos::data_store(&core.directory, &format!("browser:{sid}")))
+            .on_new_window(move |address, _| {
+                #[cfg(all(feature = "desktop-tests", debug_assertions))]
+                TEST_POPUP_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if popup_target(&address) {
+                    if let Some(core) = popup_core.upgrade() { queue_popup(core, opener.clone(), address, pending.clone()); }
+                }
+                tauri::webview::NewWindowResponse::Deny
+            })
             .on_page_load(move |_, payload| {
+                if payload.url().as_str() == "about:blank" { return; } // initial observer bootstrap
                 if let Some(page) = c.browsers.lock().unwrap().pages.get_mut(&page_id) {
                     page.revision += 1;
                     page.pick_epoch += 1;
@@ -446,6 +563,36 @@ async fn native_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
     })?;
     rx.await??;
     core.browsers.lock().unwrap().pages.insert(pid, p.clone());
+    #[cfg(target_os = "macos")]
+    {
+        use crate::platform::macos::webview::{observe_navigation, NavigationEvent};
+        let view = core.app.get_webview(&p.label).context("Tarayıcı görünümü kapalı")?;
+        let weak = Arc::downgrade(core);
+        let page_id = p.id.clone();
+        let callback = Arc::new(move |event| {
+            if let Some(core) = weak.upgrade() {
+                if let Some(page) = core.browsers.lock().unwrap().pages.get_mut(&page_id) {
+                    *page.load_error.lock().unwrap() = match event { NavigationEvent::Failed(message) => Some(message), _ => None };
+                    *page.load_notice.lock().unwrap() = None;
+                    page.revision += 1;
+                    page.pick_epoch += 1;
+                    page.picked = None;
+                    page.node = None;
+                    page.picking = false;
+                    changed(&core, page);
+                }
+            }
+        });
+        let result = async {
+            observe_navigation(&view, callback).await?;
+            view.navigate(address).map_err(|_|anyhow!("Sayfa yüklenemedi. Ağ bağlantısını ve adresi kontrol et."))
+        }.await;
+        if let Err(error) = result {
+            let _ = view.close();
+            core.browsers.lock().unwrap().pages.remove(&p.id);
+            return Err(error);
+        }
+    }
     #[cfg(windows)]
     {
         install_events(core, &p)?;
@@ -595,6 +742,10 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
                 socket,
                 sequence: 0,
             }))),
+            #[cfg(target_os = "macos")]
+            load_error: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            load_notice: Arc::new(Mutex::new(None)),
         };
         c.browsers
             .lock()
@@ -612,6 +763,18 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
 }
 pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     let _reservation=OpenReservation::new(core);
+    #[cfg(all(target_os = "macos", feature = "desktop-tests", debug_assertions))]
+    if action == "test_navigation_observers" && std::env::var("WORKFLOW_TEST_MODE").as_deref()==Ok("1") {
+        return Ok(json!({"count":crate::platform::macos::webview::navigation_observer_count(),"popupRequests":TEST_POPUP_REQUESTS.load(std::sync::atomic::Ordering::SeqCst),"popupOpening":core.browsers.lock().unwrap().popup_opening.values().sum::<usize>()}));
+    }
+    #[cfg(all(target_os = "macos", feature = "desktop-tests", debug_assertions))]
+    if action == "test_popup" && std::env::var("WORKFLOW_TEST_MODE").as_deref()==Ok("1") {
+        let parent = get(core,args)?;
+        let address = url::Url::parse(string(args,"url")?)?;
+        if !popup_target(&address) { bail!("Yeni sekme hedefi geçersiz."); }
+        queue_popup(core.clone(), parent.id, address, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        return Ok(json!(true));
+    }
     if let Some(sid)=args["sessionId"].as_str() { core.session(sid)?; }
     if matches!(
         action,
@@ -697,9 +860,12 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
         return Ok(json!(true));
     }
     let mut p = get(core, args)?;
+    if matches!(action,"read"|"response"|"screenshot"|"action"|"assert"|"pick") {
+        if let Some(message) = p.load_error() { bail!(message); }
+    }
     match action{
         "activate"=>{core.browsers.lock().unwrap().active.insert(p.session.clone(),p.id.clone());Ok(p.public())},
-        "viewport"=>{let mut browser=core.browsers.lock().unwrap();browser.visible=None;for other in browser.pages.values(){if other.id!=p.id{if let Some(w)=core.app.get_webview(&other.label){let _=w.hide();}}}if let Some(w)=core.app.get_webview(&p.label){if args["visible"]==false{w.hide()?}else{let x=args["x"].as_f64().unwrap_or(0.).max(0.);let y=args["y"].as_f64().unwrap_or(0.).max(0.);let width=args["width"].as_f64().unwrap_or(10.).max(1.);let height=args["height"].as_f64().unwrap_or(10.).max(1.);w.set_position(LogicalPosition::new(x,y))?;w.set_size(LogicalSize::new(width,height))?;w.show()?;browser.visible=Some(p.id.clone());}}Ok(json!(true))},
+        "viewport"=>{let mut browser=core.browsers.lock().unwrap();browser.visible=None;for other in browser.pages.values(){if other.id!=p.id{if let Some(w)=core.app.get_webview(&other.label){let _=w.hide();}}}if let Some(w)=core.app.get_webview(&p.label){if args["visible"]==false{w.hide()?}else{let x=args["x"].as_f64().unwrap_or(0.).max(0.);let y=args["y"].as_f64().unwrap_or(0.).max(0.);let width=args["width"].as_f64().unwrap_or(10.).max(1.);let height=args["height"].as_f64().unwrap_or(10.).max(1.);w.set_bounds(tauri::Rect {position:LogicalPosition::new(x,y).into(),size:LogicalSize::new(width,height).into()})?;w.show()?;browser.visible=Some(p.id.clone());}}Ok(json!(true))},
         "close"=>{if let Some(w)=core.app.get_webview(&p.label){w.close()?}else{cdp(core,&p,"Page.close",json!({})).await?;}let mut b=core.browsers.lock().unwrap();b.pages.remove(&p.id);if b.visible.as_deref()==Some(&p.id){b.visible=None;}
         if b.active.get(&p.session)==Some(&p.id){let next=b.pages.values().find(|x|x.session==p.session).map(|x|x.id.clone());if let Some(next)=next{b.active.insert(p.session.clone(),next);}else{b.active.remove(&p.session);}}Ok(json!(true))},
         "reload"=>cdp(core,&p,"Page.reload",json!({})).await,
@@ -729,6 +895,7 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
             // UI and agent polling must not consume the same pending selection twice.
             let poll_gate=p.poll_gate.clone(); let _poll_guard=poll_gate.lock().await;
             p=get(core,args)?;
+            if p.load_error().is_some() { return Ok(p.public()); }
             let observed_epoch=p.pick_epoch; let observed_node=p.node;
             let state=eval(core,&p,"({url:location.href,title:document.title,pick:window.__workflowPick||null,picking:window.__workflowPicking===true,cancelPick:window.__workflowPickEscape===true})").await?;let address=state["url"].as_str().unwrap_or(&p.url).to_string();if address!=p.url{p.revision+=1;p.picked=None;}p.url=address;p.title=state["title"].as_str().unwrap_or("").into();
             if p.mode=="chrome" || cfg!(target_os = "macos") {p.picking=state["picking"]==true;}

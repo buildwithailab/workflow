@@ -180,7 +180,21 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         "project_instructions_read" | "project_instructions_save" => {
             instructions::edit(core, action, args)
         }
+        "sharing_warnings" if args["forLaunch"] == true =>
+            sharing::reviews::prepare(core, string(args, "sessionId")?, args["force"] == true),
         "sharing_warnings" => Ok(serde_json::to_value(sharing::warnings(&core.root(args)?)?)?),
+        "sharing_review_accept" => {
+            let _operation = core.operations.lock().unwrap();
+            let sid = string(args, "sessionId")?;
+            let ticket = string(args, "ticket")?;
+            sharing::reviews::accept(core, &core.session(sid)?, ticket, args["remember"] == true)?;
+            sharing::reviews::remember(core, sid, ticket, args["remember"] == true);
+            Ok(json!(true))
+        },
+        "sharing_review_cancel" => {
+            core.sharing_reviews.lock().unwrap().cancel(string(args, "sessionId")?, string(args, "ticket")?);
+            Ok(json!(true))
+        },
         "preferences" => {
             validate_usage_preferences(args)?;
             let mut db = core.db.lock().unwrap();
@@ -432,6 +446,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 {
                     bail!("Önce oturumu durdur")
                 }
+                core.sharing_reviews.lock().unwrap().invalidate(sid);
                 return workspace_archive::set(core, sid, patch);
             }
             core.update_session(sid, patch)
@@ -594,16 +609,28 @@ fn prepare_session(core: &Core, project: &Value, args: &Value) -> Result<Value> 
         bail!("Oturuma özel eklentiler için ayrı çalışma alanı seç.");
     }
     let sid = id();
-    let w = files::create_workspace(core, project, &sid, direct)?;
+    let requested_branch = match args.get("workspaceBranch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.is_empty() => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        _ => bail!("Dal seçimi geçersiz"),
+    };
+    let expected_head = match args.get("workspaceBranchHead") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if requested_branch.is_some() => Some(value.as_str()),
+        _ => bail!("Dal seçimi geçersiz"),
+    };
+    let w = files::create_workspace(core, project, &sid, direct, requested_branch, expected_head)?;
     let mut session = json!({
         "id":sid, "provider":provider, "accountId":account.id, "projectId":project["id"], "folderId":args["folderId"],
         "name":args["name"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Yeni oturum"),
         "createdAt":now(), "directory":w["directory"], "workspaceKind":w["kind"], "branch":w["branch"],
+        "branchOwned":w["branchOwned"], "branchSource":w["branchSource"],
         "state":"stopped", "tools":args["tools"]!=false, "browserAccess":true,
         "addons":args["addons"].as_array().cloned().unwrap_or_default(), "login":args["login"]==true,
         "model":args["model"].as_str().map(str::to_string).or_else(||models::configured(provider,&account)),
     });
-    if direct {
+    if !w["baselineRef"].is_null() {
         session["baselineRef"] = w["baselineRef"].clone();
     }
     Ok(session)
@@ -836,7 +863,14 @@ fn main() {
         window.create = false;
         window.clone()
     });
-    let application=tauri::Builder::default().plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_opener::init()).plugin(tauri_plugin_notification::init()).invoke_handler(tauri::generate_handler![dispatch]).setup(move|app|{
+    #[cfg(target_os = "macos")]
+    let opener=tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build();
+    #[cfg(not(target_os = "macos"))]
+    let opener=tauri_plugin_opener::init();
+    let application=tauri::Builder::default().plugin(tauri_plugin_dialog::init()).plugin(opener).plugin(tauri_plugin_notification::init());
+    #[cfg(target_os = "macos")]
+    let application=application.plugin(crate::platform::macos::webview::scoped_opener_links());
+    let application=application.invoke_handler(tauri::generate_handler![dispatch]).setup(move|app|{
         // Tauri runs this hook from its event loop and panics if it returns Err.
         // Keep the platform's startup-error handling inside that boundary.
         let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {

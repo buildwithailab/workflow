@@ -132,9 +132,17 @@ fn verify_snapshot(
     Ok(())
 }
 
-pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool) -> Result<Value> {
+pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
+    requested_branch: Option<&str>, expected_head: Option<&str>) -> Result<Value> {
     let source = dunce::canonicalize(string(project, "directory")?)?;
     core.check_project_directory(&source)?;
+    if let Some(reference) = requested_branch {
+        if direct { bail!("Dal seçimi için ayrı çalışma alanı seç."); }
+        let repository = crate::git::worktree_root(&source).context("Dal seçimi için commit içeren bir Git deposu gerekli.")?;
+        git(&repository, &["rev-parse", "--verify", "HEAD"]).context("Dal seçimi için önce ilk commit oluşturulmalı.")?;
+        let selection = crate::git::workspace_branch::select(&repository, reference, expected_head)?;
+        return create_branch_workspace(core, project, sid, &source, &repository, &selection);
+    }
     let baseline_ref = direct.then(|| checkout(&source)).flatten();
     let (before, modes) = capture_snapshot(&source, |bytes| store(core, bytes))?;
     let slot = core.directory.join("workspaces").join(sid);
@@ -180,9 +188,9 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool) -
                 let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
                 atomic_with_mode(&safe_path(&root, rel)?, &bytes, modes.get(rel).copied())?;
             }
-            for rel in scan(&root)?.keys() {
-                if !before.contains_key(rel) {
-                    fs::remove_file(safe_path(&root, rel)?)?;
+            for rel in scan_paths(&root)? {
+                if !before.contains_key(&rel) {
+                    fs::remove_file(safe_path(&root, &rel)?)?;
                 }
             }
         }
@@ -209,8 +217,52 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool) -
         }
     }
     prepared?;
-    Ok(json!({"directory":root,"kind":kind,"branch":branch,"baselineRef":baseline_ref}))
+    Ok(json!({"directory":root,"kind":kind,"branch":branch,"baselineRef":baseline_ref,"branchOwned":kind=="worktree"}))
 }
+fn create_branch_workspace(core: &Core, project: &Value, sid: &str, source: &Path,
+    repository: &Path, selection: &crate::git::workspace_branch::Selection) -> Result<Value> {
+    let slot = core.directory.join("workspaces").join(sid);
+    let worktree = slot.join("files");
+    let subdir = source.strip_prefix(repository)?;
+    fs::create_dir_all(slot.parent().context("Çalışma alanı klasörü bulunamadı")?)?;
+    fs::create_dir(&slot)?;
+    if let Err(error) = selection.add(repository, &worktree) {
+        // A failed Git checkout can still register a worktree (for example a hook error).
+        if worktree.join(".git").is_file() {
+            git(repository, &["worktree", "remove", "--force", "--", &external_path(&worktree).to_string_lossy()])?;
+        }
+        let _ = fs::remove_dir(&slot);
+        return Err(error);
+    }
+    let result = (|| -> Result<Value> {
+        selection.verify(repository, &worktree)?;
+        selection.verify_names(&worktree)?;
+        let root = safe_path(&worktree, &subdir.to_string_lossy())?;
+        if !root.is_dir() { bail!("Seçili dalda proje alt klasörü bulunamadı."); }
+        // Capture the chosen checkout itself. Never overlay the original project's dirty files.
+        let (before, modes) = capture_snapshot(&root, |bytes| store(core, bytes))?;
+        for (relative, digest) in &before {
+            // Re-materialize from verified objects, retaining normal copy isolation
+            // and durability even if a checkout hook installed hardlinks or special modes.
+            let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
+            atomic_with_mode(&safe_path(&root, relative)?, &bytes, modes.get(relative).copied())?;
+        }
+        let reference = Some(format!("refs/heads/{}", selection.branch));
+        verify_snapshot(&root, &before, true, &reference, &modes)?;
+        selection.verify(repository, &worktree)?;
+        if !modes.is_empty() { atomic(&slot.join("baseline-modes.json"), &serde_json::to_vec(&modes)?)?; }
+        atomic(&slot.join("baseline.json"), &serde_json::to_vec(&before)?)?;
+        Ok(json!({"directory":external_path(&root),"kind":"worktree","branch":selection.branch,
+            "branchOwned":false,"baselineRef":reference,"branchSource":selection.reference}))
+    })();
+    if result.is_err() {
+        let temporary = json!({"id":sid,"workspaceKind":"worktree","projectId":project["id"],
+            "branch":selection.branch,"branchOwned":false});
+        discard_new_workspace(core, &temporary)?;
+    }
+    result
+}
+
 pub(crate) fn discard_new_workspace(core: &Core, session: &Value) -> Result<()> {
     let sid = string(session, "id")?;
     uuid::Uuid::parse_str(sid)?;
@@ -223,14 +275,15 @@ pub(crate) fn discard_new_workspace(core: &Core, session: &Value) -> Result<()> 
         let project = core.project(string(session, "projectId")?)?;
         let source = Path::new(string(&project, "directory")?);
         git(source, &["worktree", "remove", "--force", "--", &root])?;
-        git(source, &["branch", "-D", "--", branch])?;
+        if session["branchOwned"] != false { git(source, &["branch", "-D", "--", branch])?; }
     }
     fs::remove_dir_all(slot)?;
     Ok(())
 }
 fn require_restore_checkout(core: &Core, args: &Value, root: &Path) -> Result<()> {
     let session = core.session(string(args, "sessionId")?)?;
-    if session["workspaceKind"] == "direct"
+    if session["baselineRef"].is_string()
+        && matches!(session["workspaceKind"].as_str(), Some("direct" | "worktree"))
         && checkout(root).as_deref() != session["baselineRef"].as_str()
     {
         bail!("Başlangıç kaydına göre geri almak için oturumun açıldığı Git dalına dön.")
@@ -727,6 +780,52 @@ mod tests {
     fn verify_baseline(source: &Path, files: &HashMap<String, String>, direct: bool,
         reference: &Option<String>) -> Result<()> {
         verify_snapshot(source, files, direct, reference, &HashMap::new())
+    }
+
+    // Reproducible phase measurements use only generated files in temporary storage.
+    #[test]
+    #[ignore = "explicit startup phase benchmark"]
+    fn startup_phase_benchmark() {
+        use std::time::Instant;
+        for count in [1200, 3500] {
+            let directory = SnapshotDirectory::new();
+            let source = directory.0.join("source");
+            let objects = directory.0.join("objects");
+            let destination = directory.0.join("copy");
+            fs::create_dir_all(&source).unwrap();
+            fs::create_dir_all(&objects).unwrap();
+            fs::create_dir_all(&destination).unwrap();
+            for i in 0..count {
+                let folder = source.join(format!("group-{}", i / 100));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join(format!("file-{i}.txt")), format!("synthetic source {i} {}\n", "x".repeat(1000))).unwrap();
+            }
+            for pass in 0..2 {
+                let begin = Instant::now();
+                let (before, modes) = capture_snapshot(&source, |bytes| {
+                    let digest = hash(bytes);
+                    let object = objects.join(&digest);
+                    if !object.exists() { atomic(&object, bytes)?; }
+                    Ok(digest)
+                }).unwrap();
+                let capture_ms = begin.elapsed().as_millis();
+                let begin = Instant::now();
+                for (relative, digest) in &before {
+                    atomic_with_mode(&safe_path(&destination, relative).unwrap(), &fs::read(objects.join(digest)).unwrap(), modes.get(relative).copied()).unwrap();
+                }
+                let copy_ms = begin.elapsed().as_millis();
+                let begin = Instant::now();
+                assert_eq!(scan_paths(&destination).unwrap().len(), count);
+                let reconcile_ms = begin.elapsed().as_millis();
+                let begin = Instant::now();
+                verify_snapshot(&source, &before, false, &None, &modes).unwrap();
+                let verify_ms = begin.elapsed().as_millis();
+                let begin = Instant::now();
+                let warning = serde_json::to_value(crate::sharing::warnings(&source).unwrap()).unwrap();
+                let warning_ms = begin.elapsed().as_millis();
+                eprintln!("STARTUP_PHASE {{\"files\":{count},\"pass\":{pass},\"captureMs\":{capture_ms},\"copyMs\":{copy_ms},\"destinationReconcileMs\":{reconcile_ms},\"verifyMs\":{verify_ms},\"warningMs\":{warning_ms},\"warningIncomplete\":{}}}", warning["truncated"]);
+            }
+        }
     }
 
     #[test]

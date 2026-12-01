@@ -13,6 +13,8 @@ use std::{
 
 const FAILED: &str = "Özel kota sorgusu başarısız. Komutu ve sağlayıcı girişini kontrol et.";
 const TIMED_OUT: &str = "Özel kota sorgusu zaman aşımına uğradı.";
+pub(crate) const READY_TIMED_OUT: &str = "Özel kota sorgusu zaman aşımına uğradı: sağlayıcı girişe hazır duruma gelmedi. Terminaldeki giriş ve onay durumunu kontrol et.";
+pub(crate) const COMMAND_TIMED_OUT: &str = "Özel kota sorgusu zaman aşımına uğradı: komut henüz bir kota sonucu döndürmedi.";
 const INVALID: &str =
     "Kota çıktısı tanınmadı. JSON kota alanları veya Spend/Budget satırları gerekli.";
 pub(crate) const LIMIT: usize = 64 * 1024;
@@ -183,12 +185,20 @@ pub(crate) fn configured(core: &Core, provider: &str) -> Option<Value> {
         .is_some_and(|s| !s.trim().is_empty())
         .then_some(value)
 }
-fn directory(core: &Core, provider: &str, profile: &Profile, kind: &str) -> Result<PathBuf> {
+fn directory(core: &Core, provider: &str, profile: &Profile, kind: &str, args:&Value) -> Result<PathBuf> {
     if provider == "codex" || kind == "shell" {
         let relative = format!("quota-workspaces/{provider}/{}", profile.id);
         let path = safe_path(&core.directory, &relative)?;
         std::fs::create_dir_all(&path)?;
         return safe_path(&core.directory, &relative);
+    }
+    if !args["sessionId"].is_null() {
+        let session=core.session(args["sessionId"].as_str().context(FAILED)?)?;
+        if session["provider"]!=provider || session["accountId"].as_str().unwrap_or("default")!=profile.id
+            || session["archived"]==true || session["login"]==true {bail!(FAILED);}
+        let path=dunce::canonicalize(string(&session,"directory")?).context(FAILED)?;
+        if !path.is_dir() {bail!(FAILED);}
+        return Ok(path);
     }
     let db = core.db.lock().unwrap();
     Ok(db["sessions"]
@@ -249,7 +259,7 @@ pub(crate) fn read(core: &Arc<Core>, args: &Value, profile: &Profile, setting: &
     let Ok(reserved) = reserved else {
         return unavailable(FAILED);
     };
-    let Ok(directory) = directory(core, provider, profile, kind) else {
+    let Ok(directory) = directory(core, provider, profile, kind, args) else {
         return unavailable(FAILED);
     };
     if usage::require_account(core, provider, profile).is_err() {
@@ -302,12 +312,14 @@ pub(crate) fn read(core: &Arc<Core>, args: &Value, profile: &Profile, setting: &
             usage::require_account(core,provider,&current)?;
             let after=usage::custom_connection(core,provider,&current).ok();
             if before!=after {bail!("Hesap değişti. Kullanımı yenile.");}
+            if !args["sessionId"].is_null() && self::directory(core,provider,&current,kind,args)?!=directory {bail!(FAILED);}
             value["connection"]=json!(before.as_ref().map(|v|v.0.as_str()).unwrap_or("unknown"));
             value["source"]=json!("custom");value["updatedAt"]=json!(now());Ok(value)
         })();
-        match result {Ok(value)=>value,Err(error)=>{let text=error.to_string();let mut value=unavailable(if [TIMED_OUT,INVALID,"Özel kota komutu giriş veya onay bekliyor. Sağlayıcıdaki durumu kontrol et.","Hesap değişti. Kullanımı yenile."].contains(&text.as_str()){&text}else{FAILED});if text!="Hesap değişti. Kullanımı yenile."{value["connection"]=json!(connection);}value}}
+        match result {Ok(value)=>value,Err(error)=>{let text=error.to_string();let mut value=unavailable(if [TIMED_OUT,READY_TIMED_OUT,COMMAND_TIMED_OUT,INVALID,"Özel kota komutu giriş veya onay bekliyor. Sağlayıcıdaki durumu kontrol et.","Hesap değişti. Kullanımı yenile."].contains(&text.as_str()){&text}else{FAILED});if text!="Hesap değişti. Kullanımı yenile."{value["connection"]=json!(connection);}value}}
     });
     if configured(core, provider).as_ref() != Some(setting)
+        || (!args["sessionId"].is_null() && self::directory(core,provider,profile,kind,args).ok().as_ref()!=Some(&directory))
         || Profile::get(core, provider, &args["accountId"]).is_err()
         || usage::executable(core, provider) != executable
         || core.db.lock().unwrap()["providers"][provider]["executable"] != configured_executable

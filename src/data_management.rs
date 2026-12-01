@@ -263,6 +263,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
             *core.chat_log.lock().unwrap() = crate::chat::LogCache::default();
             core.model_catalog.clear_idle();
             core.browsers.lock().unwrap().clear_trace_cache();
+            core.sharing_reviews.lock().unwrap().clear();
             core.pending.lock().unwrap().clear();
             core.session_usage.lock().unwrap().clear();
             crate::notifications::reset_history(core);
@@ -291,6 +292,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
             let mut saved:Value = serde_json::from_reader(std::io::BufReader::with_capacity(64*1024,file.take(MAX_BACKUP_BYTES+1)))
                 .context("Veri yedeği okunamadı; dosya korundu")?;
             if saved["version"] != 1 { bail!("Veri yedeği sürümü desteklenmiyor."); }
+            core.sharing_reviews.lock().unwrap().clear();
             let mut next = restore_records(&db,saved["records"].take())?;
             next["dataManagement"]["lastReset"] = Value::Null;
             core.save_workspace(&next)?;

@@ -237,6 +237,8 @@ function paintChatComposer(selected, chat) {
   $("#chat-bind").hidden = running || !needsLink;
   $("#chat-start").hidden = running || needsLink;
   $("#chat-start").disabled = starting.has(id) || chat.applyingModel || chat.applyingApproval;
+  setButtonLoading($("#chat-start"), starting.has(id));
+  setButtonLoading($("#chat-send"), !!chat.sending);
   $("#chat-send").disabled = !ready || terminalInputPending || !!chat.attaching || chat.sending || chat.applyingModel || chat.applyingApproval || (!chat.draft.trim() && !chat.images.length);
   const message = tr(chat.applyingModel ? "Model ayarı uygulanıyor…"
     : chat.sending ? "Gönderiliyor…"

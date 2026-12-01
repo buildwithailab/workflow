@@ -3,8 +3,9 @@ const $ = (s) => document.querySelector(s),
   $$ = (s) => [...document.querySelectorAll(s)];
 const invoke = window.__TAURI__.core.invoke,
   listen = window.__TAURI__.event.listen;
-const api = (domain, action, args = {}) =>
-  invoke("dispatch", { domain, action, args });
+function api(domain, action, args = {}) {
+  return invoke("dispatch", { domain, action, args });
+}
 const names = {
     codex: "Codex",
     claude: "Claude Code",
@@ -162,25 +163,42 @@ function toast(text, bad = false) {
   );
 }
 $("#toast button").onclick = () => ($("#toast").hidden = true);
+const pendingButtonActions = new WeakSet();
+function setButtonLoading(button, pending) {
+  button.classList.toggle("button-loading", !!pending);
+  button.setAttribute("aria-busy", String(!!pending));
+}
 function busy(b, fn) {
   return async (...args) => {
-    if (b.disabled) return;
-    const text = b.textContent;
+    if (b.disabled || pendingButtonActions.has(b)) return;
+    pendingButtonActions.add(b);
     b.disabled = true;
-    b.classList.add("working");
+    setButtonLoading(b, true);
     try {
       return await fn(...args);
     } catch (e) {
       error(e);
     } finally {
+      pendingButtonActions.delete(b);
       b.disabled = false;
-      b.textContent = text;
-      b.classList.remove("working");
+      // Keep the live label, SVG and listeners intact, including render updates.
+      setButtonLoading(b, false);
     }
   };
 }
-function modal(title, content, submit, label = tr("Kaydet")) {
+
+let dialogBack = null;
+function onDialogLeave(cleanup) {
+  const dialog=$("#dialog");
+  const leave=()=>{dialog.removeEventListener("close",leave);dialog.removeEventListener("workflow-dialog-navigate",leave);cleanup();};
+  dialog.addEventListener("close",leave,{once:true});
+  dialog.addEventListener("workflow-dialog-navigate",leave,{once:true});
+}
+function modal(title, content, submit, label = tr("Kaydet"), back = null) {
   hideBrowser();
+  $("#dialog").dispatchEvent(new Event("workflow-dialog-navigate"));
+  dialogBack=typeof back==="function"?back:null;
+  $("#dialog-back").hidden=!dialogBack;
   $("#dialog-title").textContent = title;
   $("#dialog-body").replaceChildren(
     ...(Array.isArray(content) ? content : [content]),
@@ -237,6 +255,7 @@ function paintTeams(connection) {
   teamsButton.setAttribute("aria-label", actionLabel);
   teamsButton.title = actionLabel;
   renderTeamsEditor();
+  renderSidebarTools();
 }
 
 function checkTeams(delay = 0) {
@@ -301,7 +320,11 @@ teamsButton.onclick = async () => {
 };
 
 $("#dialog-close").onclick = closeModal;
-$("#dialog").addEventListener("close", scheduleViewport);
+$("#dialog-back").onclick = () => {
+  if(dialogCloseGuard && !dialogCloseGuard())return;
+  dialogBack?.();
+};
+$("#dialog").addEventListener("close", () => {dialogBack=null;$("#dialog-back").hidden=true;scheduleViewport();});
 $("#dialog").addEventListener("cancel", (e) => {
   if (!dialogCloseGuard) return;
   e.preventDefault();
@@ -439,6 +462,10 @@ function selectSession(id, center = false, tab = null) {
   selectScope(s.projectId, s.folderId);
   focusId = id;
   render();
+  if($("#providers-section").hidden) {
+    const account=toolbarQuotaSelection()?.account;
+    if(account && !providerUsageValue(s.provider,account))refreshProviderUsage(s.provider,account.id).catch(()=>{});
+  }
   const failed = views.get(id);
   if (failed?.attachFailed) attach(failed,s).catch(error);
   if (tab) openPanel(tab).catch(error);
@@ -942,12 +969,13 @@ function renderProviderCards() {
     card.append(row, usageList, actions);
     box.append(card);
   }
+  renderToolbarQuota();
 }
 const isConnected = (account) =>
   account.id === defaultAccount ? account.usage?.connection === "connected"
     : account.usage?.connection === "connected" || (account.verified && !account.usage?.connection);
 
-async function openProviderSetup(step = 0, selectedProvider = null) {
+async function openProviderSetup(step = 0, selectedProvider = null, back = null) {
   const steps = [tr("Algıla"), tr("Kur"), tr("Giriş yap")];
   const options = step === 1 ? await api("app", "provider_install_options") : null;
   const content = el("div", "setup-content");
@@ -976,8 +1004,9 @@ async function openProviderSetup(step = 0, selectedProvider = null) {
           modal(tr("Kurulumu onayla"), confirmation, async () => {
             await api("app", "provider_install", { provider: id, method: option.id, confirmed: true });
             await scanProviders();
-            $("#dialog").addEventListener("close", () => openProviderSetup(1, selectedProvider).catch(error), { once: true });
-          }, tr("Kur"));
+            if(!confirmation.isConnected || !$("#dialog").open)return;
+            $("#dialog").addEventListener("close", () => openProviderSetup(1, selectedProvider,back).catch(error), { once: true });
+          }, tr("Kur"),()=>openProviderSetup(1,selectedProvider,back));
         });
         install.disabled = !option.available;
         command.append(el("code", "grow", option.command), install);
@@ -990,7 +1019,7 @@ async function openProviderSetup(step = 0, selectedProvider = null) {
       else row.append(button(tr("Hesabı bağla"), async () => {
         await openProviderLogin(id);
         if ($("#dialog").open)
-          $("#dialog").addEventListener("close", () => openProviderSetup(2).catch(error), { once: true });
+          $("#dialog").addEventListener("close", () => openProviderSetup(2,null,back).catch(error), { once: true });
       }));
     }
     list.append(row);
@@ -999,22 +1028,22 @@ async function openProviderSetup(step = 0, selectedProvider = null) {
   const rescan = button(tr("Yeniden tara"), () => {});
   rescan.onclick = busy(rescan, async () => {
     await scanProviders();
-    if (content.isConnected && $("#dialog").open) await openProviderSetup(step, selectedProvider);
+    if (content.isConnected && $("#dialog").open) await openProviderSetup(step, selectedProvider,back);
   });
   actions.append(rescan);
   if (step === 1 && selectedProvider)
-    actions.append(button(tr("Tüm sağlayıcılar"), () => openProviderSetup(1)));
-  if (step > 0) actions.append(button(tr("Geri"), () => openProviderSetup(step - 1)));
+    actions.append(button(tr("Tüm sağlayıcılar"), () => openProviderSetup(1,null,back)));
+  if (step > 0) actions.append(button(tr("Geri"), () => openProviderSetup(step - 1,selectedProvider,back)));
   content.append(list, actions);
   modal(tr("Sağlayıcı kurulumu"), content, async () => {
     if (step < 2)
-      $("#dialog").addEventListener("close", () => openProviderSetup(step + 1).catch(error), { once: true });
-  }, step === 2 ? tr("Bitir") : tr("Sonraki"));
+      $("#dialog").addEventListener("close", () => openProviderSetup(step + 1,null,back).catch(error), { once: true });
+  }, step === 2 ? tr("Bitir") : tr("Sonraki"),back);
   const skip = $("#dialog-footer button");
   skip.textContent = tr("Atla");
 }
 function renderAccountUsage(provider, account) {
-    const usage = el("div", "provider-usage"), data = account.usage;
+    const usage = el("div", "provider-usage"), data = providerUsageValue(provider.id,account);
     usage.setAttribute("aria-busy", String(usageInFlight.has(usageKey(provider.id, account.id))));
     if (data?.state === "ready" && data.windows?.length) {
       data.windows.slice(0, 2).forEach((w) => usage.append(usageRow(w)));
@@ -1048,38 +1077,44 @@ async function refreshProviderUsage(id, accountId = defaultAccount, force = fals
   if (usageInFlight.has(key)) return usageInFlight.get(key);
   const executable = p.executable;
   const configuration = usageConfigurationRevision;
+  const contextSessionId=providerUsageContext(id,accountId);
   const request = scheduleUsage(() => {
     if (configuration !== usageConfigurationRevision || providerInfo(id)?.executable !== executable || !providerAccount(id, accountId)) return null;
-    return api("app", "provider_usage", { provider: id, accountId, refresh: force });
+    return api("app", "provider_usage", { provider: id, accountId, refresh: force, sessionId:contextSessionId });
   });
   usageInFlight.set(key, request);
   renderProviderCards();
   try {
     const result = await request;
     const current = providerAccount(id, accountId);
-    if (result && current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision) current.usage = result;
+    if (result && current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision
+      && contextSessionId===providerUsageContext(id,accountId)) {current.usage=result;current.usageScope=contextSessionId;}
   } catch {
     const current = providerAccount(id, accountId);
-    if (current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision)
+    if (current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision
+      && contextSessionId===providerUsageContext(id,accountId)) {
       current.usage = {
         state: "unavailable",
         message: tr("Kullanım alınamadı. Yeniden dene."),
       };
+      current.usageScope=contextSessionId;
+    }
   } finally {
     usageInFlight.delete(key);
     renderProviderCards();
     if (
-      (providerInfo(id)?.executable !== executable || configuration !== usageConfigurationRevision) &&
-      !$("#providers-section").hidden
+      (providerInfo(id)?.executable !== executable || configuration !== usageConfigurationRevision
+        || contextSessionId!==providerUsageContext(id,accountId)) &&
+      (!$("#providers-section").hidden || (toolbarQuotaSelection()?.provider.id===id && toolbarQuotaSelection()?.account.id===accountId))
     )
       refreshProviderUsage(id, accountId);
   }
 }
 async function refreshProviderUsageAll() {
-  if (!$("#providers-section").hidden)
-    await Promise.allSettled(providers.flatMap((p) =>
-      p.accounts.map((account) => refreshProviderUsage(p.id, account.id)),
-    ));
+  const expanded=!$("#providers-section").hidden,selected=toolbarQuotaSelection();
+  const entries=expanded?providers.flatMap(provider=>provider.accounts.map(account=>({provider,account})))
+    :selected?[selected]:[];
+  await Promise.allSettled(entries.map(({provider,account})=>refreshProviderUsage(provider.id,account.id)));
 }
 async function scanProviders() {
   const found = await api("app", "providers");
@@ -1090,11 +1125,13 @@ async function scanProviders() {
       usage: providerInfo(p.id)?.executable === p.executable
         ? providerAccount(p.id, account.id)?.usage
         : undefined,
+      usageScope: providerInfo(p.id)?.executable === p.executable ? providerAccount(p.id,account.id)?.usageScope : undefined,
     })),
   }));
   renderProviderCards();
   renderCards();
-  await refreshProviderUsageAll();
+  if($("#providers-section").hidden)refreshProviderUsageAll().catch(()=>{});
+  else await refreshProviderUsageAll();
 }
 const terminalLocations = new Map();
 
@@ -1271,6 +1308,8 @@ function renderCards() {
         ? tr("Hesap girişini başlat")
         : tr("Aynı konuşmaya devam et");
     v.control.disabled = starting.has(s.id);
+    setButtonLoading(v.control, starting.has(s.id));
+    v.control.setAttribute("aria-label", starting.has(s.id) ? tr("Açılıyor…") : v.control.title);
     v.model.textContent = v.observedModel || s.model || tr("Model seç⌄");
     const agentCount = active(s.id) && !s.login ? 1 + v.childAgents.size : 0;
     v.agentBadge.textContent = countLabel(agentCount, "{count} ajan");
@@ -1790,6 +1829,7 @@ async function attach(v, s, screenOnly = false) {
   }
   v.outputBusy = false;
   v.attachFailed = false;
+  bindTerminalActivity(s.id, v, snapshot.runId || null);
   v.runId = snapshot.runId || null;
   v.subscription = snapshot.subscription || null;
   v.frame = snapshot.frame;
@@ -1830,6 +1870,12 @@ async function acknowledgeTerminalOutput(v, packet) {
     v.replaying = true;
     error(tr("Terminal görüntüsü yüklenemedi. Oturumu yeniden seç."));
   }
+}
+function bindTerminalActivity(id, v, runId) {
+  if (v.runId === runId) return;
+  v.nativeActivity = null;
+  v.activityText = "";
+  activity.delete(id);
 }
 function terminalPacket(p) {
   const v = views.get(p.id);
@@ -1876,12 +1922,13 @@ function terminalPacket(p) {
     .decode(bytes)
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   v.activityText = (v.activityText + text).slice(-6000);
-  v.nativeActivity = null;
+  // Output includes cursor/spinner redraws while a permission is still pending.
+  // Keep the current run's verified screen state until the next screen sample.
   detectActivity(p.id, v);
 }
 function detectActivity(id, v) {
   const text = v.activityText.slice(-2200);
-  const current = v.nativeActivity;
+  const current = v.nativeActivity?.runId === v.runId ? v.nativeActivity : null;
   let s;
   if (current?.promptKind === "approval" || current?.promptKind === "question")
     s = { key: "permission", label: tr(current.promptKind === "question" ? "Yanıt bekliyor" : "İzin bekliyor") };
@@ -1984,10 +2031,12 @@ async function conversationFromLogin(id) {
   await sync();
   await toggleTerminal(id);
 }
-function confirmSharingWarnings({ files, truncated }) {
-  if (!files.length && !truncated) return Promise.resolve(true);
+function confirmSharingWarnings(scan, force = false) {
+  if (scan.remembered) return Promise.resolve({ proceed:true, remember:true });
+  const { files, truncated } = scan;
+  if (!force && !files.length && !truncated) return Promise.resolve({ proceed:true, remember:scan.rememberAvailable && scan.rememberDefault });
   const dialog = el("dialog");
-  const title = el("h2", "", tr(files.length ? "Hassas olabilecek proje dosyaları" : "Dosya taraması eksik kaldı"));
+  const title = el("h2", "", tr(files.length ? "Hassas olabilecek proje dosyaları" : truncated ? "Dosya taraması eksik kaldı" : "Çalışma alanı taraması"));
   title.id = "sharing-warning-title";
   dialog.setAttribute("aria-labelledby", title.id);
   const header = el("header", "dialog-header");
@@ -2002,6 +2051,15 @@ function confirmSharingWarnings({ files, truncated }) {
     body.append(el("p", "help", tr("Taranan kısımda hassas olabilecek dosya bulunmadı.")));
   }
   if (truncated) body.append(el("p", "help", tr("Bazı dosyalar tam olarak taranamadı.")));
+  const remember = el("input");
+  remember.type = "checkbox";
+  remember.id = "sharing-remember";
+  remember.checked = !!scan.rememberAvailable && !!scan.rememberDefault;
+  remember.disabled = !scan.rememberAvailable;
+  const label = el("label", "help");
+  label.append(remember, document.createTextNode(" " + tr("Bu oturum yeniden açılırken taramayı tekrarlama")));
+  body.append(label, el("p", "help", tr("Bu seçim yalnız Workflow açıkken hatırlanır. Sonradan eklenen veya değiştirilen dosyalar için otomatik uyarı verilmez. Oturum menüsünden yeniden tarayabilirsin. Geri alma doğrulaması korunur.")));
+  if (!scan.rememberAvailable) body.append(el("p", "help", tr("Bu oturumda taramayı atlama kullanılamıyor; her başlangıçta yeniden taranır.")));
   const footer = el("footer", "dialog-footer");
   const cancel = button(tr("Vazgeç"), () => dialog.close());
   cancel.autofocus = true;
@@ -2013,10 +2071,24 @@ function confirmSharingWarnings({ files, truncated }) {
     dialog.addEventListener("close", () => {
       dialog.remove();
       scheduleViewport();
-      resolve(dialog.returnValue === "continue");
+      resolve({ proceed:dialog.returnValue === "continue", remember:remember.checked && !remember.disabled });
     }, { once: true });
     dialog.showModal();
   });
+}
+async function rescanSessionFiles(id) {
+  let scan;
+  try {
+    scan = await api("app", "sharing_warnings", { sessionId:id, forLaunch:true, force:true });
+    const decision = await confirmSharingWarnings(scan, true);
+    if (decision.proceed) {
+      await api("app", "sharing_review_accept", { sessionId:id, ticket:scan.reviewTicket, remember:decision.remember });
+      toast(tr("Dosya taraması tamamlandı"));
+    } else await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket });
+  } catch (e) {
+    if (scan) await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket }).catch(()=>{});
+    error(e);
+  }
 }
 async function toggleTerminal(id) {
   if (starting.has(id)) return;
@@ -2027,21 +2099,32 @@ async function toggleTerminal(id) {
   }
   starting.add(id);
   renderCards();
+  if (shownChatId === id) paintChatComposer(session(id), chatView(id));
+  let scan, launched = false;
   try {
+    const args = { id };
     if (!session(id)?.login) {
-      const warnings = await api("app", "sharing_warnings", { sessionId: id });
-      if (!await confirmSharingWarnings(warnings)) return;
+      scan = await api("app", "sharing_warnings", { sessionId:id, forLaunch:true });
+      const decision = await confirmSharingWarnings(scan);
+      if (!decision.proceed) return;
+      args.sharingReview = scan.reviewTicket;
+      args.rememberReview = decision.remember;
     }
-    const snapshot = await api("terminal", "start", { id });
+    const snapshot = await api("terminal", "start", args);
+    launched = true;
     await sync();
     const v = views.get(id);
     if (v) await attach(v, session(id));
     return snapshot;
   } finally {
+    if (scan && !launched) await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket }).catch(()=>{});
     starting.delete(id);
+    renderCards();
+    if (shownChatId === id) paintChatComposer(session(id), chatView(id));
     await sync();
   }
 }
+
 function hasUnmovedArchive(s) {
   return s.archived && !s.archivedFromDirectory && ["worktree", "copy"].includes(s.workspaceKind);
 }
@@ -2126,8 +2209,22 @@ function sessionMenu(id) {
       api("app", "reveal", { sessionId: id }),
     ),
     button(tr("Oturum bilgileri"), () => showSessionInfo(s)),
+    ...(!s.login ? [button(tr("Çalışma alanını yeniden tara"), () => rescanSessionFiles(id))] : []),
+    ...(!s.login ? [button(tr("Workflow araç bağlantısı"), () => showWorkflowTools(s))] : []),
     button(tr("Arşive taşı"), () => archiveSession(id)),
   ];
+}
+async function showWorkflowTools(s) {
+  try {
+    const status = await api("terminal", "mcp_status", {id:s.id});
+    const message = !status.enabled ? "Bu oturumun MCP erişimi kapalı."
+      : status.copilotSavedDisabled && !status.catalogRequested ? "Copilot ayarlarında workflow MCP sunucusu devre dışı kayıtlı. Terminalde /mcp ile sunucunun durumunu kontrol edip istersen etkinleştir."
+      : !status.running ? "Araçlar bir sonraki oturum başlangıcında yüklenir."
+      : status.catalogRequested ? "Sağlayıcı Workflow araç listesini istedi. Araç kullanımı ayrıca sağlayıcının izinlerine bağlıdır."
+      : "Sağlayıcı henüz Workflow araç listesini istemedi. Terminalde /mcp ile sunucu durumunu ve izinlerini kontrol et.";
+    modal(tr("Workflow araç bağlantısı"), [el("p","help",tr(message)),
+      el("p","help",tr("Bağlantı ayarı değişiklikleri sonraki başlangıçta uygulanır. Bu kontrol oturumu başlatmaz veya mesaj göndermez."))]);
+  } catch(e) { error(e); }
 }
 function showSessionInfo(s) {
   const details = el(
@@ -2702,7 +2799,13 @@ function remember() {
     }),
   );
 }
-$("#app-settings").onclick = () => {
+function settingsLink(label, open) {
+  return button(tr(label),()=>open(()=>{
+    openSettings();
+    [...$("#dialog-body").querySelectorAll("button")].find(button=>button.textContent===tr(label))?.focus();
+  }));
+}
+function openSettings() {
   const language = select([
     { id: "tr", label: "Türkçe" },
     { id: "en", label: "English" },
@@ -2715,19 +2818,20 @@ $("#app-settings").onclick = () => {
   };
   modal(tr("Ayarlar"), [
     field(tr("Arayüz dili"), language),
-    button(tr("Görünüm"), openAppearance),
+    settingsLink("Görünüm", openAppearance),
     notificationSettings(),
-    button(tr("Oturum kullanımı"),openSessionUsageSettings),
-    button(tr("Kota sorgulama"),openUsageCommands),
-    button(tr("Bağlantılar"),openAtlassianConnections),
-    button(tr("Veri yönetimi"),openDataManagement),
-    button(tr("Sağlayıcı kurulumu"), () => openProviderSetup()),
-    button(tr("Hakkında ve güncellemeler"), openAbout),
+    settingsLink("Oturum kullanımı",openSessionUsageSettings),
+    settingsLink("Kota sorgulama",openUsageCommands),
+    settingsLink("Bağlantılar",back=>openAtlassianConnections(null,back)),
+    settingsLink("Veri yönetimi",openDataManagement),
+    settingsLink("Sağlayıcı kurulumu",back=>openProviderSetup(0,null,back)),
+    settingsLink("Hakkında ve güncellemeler", openAbout),
   ]);
   $("#dialog-footer button").textContent = tr("Kapat");
-};
+}
+$("#app-settings").onclick = openSettings;
 
-function openAppearance() {
+function openAppearance(back = null) {
   const box = el("fieldset", "appearance-options");
   box.append(el("legend", "", tr("Tema")));
   const note = el("p", "help", tr("Görünüm anında uygulanır. Açık oturumlar aynı şekilde devam eder."));
@@ -2759,18 +2863,24 @@ function openAppearance() {
     };
     box.append(label);
   }
-  modal(tr("Görünüm"), [box, note]);
+  modal(tr("Görünüm"), [box, note],undefined,undefined,back);
   $("#dialog-footer button").textContent = tr("Kapat");
   const refresh = () => {
     for (const input of box.querySelectorAll("input")) input.checked = input.value === workflowTheme.getPreference();
   };
   window.addEventListener("workflow-theme-change", refresh);
-  $("#dialog").addEventListener("close", () => window.removeEventListener("workflow-theme-change", refresh), { once: true });
+  onDialogLeave(() => window.removeEventListener("workflow-theme-change", refresh));
 }
 
-async function openUsageCommands() {
-  const settings = await api("app", "usage_commands_read");
+async function openUsageCommands(back = null) {
   const box = el("div", "quota-command-settings"), fields = [];
+  box.textContent=tr("Yükleniyor…");
+  modal(tr("Kota sorgulama"),box,undefined,undefined,back);
+  let settings;
+  try {settings=await api("app", "usage_commands_read");}
+  catch(e) {if(box.isConnected)box.textContent=uiError(e);return;}
+  if(!box.isConnected || !$("#dialog").open)return;
+  box.replaceChildren();
   box.append(el("p", "help", tr("Boş bırakılan sağlayıcılarda otomatik kota sorgusu kullanılır. Özel komut, seçili hesabın ortamıyla çalışır.")));
   for (const [provider, name] of [["codex", "Codex"], ["claude", "Claude Code"], ["copilot", "GitHub Copilot"]]) {
     const section = el("section", "quota-command-provider");
@@ -2800,14 +2910,14 @@ async function openUsageCommands() {
     await window.workflow.refresh();
     toast(tr("Kota komutları kaydedildi."));
     refreshProviderUsageAll().catch(error);
-  });
+  },undefined,back);
 }
 
-async function openAbout() {
+async function openAbout(back = null) {
   const panel = el("div", "about-updates");
   panel.id = "about-updates";
   panel.textContent = tr("Yükleniyor…");
-  modal(tr("Hakkında ve güncellemeler"), panel);
+  modal(tr("Hakkında ve güncellemeler"), panel,undefined,undefined,back);
   $("#dialog-footer button").textContent = tr("Kapat");
   paintUpdate(await api("updates", "status"), panel);
 }
@@ -3018,10 +3128,13 @@ for (const n of $$("[data-resize]")) {
     n,
     (e, start) => {
       const target = $("#" + n.dataset.resize);
+      const maximum=target.id==="browser-upper"
+        ? Math.max(55,$("#panel-browser").clientHeight-n.offsetHeight-80)
+        : window.innerHeight*0.75;
       target.style.height =
         Math.max(
           55,
-          Math.min(window.innerHeight * 0.75, height + e.clientY - start.y),
+          Math.min(maximum, height + e.clientY - start.y),
         ) + "px";
     },
     () => {
@@ -3306,6 +3419,7 @@ async function newSession(provider = "codex") {
       ],
       "isolated",
     ),
+    branchChoice = select([{ id:"", label:tr("Otomatik dal oluştur") }], ""),
     workspaceNote = el("p", "form-note"),
     tools = check(tr("Oturum ve tarayıcı bağlantı araçları"), true),
     addonChoices = [];
@@ -3356,23 +3470,70 @@ async function newSession(provider = "codex") {
     addonChoices.push([a.id, c.input]);
     addonsBox.append(c.label);
   }
-  let workspaceRevision = 0;
-  async function paintWorkspace() {
+  let workspaceRevision = 0, branchRows = [];
+  branchChoice.id = "workspace-branch";
+  const branchControls = el("div", "workspace-branch-controls");
+  const branchRefresh = button("↻", () => paintWorkspace(), "icon quiet");
+  branchRefresh.title = tr("Dal listesini yenile");
+  branchRefresh.setAttribute("aria-label", tr("Dal listesini yenile"));
+  branchControls.append(branchChoice, branchRefresh);
+  const branchField = field(tr("Git dalı · İsteğe bağlı"), branchControls);
+  branchField.hidden = true;
+  const branchNote = el("p", "form-note");
+  branchNote.hidden = true;
+  function paintBranchNote() {
+    branchNote.textContent = tr(branchChoice.value
+      ? "Seçtiğin dalın kendi dosyaları açılır. Proje klasöründeki kaydedilmemiş değişiklikler bu dala kopyalanmaz."
+      : "Boş bırakırsan mevcut çalışma durumundan otomatik bir dal oluşturulur. Uzak dallar son yerel kayda göredir; otomatik fetch veya push yapılmaz.");
+  }
+  branchChoice.onchange = paintBranchNote;
+  async function paintWorkspace(reset = false) {
     const revision = ++workspaceRevision;
     const direct = workspaceMode.value === "direct";
+    if (reset) branchChoice.value = "";
     addonsBox.hidden = direct;
+    branchField.hidden = branchNote.hidden = direct;
+    branchChoice.disabled = branchRefresh.disabled = true;
+    setButtonLoading(branchRefresh, !direct);
     workspaceNote.textContent = direct
       ? tr("Dosyalar doğrudan proje klasöründe değişir. Oturuma özel eklentiler için ayrı çalışma alanını seç.")
       : tr("Git deposunda ayrı bir worktree ve dal, Git yoksa ayrı bir klasör kopyası açılır.");
-    if (!direct) return;
     try {
-      const state = await api("git", "state", { projectId: projects.value });
-      if (revision === workspaceRevision && state.available)
-        workspaceNote.textContent =
-          (state.branch === "HEAD" ? tr("Ayrık HEAD") : tr("Seçili dal ") + state.branch) +
-          " · " + workspaceNote.textContent;
-    } catch {
-      // Session creation resolves the actual checkout from the selected folder.
+      if (direct) {
+        const state = await api("git", "current_branch", { projectId:projects.value });
+        if (revision === workspaceRevision && state.branch)
+          workspaceNote.textContent = tr("Seçili dal ") + state.branch + " · " + workspaceNote.textContent;
+        return;
+      }
+      const catalog = await api("git", "workspace_branches", { projectId:projects.value });
+      if (revision !== workspaceRevision || !branchChoice.isConnected) return;
+      branchField.hidden = branchNote.hidden = !catalog.available;
+      const previous = branchChoice.value, previousLabel = branchChoice.selectedOptions[0]?.textContent;
+      branchRows = catalog.branches || [];
+      const choices = [new Option(tr("Otomatik dal oluştur"), "")];
+      for (const row of branchRows) {
+        const option = new Option(row.name + (row.remote ? " · " + tr("Uzak dal") : "")
+          + (row.localExists ? " · " + tr("Yerel dalı seç") : row.inUse ? " · " + tr("Kullanımda") : ""), row.ref);
+        option.disabled = row.localExists || row.inUse;
+        choices.push(option);
+      }
+      if (previous && !branchRows.some(row=>row.ref===previous)) {
+        const removed = new Option(previousLabel + " · " + tr("Artık kullanılamıyor"), previous);
+        removed.disabled = true; choices.push(removed);
+      }
+      branchChoice.replaceChildren(...choices);
+      branchChoice.value = previous;
+      branchChoice.disabled = !catalog.available;
+      branchRefresh.disabled = false;
+      paintBranchNote();
+    } catch (e) {
+      if (revision !== workspaceRevision) return;
+      branchField.hidden = false; branchNote.hidden = false;
+      branchRefresh.disabled = false;
+      branchNote.textContent = tr("Dal listesi alınamadı. Otomatik dalı kullanabilir veya listeyi yenileyebilirsin.");
+      branchChoice.disabled = !!branchChoice.value;
+    } finally {
+      if (revision === workspaceRevision) setButtonLoading(branchRefresh, false);
     }
   }
   function paintFolders() {
@@ -3384,9 +3545,9 @@ async function newSession(provider = "codex") {
   const folderField = field(tr("Oturum klasörü"), folders);
   projects.onchange = () => {
     paintFolders();
-    paintWorkspace();
+    paintWorkspace(true);
   };
-  workspaceMode.onchange = paintWorkspace;
+  workspaceMode.onchange = () => paintWorkspace(true);
   paintFolders();
   paintWorkspace();
   modal(
@@ -3398,11 +3559,17 @@ async function newSession(provider = "codex") {
       field(tr("Hesap"), accountChoice),
       field(tr("Oturum adı"), name),
       field(tr("Çalışma alanı"), workspaceMode),
+      branchField,
+      branchNote,
       workspaceNote,
       tools.label,
       addonsBox,
     ],
     async () => {
+      const selectedBranch = workspaceMode.value === "isolated" ? branchChoice.value : "";
+      const branch = branchRows.find(row=>row.ref===selectedBranch);
+      if (selectedBranch && (!branch || branch.inUse || branch.localExists || branchChoice.disabled))
+        throw Error(tr("Dal listesi değişti; listeyi yenileyip yeniden seç."));
       const s = await api("app", "create_session", {
         projectId: projects.value,
         folderId: folders.value || null,
@@ -3410,6 +3577,8 @@ async function newSession(provider = "codex") {
         accountId: accountChoice.value,
         name: name.value || names[selected] + tr(" · Oturum"),
         workspaceMode: workspaceMode.value,
+        workspaceBranch: selectedBranch || null,
+        workspaceBranchHead: branch?.head || null,
         tools: tools.input.checked,
         addons:
           workspaceMode.value === "direct"
@@ -3762,7 +3931,7 @@ async function openTemplates(selectedId, destinationId = projectId) {
   render();
 }
 
-$("#new-session").onclick = () => newSession().catch(error);
+$("#new-session").onclick = busy($("#new-session"), () => newSession());
 const templateMenu = $("#session-template-menu");
 const templateItems = $("#session-template-items");
 function positionTemplateMenu() {
@@ -3815,6 +3984,7 @@ $("#show-providers").onclick = () => {
   const section = $("#providers-section");
   section.hidden = !section.hidden;
   $("#show-providers").setAttribute("aria-expanded", String(!section.hidden));
+  renderToolbarQuota();
   remember();
   refreshProviderUsageAll().catch(() => {});
   fitTerminals();
@@ -3849,7 +4019,7 @@ async function openPanel(tab, reveal = true) {
 $$("#panel-tabs button").forEach(
   (b) => (b.onclick = () => openPanel(b.dataset.tab).catch(error)),
 );
-$("#panel-refresh").onclick = () => refreshPanel().catch(error);
+$("#panel-refresh").onclick = busy($("#panel-refresh"), () => refreshPanel());
 async function refreshPanel() {
   const token = ++panelGeneration;
   $("#panel-context").textContent =
@@ -5470,7 +5640,11 @@ function paintPick() {
   const p = browserPage?.picked;
   $("#picked").hidden = !p;
   if (p) $("#picked-label").textContent = p.selector || tr("Seçili öğe");
-  $("#browser-notice").textContent = browserPage?.picking
+  $("#browser-notice").textContent = browserPage?.loadError
+    ? tr(browserPage.loadError)
+    : browserPage?.loadNotice
+      ? tr(browserPage.loadNotice)
+    : browserPage?.picking
     ? tr("Sayfada bir öğeye tıkla. İptal: Esc veya Seçimi iptal et.")
     : browserPage?.mode === "chrome"
       ? tr("Chrome penceresi bağlı.")
@@ -5552,6 +5726,14 @@ async function pollBrowser() {
     paintPick();
     if (document.activeElement !== $("#address")) $("#address").value = p.url;
     if (changed) paintBrowserTabs();
+    if (p.loadError) {
+      inspectedDocument = null;
+      browserJson = null;
+      jsonVisible = false;
+      paintJson();
+      scheduleViewport();
+      return;
+    }
     if (
       !p.picking &&
       !p.picked &&
@@ -5651,10 +5833,26 @@ async function hideBrowser() {
     await api("browser", "hide");
   } catch {}
 }
+function browserViewportBounds() {
+  const surface=$("#browser-surface").getBoundingClientRect();
+  const panel=$("#panel-browser").getBoundingClientRect();
+  const lower=$(".browser-lower").getBoundingClientRect();
+  const x=Math.max(0,surface.left,panel.left,lower.left),y=Math.max(0,surface.top,panel.top,lower.top);
+  const right=Math.min(innerWidth,surface.right,panel.right,lower.right),bottom=Math.min(innerHeight,surface.bottom,panel.bottom,lower.bottom);
+  const width=right-x,height=bottom-y;
+  return [x,y,width,height].every(Number.isFinite)&&width>=1&&height>=1?{x,y,width,height}:null;
+}
+let scheduledViewport = null;
 function scheduleViewport() {
   clearTimeout(viewportTimer);
-  return new Promise((resolve) => {
-    viewportTimer = setTimeout(async () => {
+  if(!scheduledViewport) {
+    const request={};
+    request.promise=new Promise(resolve=>{request.resolve=resolve;});
+    scheduledViewport=request;
+  }
+  const request=scheduledViewport;
+  viewportTimer = setTimeout(async () => {
+      scheduledViewport=null;
       try {
         paintJson();
         if (
@@ -5677,22 +5875,20 @@ function scheduleViewport() {
           );
           return;
         }
-        const r = $("#browser-surface").getBoundingClientRect();
+        const bounds=browserViewportBounds();
+        if(!bounds){await hideBrowser();return;}
         await api("browser", "viewport", {
           sessionId: focusId,
           pageId: browserPage.id,
-          x: r.x,
-          y: r.y,
-          width: r.width,
-          height: r.height,
+          ...bounds,
           visible: true,
         });
       } catch {
       } finally {
-        resolve();
+        request.resolve();
       }
     }, 50);
-  });
+  return request.promise;
 }
 
 async function initialize() {
@@ -5809,6 +6005,7 @@ async function initialize() {
     if (workspaceMenu.matches(":popover-open")) positionWorkspaceMenu();
   });
   new ResizeObserver(scheduleViewport).observe($("#browser-surface"));
+  $("#panel-browser").addEventListener("scroll",scheduleViewport,true);
   new ResizeObserver(() => {
     fitTerminals();
     scheduleViewport();
@@ -5840,6 +6037,7 @@ async function initialize() {
 initChatControls();
 initVerificationControls();
 initSessionUsage();
+initSidebarTools();
 initialize().catch(error);
 setInterval(() => {
   if (document.visibilityState === "visible")

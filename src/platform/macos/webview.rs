@@ -8,6 +8,174 @@ use objc2_web_kit::{WKContentWorld, WKSnapshotConfiguration, WKWebView};
 use serde_json::{json, Value};
 use std::{sync::{Arc, Mutex}, time::Duration};
 
+#[derive(Clone)]
+pub(crate) enum NavigationEvent {
+    Started,
+    Finished,
+    Failed(&'static str),
+}
+
+// WKWebView keeps its delegate weakly. Retain this observer on the webview,
+// but keep the original delegate weak: Wry's delegate can itself retain the view.
+// All policy, authentication and other optional methods still go to Wry.
+mod navigation_observer {
+    use super::*;
+    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+    use objc2::rc::{Retained, Weak};
+    use objc2::runtime::{NSObject, Sel};
+    use objc2_foundation::NSObjectProtocol;
+    use objc2_web_kit::{WKNavigation, WKNavigationDelegate};
+    use std::{cell::Cell, sync::atomic::{AtomicUsize, Ordering}};
+
+    type Handler = Arc<dyn Fn(NavigationEvent) + Send + Sync>;
+    static KEY: u8 = 0;
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_setAssociatedObject(object: *mut AnyObject, key: *const std::ffi::c_void, value: *mut AnyObject, policy: usize);
+    }
+    pub(super) struct Ivars {
+        original: Weak<AnyObject>,
+        current: Cell<usize>,
+        handler: Handler,
+    }
+    impl Drop for Ivars {
+        fn drop(&mut self) { LIVE.fetch_sub(1, Ordering::SeqCst); }
+    }
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "WorkflowNavigationObserver"]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Ivars]
+        struct Observer;
+        unsafe impl NSObjectProtocol for Observer {}
+        impl Observer {
+            #[unsafe(method(respondsToSelector:))]
+            fn responds(&self, selector: Sel) -> bool {
+                let own: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
+                own || self.supports(selector)
+            }
+            #[unsafe(method_id(forwardingTargetForSelector:))]
+            fn forward(&self, _: Sel) -> Option<Retained<AnyObject>> { self.ivars().original.load() }
+        }
+        unsafe impl WKNavigationDelegate for Observer {
+            #[unsafe(method(webView:didStartProvisionalNavigation:))]
+            fn started(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
+                if let Some(navigation) = navigation {
+                    self.ivars().current.set(Self::token(Some(navigation)));
+                    (self.ivars().handler)(NavigationEvent::Started);
+                }
+                if let Some(original) = self.original(sel!(webView:didStartProvisionalNavigation:)) {
+                    let _: () = unsafe { msg_send![&*original, webView: view, didStartProvisionalNavigation: navigation] };
+                }
+            }
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn finished(&self, view: &WKWebView, navigation: &WKNavigation) {
+                if self.ivars().current.get() == Self::token(Some(navigation)) {
+                    self.ivars().current.set(0);
+                    (self.ivars().handler)(NavigationEvent::Finished);
+                }
+                if let Some(original) = self.original(sel!(webView:didFinishNavigation:)) {
+                    let _: () = unsafe { msg_send![&*original, webView: view, didFinishNavigation: navigation] };
+                }
+            }
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn failed_provisional(&self, view: &WKWebView, navigation: Option<&WKNavigation>, error: &NSError) {
+                if let Some(original) = self.original(sel!(webView:didFailProvisionalNavigation:withError:)) {
+                    let _: () = unsafe { msg_send![&*original, webView: view, didFailProvisionalNavigation: navigation, withError: error] };
+                }
+                self.failed(navigation, error);
+            }
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            fn navigation_failed(&self, view: &WKWebView, navigation: Option<&WKNavigation>, error: &NSError) {
+                if let Some(original) = self.original(sel!(webView:didFailNavigation:withError:)) {
+                    let _: () = unsafe { msg_send![&*original, webView: view, didFailNavigation: navigation, withError: error] };
+                }
+                self.failed(navigation, error);
+            }
+            #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+            fn terminated(&self, view: &WKWebView) {
+                if let Some(original) = self.original(sel!(webViewWebContentProcessDidTerminate:)) {
+                    let _: () = unsafe { msg_send![&*original, webViewWebContentProcessDidTerminate: view] };
+                }
+                self.ivars().current.set(0);
+                (self.ivars().handler)(NavigationEvent::Failed("Tarayıcı sayfası kapandı. Sayfayı yeniden yükle."));
+            }
+        }
+    );
+    impl Observer {
+        fn token(navigation: Option<&WKNavigation>) -> usize { navigation.map_or(0, |n| n as *const _ as usize) }
+        fn supports(&self, selector: Sel) -> bool { self.original(selector).is_some() }
+        fn original(&self, selector: Sel) -> Option<Retained<AnyObject>> {
+            self.ivars().original.load().filter(|object| unsafe { msg_send![&**object, respondsToSelector: selector] })
+        }
+        fn failed(&self, navigation: Option<&WKNavigation>, error: &NSError) {
+            if self.ivars().current.get() == 0 || self.ivars().current.get() != Self::token(navigation) { return; }
+            self.ivars().current.set(0);
+            let domain = error.domain().to_string();
+            let code = error.code();
+            if domain == "NSURLErrorDomain" && code == -999 { return; } // superseded/cancelled navigation
+            let message = if domain == "NSURLErrorDomain" {
+                match code {
+                    -1001 => "Sayfa yüklenemedi. Bağlantı zaman aşımına uğradı.",
+                    -1206..=-1200 => "Sayfanın sertifikası doğrulanamadı. Güvenli bağlantıyı kontrol et.",
+                    -1022 => "Bu sayfanın yüklenmesi macOS ağ güvenliği tarafından engellendi.",
+                    _ => "Sayfa yüklenemedi. Ağ bağlantısını ve adresi kontrol et.",
+                }
+            } else { "Sayfa yüklenemedi. Ağ bağlantısını ve adresi kontrol et." };
+            (self.ivars().handler)(NavigationEvent::Failed(message));
+        }
+    }
+    pub(super) fn install(view: &WKWebView, handler: Handler) -> Result<()> {
+        let original: *mut AnyObject = unsafe { msg_send![view, navigationDelegate] };
+        let original = unsafe { Retained::retain(original) }.context("Tarayıcı gezinmesi izlenemedi.")?;
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        let observer = Observer::alloc(MainThreadMarker::new().expect("Tauri main thread")).set_ivars(Ivars {
+            original: Weak::from_retained(&original), current: Cell::new(0), handler,
+        });
+        let observer: Retained<Observer> = unsafe { msg_send![super(observer), init] };
+        unsafe {
+            objc_setAssociatedObject(view as *const _ as *mut AnyObject, &KEY as *const _ as *const _, Retained::as_ptr(&observer) as *mut AnyObject, 1);
+            let _: () = msg_send![view, setNavigationDelegate: &*observer];
+        }
+        Ok(())
+    }
+    pub(super) fn count() -> usize { LIVE.load(Ordering::SeqCst) }
+}
+
+pub(crate) fn navigation_observer_count() -> usize { navigation_observer::count() }
+
+pub(crate) async fn observe_navigation(view: &tauri::Webview, handler: Arc<dyn Fn(NavigationEvent) + Send + Sync>) -> Result<()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    view.with_webview(move |platform| {
+        let web = unsafe { &*platform.inner().cast::<WKWebView>() };
+        let _ = send.send(navigation_observer::install(web, handler));
+    })?;
+    receive.await.context("Tarayıcı kapandı")?
+}
+
+// Keep opener's default link behavior in trusted app/Teams windows, while
+// external browser pages use their owned native navigation and popup handler.
+// This is installed only on macOS, alongside opener's unchanged IPC handlers.
+const SCOPED_OPENER_SCRIPT: &str = r#"(()=>{
+const runtime=window.__TAURI_INTERNALS__;
+const label=runtime?.metadata?.currentWebview?.label;
+if(!label||label.startsWith('page-'))return;
+window.addEventListener('click',event=>{
+ if(event.defaultPrevented||event.button!==0||event.metaKey||event.altKey)return;
+ const anchor=event.composedPath().find(node=>node?.nodeType===1&&node.tagName?.toUpperCase()==='A');
+ if(!anchor?.href||(anchor.target!=='_blank'&&!event.ctrlKey&&!event.shiftKey))return;
+ let address;try{address=new URL(anchor.href);}catch{return;}
+ if(!['http:','https:','mailto:','tel:'].includes(address.protocol))return;
+ event.preventDefault();
+ runtime.invoke('plugin:opener|open_url',{url:address.href});
+});
+})()"#;
+
+pub(crate) fn scoped_opener_links() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("workflow-external-links").js_init_script(SCOPED_OPENER_SCRIPT.to_owned()).build()
+}
+
 pub(crate) async fn evaluate(view: &tauri::Webview, script: &str) -> Result<Value> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let send = Arc::new(Mutex::new(Some(send)));
@@ -108,7 +276,7 @@ fn key(value: &str) -> (String, u16) {
 
 pub(crate) async fn input(view: &tauri::Webview, method: &str, args: Value) -> Result<Value> {
     if method == "Input.dispatchMouseEvent" && args["type"] == "mouseWheel" {
-        return evaluate(view, &format!("(()=>{{const e=document.elementFromPoint({},{});let w=e;while(w&&w!==document.body&&w.scrollHeight<=w.clientHeight)w=w.parentElement;(w||document.scrollingElement).scrollBy({},{});return true}})()",
+        return evaluate(view, &format!("(()=>{{const e=document.elementFromPoint({},{});let w=e;while(w&&w!==document.body&&w.scrollHeight<=w.clientHeight)w=w.parentElement;(w&&w!==document.body&&w!==document.documentElement?w:(document.scrollingElement||document.body)).scrollBy({},{});return true}})()",
             args["x"],args["y"],args["deltaX"],args["deltaY"])).await;
     }
     let method = method.to_owned();

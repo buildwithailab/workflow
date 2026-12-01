@@ -62,7 +62,9 @@
             <button id="manage-session-templates" type="button">Şablonları yönet</button>
           </div>
         </div>
+        <div class="sidebar-connections">
         <div class="teams-control" data-state="disconnected">
+          <button id="teams" type="button" aria-label="Teams’e bağlan">
           <span class="teams-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24">
               <circle cx="13.5" cy="6" r="3" fill="currentColor" opacity=".8"/>
@@ -79,14 +81,15 @@
               <small id="teams-state" aria-live="polite">Giriş gerekli</small>
             </span>
           </span>
-          <button id="teams" type="button" aria-label="Teams’e bağlan">
-            <span id="teams-action">Bağlan</span><span aria-hidden="true">›</span>
+            <span id="teams-action" hidden>Bağlan</span>
           </button>
           <button class="icon" id="teams-edit" type="button" title="Teams hedefini düzenle" aria-label="Teams hedefini düzenle" aria-haspopup="dialog" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <path d="m15 5 4 4M4 20l1-5L16 4a2.8 2.8 0 0 1 4 4L9 19l-5 1Z"/>
             </svg>
           </button>
+        </div>
+        <div id="sidebar-tools" class="sidebar-tools" role="group" aria-label="Araçlar"></div>
         </div>
         <div class="session-list-heading">
           <h2 id="session-list-title" class="grow">Oturumlar</h2>
@@ -112,6 +115,18 @@
           <h1 id="project-title">Çalışma alanı</h1>
           <span class="badge" id="session-count">0 oturum</span>
           <div class="grow"></div>
+          <div id="toolbar-quota" hidden>
+            <button id="toolbar-quota-toggle" class="quiet" type="button" aria-label="Sağlayıcı kotası" title="Sağlayıcı kotası" aria-expanded="false" aria-controls="toolbar-quota-popover">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.6 18.4a9 9 0 1 1 12.8 0M12 4v2M5.6 7.6 7 9M18.4 7.6 17 9M12 13l4-4"/><circle cx="12" cy="13" r="1"/></svg>
+              <span id="toolbar-quota-summary" aria-hidden="true">—</span>
+              <span id="toolbar-quota-meter" hidden><i></i></span>
+            </button>
+            <section id="toolbar-quota-popover" class="toolbar-quota-popover" popover="auto" aria-label="Sağlayıcı kotası">
+              <div class="toolbar-quota-head"><div><strong id="toolbar-quota-provider"></strong><div id="toolbar-quota-account" class="help"></div></div><button id="toolbar-quota-refresh" class="icon quiet" type="button" aria-label="Yenile" title="Yenile"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-2L20 8M4 16l2.3 3A7 7 0 0 0 18 17"/></svg></button></div>
+              <div id="toolbar-quota-windows"></div>
+              <div id="toolbar-quota-updated" class="help"></div>
+            </section>
+          </div>
           <button class="icon quiet" id="notifications-toggle" type="button" title="Bildirimler" aria-label="Bildirimler" aria-haspopup="dialog" aria-expanded="false" aria-controls="notification-list">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
             <span id="notifications-count" hidden></span>
@@ -516,6 +531,7 @@
     </div>
     <dialog id="dialog">
       <header class="dialog-header">
+        <button class="icon quiet" id="dialog-back" type="button" title="Geri" aria-label="Geri" hidden>←</button>
         <h2 id="dialog-title"></h2>
         <button class="icon quiet" id="dialog-close" aria-label="Kapat">
           ×
@@ -546,6 +562,7 @@
     <script src="session-usage.js"></script>
     <script src="notifications.js"></script>
     <script src="atlassian.js"></script>
+    <script src="sidebar-tools.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

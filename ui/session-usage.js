@@ -197,8 +197,8 @@ async function saveSessionUsagePreferences(values) {
   renderSessionUsage();
   scheduleSessionUsage(true);
 }
-function openSessionUsageSettings() {
-  modal(tr("Oturum kullanımı"),sessionUsageSettings());
+function openSessionUsageSettings(back = null) {
+  modal(tr("Oturum kullanımı"),sessionUsageSettings(),undefined,undefined,back);
   $("#dialog-footer button").textContent=tr("Kapat");
 }
 function sessionUsageSettings() {

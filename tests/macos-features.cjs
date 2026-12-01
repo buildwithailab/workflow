@@ -1,11 +1,11 @@
 "use strict";
-// Native WKWebView acceptance for the shared features added after macOS 0.1.9.
+// Native WKWebView acceptance for shared desktop features.
 // Every project, account, journal and command is generated in a private fixture.
 const fs=require("node:fs"),path=require("node:path"),os=require("node:os"),cp=require("node:child_process");
 const net=require("node:net"),assert=require("node:assert/strict"),crypto=require("node:crypto");
 assert.equal(process.platform,"darwin");
 const root=path.resolve(__dirname,".."),providers=["codex","claude","copilot"];
-const exe=path.resolve(process.env.WORKFLOW_MAC_TEST_EXE||"target/debug/bundle/macos/Workflow.app/Contents/MacOS/workflow");
+const exe=path.resolve(process.env.WORKFLOW_MAC_TEST_EXE||path.join(root,"target/debug/workflow"));
 const fixture=path.join(root,"target/test-tools/provider-fixture"),children=[],fixtures=[];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
@@ -48,7 +48,13 @@ class Native {
   });}
   eval(script){return this.request("evaluate",{script});}
   run(script){return this.eval(`(()=>{${script};return true})()`);}
-  api(domain,action,args={}){return this.eval(`window.workflow.api(${JSON.stringify(domain)},${JSON.stringify(action)},${JSON.stringify(args)})`);}
+  async api(domain,action,args={}){
+    // Poll outside evaluate so bounded PTY probes can outlast WebKit's 15s reply window.
+    const key=crypto.randomUUID();
+    await this.eval(`(()=>{const replies=window.__nativeFeatureReplies??=new Map();window.workflow.api(${JSON.stringify(domain)},${JSON.stringify(action)},${JSON.stringify(args)}).then(value=>replies.set(${JSON.stringify(key)},{accepted:true,value}),error=>replies.set(${JSON.stringify(key)},{accepted:false,message:String(error?.message??error)}));return true})()`);
+    const result=await until(()=>this.eval(`(()=>{const replies=window.__nativeFeatureReplies;const result=replies?.get(${JSON.stringify(key)});if(result)replies.delete(${JSON.stringify(key)});return result??null})()`),"native API "+domain+"."+action,60000);
+    if(!result.accepted)throw Error(result.message);return result.value;
+  }
   async rejects(domain,action,args,pattern){const result=await this.eval(`window.workflow.api(${JSON.stringify(domain)},${JSON.stringify(action)},${JSON.stringify(args)}).then(()=>({accepted:true}),error=>({accepted:false,message:String(error?.message??error)}))`);assert.equal(result.accepted,false,"the application operation must reject through the live control channel");if(pattern)assert.match(result.message,pattern);}
   async select(id){await this.eval(`(async()=>{await window.workflow.refresh();window.workflow.selectSession(${JSON.stringify(id)},true);return true})()`);}
   async stop(){if(!this.child)return;const child=this.child;assert.equal(child.exitCode,null,"application must still be alive before the Quit test");assert.equal(child.signalCode,null,"application must not have received a signal before Quit");const state=await this.api("app","state");assert(Array.isArray(state.sessions),"the control channel must answer a real application-state request");assert.equal(child.exitCode,null);assert.equal(child.signalCode,null);assert.equal(await this.request("quit"),true,"Quit must be acknowledged");await until(()=>child.exitCode!==null||child.signalCode!==null,"native quit");assert.equal(child.signalCode,null);assert.equal(child.exitCode,0);this.child=null;}
@@ -98,6 +104,34 @@ async function customQuota(){
     step="custom quota "+provider+" slash query";
     const commands={[provider]:{kind:"provider",command:"/usage-fixture:spend"}};await h.api("app","usage_commands_save",{commands});
     let q=await h.api("app","provider_usage",{provider,refresh:true});assert.equal(q.state,"ready");assert.equal(q.windows[0].remainingPercent,75);assert(!JSON.stringify(q).includes("Synthetic hook result"));
+    if(provider!=="codex"){
+      const selected=sessions.find(s=>s.provider===provider);
+      const scoped=await h.api("app","provider_usage",{provider,sessionId:selected.id,refresh:true});assert.equal(scoped.state,"ready");
+      assert.equal(fs.realpathSync(fs.readFileSync(path.join(h.project,`quota-cwd-${provider}.txt`),"utf8")),fs.realpathSync(selected.directory));
+      const processFile=path.join(h.project,`quota-process-${provider}.txt`),previous=fs.readFileSync(processFile,"utf8");
+      assert.equal((await h.api("app","provider_usage",{provider,sessionId:sessions.find(s=>s.provider!==provider).id,refresh:true})).state,"unavailable");
+      assert.equal(fs.readFileSync(processFile,"utf8"),previous,"mismatched session context starts no probe");
+    }
+    if(provider==="claude"){
+      fs.writeFileSync(path.join(h.project,"quota-delayed-fixture"),"");const started=Date.now();
+      try{const delayed=await h.api("app","provider_usage",{provider,sessionId:sessions.find(s=>s.provider===provider).id,refresh:true});assert.equal(delayed.state,"ready");assert.equal(delayed.windows[0].remainingPercent,75);assert(Date.now()-started>=26000,"real startup plus command exceeds the old shared deadline");}
+      finally{fs.rmSync(path.join(h.project,"quota-delayed-fixture"),{force:true});}
+    }
+    for(const kind of ["changed","identical","partial"]){
+      fs.writeFileSync(path.join(h.project,"quota-stale-fixture"),"");
+      if(kind==="identical")fs.writeFileSync(path.join(h.project,"quota-identical-fixture"),"");
+      if(kind==="partial")fs.writeFileSync(path.join(h.project,"quota-partial-fixture"),"");
+      const before=Date.now();
+      try{const refreshed=await h.api("app","provider_usage",{provider,refresh:true});assert.equal(refreshed.state,"ready");assert.equal(refreshed.windows[0].remainingPercent,75);assert(Date.now()-before>=1300,"startup quota and cursor traffic are not a fresh response");}
+      finally{for(const marker of ["quota-stale-fixture","quota-identical-fixture","quota-partial-fixture"])fs.rmSync(path.join(h.project,marker),{force:true});}
+    }
+    fs.writeFileSync(path.join(h.project,"quota-cursor-fixture"),"");
+    if(provider==="claude")fs.writeFileSync(path.join(h.project,"quota-hint-fixture"),"");
+    try{const before=Date.now(),animated=await h.api("app","provider_usage",{provider,refresh:true});assert.equal(animated.state,"ready");assert.equal(animated.windows[0].remainingPercent,75);assert(Date.now()-before<15000,"stable measurements do not wait for silent cursor bytes");}
+    finally{for(const marker of ["quota-cursor-fixture","quota-hint-fixture"])fs.rmSync(path.join(h.project,marker),{force:true});}
+    fs.writeFileSync(path.join(h.project,"quota-changing-fixture"),"");
+    try{const changing=await h.api("app","provider_usage",{provider,refresh:true});assert.equal(changing.state,"ready");assert.equal(changing.windows[0].remainingPercent,25,"changing values restart the stability interval");}
+    finally{fs.rmSync(path.join(h.project,"quota-changing-fixture"),{force:true});}
     const s=sessions.find(s=>s.provider===provider);assert.deepEqual(await h.api("history","list",{id:s.id}),[]);assert.equal((await h.api("history","discover",{id:s.id})).found,false);
     await assert.rejects(()=>h.api("history","bind",{id:s.id,conversationId:fs.readFileSync(path.join(h.project,`quota-last-id-${provider}.txt`),"utf8")}));
     if(provider==="codex")assert.notEqual(fs.readFileSync(path.join(h.project,"quota-cwd-codex.txt"),"utf8"),s.directory);
@@ -132,6 +166,33 @@ async function customQuota(){
   const pids=providers.map(provider=>Number(fs.readFileSync(path.join(h.project,`quota-process-${provider}.txt`),"utf8")));
   assert(pids.every(alive),"all three pending quota children must be alive before quit");
   await h.stop();for(const pid of pids)await until(()=>!alive(pid),"owned quota probe stopped");passed("native quit stops all three independent quota processes and reset is blocked while a query owns data");
+}
+async function quotaScopes(){
+  step="quota session scope";const h=new Native("quota-scope");
+  fs.writeFileSync(path.join(h.project,"quota-values.txt"),"1\n4");fs.writeFileSync(path.join(h.project,"quota-native-id.txt"),crypto.randomUUID());fs.writeFileSync(path.join(h.project,"quota-timestamp.txt"),new Date().toISOString());
+  await h.start();const project=await h.projectCard();
+  for(const provider of providers){
+    step=provider+" late native quota scope";
+    const first=await h.session(project,provider,{workspaceMode:"isolated"}),second=await h.session(project,provider,{workspaceMode:"isolated"});
+    await h.api("app","usage_commands_save",{commands:{[provider]:{kind:"provider",command:"/usage-fixture:spend"}}});
+    await h.select(first.id);await h.eval(`refreshProviderUsage(${JSON.stringify(provider)},'default',true)`);
+    await until(()=>h.eval(`providerAccount(${JSON.stringify(provider)},'default')?.usageScope===${JSON.stringify(first.id)}&&!usageInFlight.size`),"initial native quota scope");
+    fs.writeFileSync(path.join(h.project,"quota-delayed-fixture"),"");
+    const processFile=path.join(h.project,`quota-process-${provider}.txt`);fs.rmSync(processFile,{force:true});
+    await h.eval(`(()=>{const account=providerAccount(${JSON.stringify(provider)},'default');let scope=account.usageScope;window.nativeScopeWrites=[];Object.defineProperty(account,'usageScope',{configurable:true,enumerable:true,get:()=>scope,set:value=>{scope=value;window.nativeScopeWrites.push(value)}});refreshProviderUsage(${JSON.stringify(provider)},'default',true);return true})()`);
+    await until(()=>fs.existsSync(processFile),"delayed scoped probe spawned");const previousPid=Number(fs.readFileSync(processFile,"utf8"));
+    fs.rmSync(path.join(h.project,"quota-delayed-fixture"),{force:true});await h.select(second.id);
+    assert.equal(await h.eval(`providerUsageValue(${JSON.stringify(provider)},providerAccount(${JSON.stringify(provider)},'default'))`),null,"old session data is unavailable in the new session");
+    assert.equal(await h.eval("document.querySelector('#toolbar-quota-summary').textContent"),"—");
+    await until(()=>h.eval(`providerAccount(${JSON.stringify(provider)},'default')?.usageScope===${JSON.stringify(second.id)}&&!usageInFlight.size`),"fresh selected native quota",40000);
+    assert.deepEqual(await h.eval("window.nativeScopeWrites"),[second.id],"late successful result never restores the previous scope");
+    assert.equal(await h.eval("document.querySelector('#toolbar-quota-summary').textContent"),"75%");
+    if(provider!=="codex")assert.equal(fs.realpathSync(fs.readFileSync(path.join(h.project,`quota-cwd-${provider}.txt`),"utf8")),fs.realpathSync(second.directory));
+    await until(()=>!alive(previousPid)&&!alive(Number(fs.readFileSync(processFile,"utf8"))),"both scoped probes stopped");
+    await h.eval(`(()=>{const account=providerAccount(${JSON.stringify(provider)},'default'),scope=account.usageScope;Object.defineProperty(account,'usageScope',{configurable:true,enumerable:true,writable:true,value:scope});return true})()`);
+    passed(provider+" native selected-session quota: late success discarded, unknown while pending, correct replacement scope and owned child cleanup");
+  }
+  assert.deepEqual((await h.api("app","state")).active,[]);await h.stop();
 }
 function journal(h,s,thread){
   const timestamp=new Date().toISOString(),provider=s.provider;
@@ -200,13 +261,17 @@ async function verification(){
   await h.stop();await h.start();for(const s of sessions)assert.deepEqual(await h.api("verification","state",{id:s.id}),retained[s.id]);assert.deepEqual((await h.api("app","state")).active,[]);assert(await h.eval("document.querySelector('#verification-panel').hidden"));await h.stop();passed("every private checklist and report field survives native restart with a collapsed panel and no automatic terminals");
 }
 async function questions(){
-  step="native custom question";const h=new Native("questions");for(const marker of ["chat-terminal-fixture","chat-interaction-fixture"])fs.writeFileSync(path.join(h.project,marker),"");await h.start();const p=await h.projectCard();
+  step="native custom question";const h=new Native("questions"),longQuestions=process.env.WORKFLOW_MAC_LONG_QUESTIONS==="1";for(const marker of ["chat-terminal-fixture","chat-interaction-fixture",...(longQuestions?["long-question-fixture"]:[])])fs.writeFileSync(path.join(h.project,marker),"");await h.start();const p=await h.projectCard();
   for(const provider of providers){
     const s=await h.session(p,provider),thread=crypto.randomUUID();journal(h,s,thread);await h.api("history","bind",{id:s.id,conversationId:thread});const run=await h.api("terminal","start",{id:s.id});await h.select(s.id);await h.run("document.querySelector('#session-chat-view').click()");
     const ticket=await until(async()=>(await h.api("chat","read",{id:s.id})).ticket,"question initial composer");await h.api("chat","send",{id:s.id,text:"Synthetic native question",...ticket});
     await until(async()=>(await h.api("chat","read",{id:s.id})).terminalPrompt?.kind==="approval","question permission");await h.api("terminal","write",{id:s.id,runId:run.runId,data:"1\r"});
-    let old;for(const choice of [2,1]){const menu=await until(async()=>{const menu=(await h.api("chat","read",{id:s.id})).terminalPrompt?.menu;return menu&&menu.key!==old&&menu;},"native choice menu");await h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...menu,choice});old=menu.key;}
+    let old,previous;for(const choice of [2,1]){const menu=await until(async()=>{const menu=(await h.api("chat","read",{id:s.id})).terminalPrompt?.menu;return menu&&menu.key!==old&&menu;},"native choice menu");if(previous){if(longQuestions)assert(menu.descriptions[0].includes("Generated continuation detail 15"));await assert.rejects(()=>h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...previous,choice}));}await h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...menu,choice});old=menu.key;previous=menu;}
     const menu=await until(async()=>{const m=(await h.api("chat","read",{id:s.id})).terminalPrompt?.menu;return m&&m.key!==old&&m;},"native custom answer menu");assert.equal(menu.customChoice,3);
+    if(longQuestions)assert(menu.descriptions[0].includes("Generated continuation detail 9"));
+    await assert.rejects(()=>h.api("chat","answer_prompt",{id:s.id,runId:crypto.randomUUID(),...menu,choice:1}));
+    await assert.rejects(()=>h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...menu,inputRevision:menu.inputRevision+1,choice:1}));
+    await assert.rejects(()=>h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...menu,key:previous.key,choice:1}));
     await until(()=>h.eval("!!document.querySelector('#chat-terminal-prompt .chat-custom-input')"),"native custom input");
     const text="Yalnızca sentetik yapılandırmayı güncelle.";await h.eval(`(()=>{const input=document.querySelector('#chat-terminal-prompt .chat-custom-input');input.value=${JSON.stringify(text)};input.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
     await assert.rejects(()=>h.api("chat","answer_prompt",{id:s.id,runId:run.runId,...menu,text:"invalid\nanswer"}));assert.equal(await h.eval("document.querySelector('#chat-terminal-prompt .chat-custom-input').value"),text);
@@ -302,10 +367,11 @@ async function memory(){
 }
 async function main(){
   assert(fs.existsSync(fixture));const selected=process.argv[2]||"all";
-  assert(["all","path","models","quota","usage","verification","questions","maintenance","github","deadlines","network","storage","memory"].includes(selected),"unknown native test group");
+  assert(["all","path","models","quota","quota-scope","usage","verification","questions","maintenance","github","deadlines","network","storage","memory"].includes(selected),"unknown native test group");
   if(selected==="path"||selected==="all")await pathQuota();
   if(selected==="models"||selected==="all")await catalogs();
   if(selected==="quota"||selected==="all")await customQuota();
+  if(selected==="quota-scope"||selected==="all")await quotaScopes();
   if(selected==="usage"||selected==="all")await sessionUsage();
   if(selected==="verification"||selected==="all")await verification();
   if(selected==="questions"||selected==="all")await questions();

@@ -120,7 +120,7 @@ fn dictionary(entries: &[(Ref, Ref)]) -> Result<Owned> {
 
 fn validate_target(target: &str) -> Result<()> {
     let suffix = target.strip_prefix(PREFIX).ok_or_else(|| anyhow!(FAILED))?;
-    let profile = suffix.strip_suffix(".jira").or_else(|| suffix.strip_suffix(".confluence"))
+    let profile = suffix.strip_suffix(".jira").or_else(|| suffix.strip_suffix(".confluence")).or_else(|| suffix.strip_suffix(".bitbucket"))
         .ok_or_else(|| anyhow!(FAILED))?;
     if profile.len() != 64 || !profile.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(anyhow!(FAILED));
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     #[ignore = "Requires the real macOS Keychain; uses and removes only random synthetic production-namespace targets"]
     fn native_crud_overwrite_isolation_and_cleanup() -> Result<()> {
-        for provider in ["jira", "confluence"] {
+        for provider in ["jira", "confluence", "bitbucket"] {
             let item = Synthetic::new(provider);
             let other = Synthetic::new(provider);
             assert!(read(&item.target)?.is_none(), "new synthetic target was not empty");

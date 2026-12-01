@@ -197,6 +197,7 @@ module.exports = async function testVerificationDelivery({ start, stop, api, mcp
       await checkBinding();
       await api("terminal", "stop", { id, runId });
       assert.equal((await state()).reason, "stopped");
+      await until(async () => !(await api("app", "state")).active.some(run => run.id === id), "owned terminal exit completed before restart");
       const next = await api("terminal", "start", { id });
       assert(next.runId !== runId, "restart creates a new run");
       await ready();

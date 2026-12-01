@@ -11,7 +11,7 @@ fn validate(target: &str) -> Result<()> {
     };
     if profile.len() != 64
         || !profile.bytes().all(|b| b.is_ascii_hexdigit())
-        || !matches!(kind, "jira" | "confluence")
+        || !matches!(kind, "jira" | "confluence" | "bitbucket")
     {
         bail!(ERROR);
     }

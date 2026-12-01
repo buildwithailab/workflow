@@ -15,6 +15,12 @@ Start with one session and add more as needed. This example uses five.
 
 [Session links](#share-context-across-sessions) · [Workflow MCP](#how-workflow-mcp-works) · [Browser testing](#from-local-preview-to-browser-evidence) · [Add-ons](#use-add-ons-in-selected-sessions) · [Quick start](#quick-start)
 
+## Choose a session branch
+
+In **New session → Separate workspace → Git branch**, leave the selection on **Create an automatic branch** to keep the current behavior: Workflow creates its own branch and copies the current working state. Select an existing local branch to open that branch's own files instead; uncommitted changes in the source project stay there. A branch already open in another worktree cannot be selected.
+
+Remote choices use the repository's locally stored remote refs and create a new local tracking branch. If that local name already exists, select the local branch explicitly. Nothing is fetched, committed or pushed automatically. Selected branches are preserved when session creation fails. Git-free folders and repositories without an initial commit retain isolated folder copies.
+
 ## Share context across sessions
 
 The example adds an **Open / Closed / All** filter to a local issue tracker. The selected status should survive a reload through the URL, and the API should reject invalid status values. Implementation owns the code and serves the preview from its workspace. The other four sessions contribute requirements, findings, test evidence, or release notes.
@@ -65,6 +71,7 @@ When session tools are enabled, Workflow configures the provider CLI to use its 
 | Show the Teams window | `teams_open` | An existing Workflow Teams Web window and a user request to see it |
 | Read or search Jira issues | `jira_read_issue`, `jira_search` | A Jira Data Center connection saved in Settings |
 | Read or search Confluence pages | `confluence_read_page`, `confluence_search` | A Confluence Data Center connection saved in Settings |
+| Review Bitbucket repositories and pull requests | `bitbucket_list_repositories`, `bitbucket_list_pull_requests`, `bitbucket_read_pull_request`, `bitbucket_pull_request_changes`, `bitbucket_read_pull_request_diff` | A Bitbucket Data Center connection saved in Settings |
 
 A work request goes to an existing session. When you accept it in Workflow, it becomes a draft in that session's terminal. You submit the draft, and the receiving agent can report the outcome for the originating session to read.
 
@@ -72,11 +79,13 @@ To send a Teams message from an agent session, choose **Connect** in the Teams s
 
 Choose **Open** in the Teams row or ask the agent to show Teams to inspect the existing Teams Web window. If an unsent draft blocks a send, Workflow shows that window for you to review the draft. Close the Teams window to hide it again.
 
-### Jira and Confluence connections
+Use **Session options > Workflow tools connection** to check whether the provider requested the current run's tool catalog. This is separate from account sign-in and does not start a session or send a prompt. If the catalog has not been requested, inspect the provider's `/mcp` screen for disabled servers, startup errors or organization restrictions. Configuration changes apply on the next explicit session start.
 
-Open **Settings → Connections** and enter each application's HTTPS base address and personal access token. Include a context path such as `/jira` or `/confluence` when your server uses one. **Test connection** checks access without saving; **Save** verifies and stores the connection in Windows Credential Manager or macOS Keychain. Leave the token blank to retain it for the same address. **Remove connection** revokes Workflow's saved access without changing the server account.
+### Jira, Confluence and Bitbucket connections
 
-Sessions with MCP tools enabled can read issues, comments and linked page references, search Jira with JQL, and read or search Confluence pages. Ask the session to inspect an issue key or page ID. Returned content is sent to the session's selected model as reference data; the token is not. These tools do not edit issues or pages, download attachments, or follow arbitrary authenticated URLs. This connection supports Data Center personal access tokens; Cloud authentication is not supported. Server permissions and personal access token support must be enabled by your administrator.
+Open **Settings → Connections** and enter each application's HTTPS base address and personal access token. Include a context path such as `/jira`, `/confluence` or `/bitbucket` when your server uses one. **Test connection** checks access without saving; **Save** verifies and stores the connection in Windows Credential Manager or macOS Keychain. Leave the token blank to retain it for the same address. **Remove connection** revokes Workflow's saved access without changing the server account.
+
+Sessions with MCP tools enabled can read issues, comments and linked page references, search Jira with JQL, and read or search Confluence pages. Ask the session to inspect an issue key or page ID. Returned content is sent to the session's selected model as reference data; the token is not. These tools do not edit issues or pages, download attachments, or follow arbitrary authenticated URLs. This connection supports Data Center personal access tokens; Cloud authentication is not supported. Server permissions and personal access token support must be enabled by your administrator. Bitbucket tools list accessible repositories, inspect pull requests and changed paths, and read a bounded per-file diff. They do not merge, approve, comment or modify remote content. Diff reads exclude common sensitive filenames and detected credentials. Pagination returns the server-provided next cursor.
 
 ## From local preview to browser evidence
 
@@ -116,7 +125,7 @@ For checks in Chrome, Workflow can open a tab in a dedicated Chrome profile.
 
 The Add-on Library previews the pinned version, installed skill files, and any setup command before installation. Workflow verifies the Windows x64 OpenSpec download before running its initializer, and verifies each skill from the pinned Ponytail revision. Existing installations can be upgraded from the library.
 
-Workflow MCP checks the target project's and session workspace's `.workflowignore` rules before sharing a file. It also blocks common sensitive filenames and detected credentials. The local warning before opening a session shows paths only. A provider's own shell and file tools follow that provider's access settings.
+Workflow MCP checks the target project's and session workspace's `.workflowignore` rules before sharing a file. It also blocks common sensitive filenames and detected credentials. The local warning before opening a session shows paths only. Scan findings are not an access sandbox. Workflow can remember the review for that session until the application closes; files added or changed later do not trigger another automatic warning. Use **Session menu → Rescan workspace** to check again or disable repeat-scan skipping. New sessions, changed workspace identities and application restarts require a fresh review. Rollback snapshots and the final full source verification are always retained. A provider's own shell and file tools follow that provider's access settings.
 
 Choose **Current folder and branch** to work directly in the project. Choose **Separate workspace** to work in a Git worktree when the project has an initial commit, or a folder copy otherwise. Workflow also supports projects without Git.
 

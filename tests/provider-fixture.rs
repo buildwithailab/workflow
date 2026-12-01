@@ -47,6 +47,12 @@ fn main() -> io::Result<()> {
         );
     }
     if !login {
+        if let Ok(client) = fs::read_to_string(env::current_dir()?.join("provider-mcp-client-fixture")) {
+            let status = std::process::Command::new("node")
+                .arg(client.trim()).args(env::args().skip(1)).status()?;
+            assert!(status.success(), "Provider MCP startup discovery failed");
+            println!("Workflow MCP discovery and saved connections verified.");
+        }
         let instructions = match provider.as_str() {
             "claude" => {
                 let snapshot = env::args()
@@ -66,7 +72,7 @@ fn main() -> io::Result<()> {
                 .ok()
                 .and_then(|paths| {
                     let directory = PathBuf::from(paths.rsplit(',').next()?);
-                    fs::read_to_string(directory.join("AGENTS.md")).ok()
+                    fs::read_to_string(directory.join("workflow.instructions.md")).ok()
                 }),
             _ => env::args().find_map(|arg| {
                 arg.strip_prefix("developer_instructions=")
@@ -74,6 +80,9 @@ fn main() -> io::Result<()> {
             }),
         };
         if let Some(instructions) = instructions {
+            if instructions.contains("Workflow integration tools:") {
+                println!("Workflow MCP usage instructions are available.");
+            }
             if instructions.contains("Run the project checks.")
                 || instructions.contains("Verify changes before committing.")
             {
@@ -195,9 +204,10 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
         return verification_terminal(provider);
     }
     let native = provider != "codex";
+    let dim_hint=provider=="claude" && env::current_dir()?.join("chat-hint-fixture").is_file();
     let ready = "\x1b[?2004h\x1b[2J\x1b[H› Ask Codex to do anything\x1b[1;3H";
     let footer = if provider == "claude" {
-        "? for shortcuts"
+        if dim_hint {"shift+tab to cycle"} else {"? for shortcuts"}
     } else {
         "Interactive · Manual Approval"
     };
@@ -205,13 +215,17 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
         print!("\x1b[?2004h\x1b[2J\x1b[H─────────\r\n❯ {draft}\r\n─────────\r\n{footer}");
     };
     if native {
-        show("", footer);
+        show(if dim_hint {"\x1b[2mTry a small change\x1b[22m"} else {""}, footer);
     } else {
         print!("{ready}");
     }
     io::stdout().flush()?;
     let mut input = io::stdin().lock();
     let mut bytes = Vec::new();
+    let mut delayed_draft = false;
+    let draft_mode=fs::read_to_string(env::current_dir()?.join("chat-draft-mode.txt")).unwrap_or_default();
+    let draft_directory=PathBuf::from(env::var_os("WORKFLOW_TEST_INPUT_DIR").unwrap());
+    let mut paste_count=0;
     let mut packet = [0; 1024];
     loop {
         let size = input.read(&mut packet)?;
@@ -219,6 +233,25 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
             return Ok(());
         }
         bytes.extend_from_slice(&packet[..size]);
+        if !draft_mode.is_empty() {
+            fs::create_dir_all(&draft_directory)?;
+            fs::write(draft_directory.join(format!("{provider}-draft-wire.bin")),&bytes)?;
+        }
+        let hold=env::current_dir()?.join("chat-delay-echo-fixture");
+        if hold.is_file() && &packet[..size]==b"x" {
+            let directory=PathBuf::from(env::var_os("WORKFLOW_TEST_INPUT_DIR").unwrap());
+            fs::create_dir_all(&directory)?;
+            fs::write(directory.join(format!("{provider}-delayed-echo.bin")),&packet[..size])?;
+            while hold.is_file() {std::thread::sleep(std::time::Duration::from_millis(10));}
+            if native {show("x",footer);} else {print!("\x1b[?2004h\x1b[2J\x1b[H› x");}
+            io::stdout().flush()?;bytes.clear();delayed_draft=true;continue;
+        }
+        if delayed_draft && matches!(&packet[..size],b"\x15"|b"\x17") {
+            if native {show("",footer);} else {print!("{ready}");}
+            io::stdout().flush()?;bytes.clear();delayed_draft=false;
+            let directory=PathBuf::from(env::var_os("WORKFLOW_TEST_INPUT_DIR").unwrap());
+            fs::write(directory.join(format!("{provider}-delayed-echo-cleared")),b"")?;continue;
+        }
         if native && bytes.starts_with(b"/permissions ") {
             if bytes.last() == Some(&13) {
                 show(
@@ -253,16 +286,36 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
             break;
         }
         if bytes.ends_with(b"\x1b[201~") {
+            paste_count+=1;
             let text = String::from_utf8_lossy(&bytes);
             let mut lines = text
                 .split("\x1b[200~")
                 .skip(1)
                 .filter_map(|line| line.split_once("\x1b[201~").map(|(body, _)| body));
+            if draft_mode=="no-echo" && paste_count==1 {
+                fs::write(draft_directory.join(format!("{provider}-draft-held")),b"")?;
+                let held=env::current_dir()?.join("chat-draft-hold-fixture");
+                while held.is_file(){std::thread::sleep(std::time::Duration::from_millis(10));}
+                let body=lines.next().unwrap_or("");
+                if native {show(body,footer);} else {print!("\x1b[?2004h\x1b[2J\x1b[H› {body}");}
+                io::stdout().flush()?;delayed_draft=true;continue;
+            }
             if native {
-                show(
-                    &lines.collect::<Vec<_>>().join("\r\n").replace('\r', "\r\n"),
-                    footer,
-                );
+                let pasted=lines.collect::<Vec<_>>();
+                if provider=="claude" && !draft_mode.is_empty() && draft_mode!="normal" && draft_mode!="delayed" && paste_count==1 {
+                    let line_count=pasted[0].split('\r').count();
+                    let marker=format!("[Pasted text #1 +{line_count} lines]");
+                    let held=env::current_dir()?.join("chat-draft-hold-fixture");
+                    let hint=if draft_mode=="no-hint"||held.is_file() {footer.to_owned()} else {format!("{footer} · paste again to expand")};
+                    show(&marker,&hint);io::stdout().flush()?;
+                    fs::write(draft_directory.join(format!("{provider}-draft-collapsed")),b"")?;
+                    while held.is_file(){std::thread::sleep(std::time::Duration::from_millis(10));}
+                    if draft_mode=="interrupted" {show(&marker,&format!("{footer} · paste again to expand"));}
+                } else {
+                    if draft_mode=="delayed" {std::thread::sleep(std::time::Duration::from_secs(9));}
+                    let content=if draft_mode=="duplicate" {pasted.join("\r\n")} else {pasted.last().unwrap_or(&"").to_string()};
+                    show(&content.replace('\r',"\r\n"),footer);
+                }
                 io::stdout().flush()?;
             } else if let Some(first) = lines.next() {
                 let mut first_lines = first.lines();
@@ -367,6 +420,7 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
                 } else {
                     format!("\r\n{hint}")
                 };
+                let descriptions=if index>=1 && env::current_dir()?.join("long-question-fixture").is_file() {(0..if index==1 {16} else {10}).map(|n|format!("\r\n    Generated continuation detail {n} for the first choice.")).collect::<String>()} else {descriptions.to_owned()};
                 let mut display = format!("{heading}{title}\r\n{first} 1 - Only one{descriptions}\r\n{second} 2 - All of them\r\n    Apply the change to every file.{other}{note}");
                 if custom && selected == 3 && provider != "codex" && draft.is_empty() {
                     let placeholder = if provider == "claude" {
@@ -495,11 +549,19 @@ fn quota_terminal(provider:&str)->io::Result<()> {
     fs::write(directory.join(format!("quota-cwd-{provider}.txt")),cwd.to_string_lossy().as_bytes())?;
     let ready=|text:&str|->io::Result<()> {
         if provider=="codex" {let row=if text.is_empty(){2}else{text.lines().count()+1};print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n› Ask Codex to do anything\x1b[{row};3H");}
-        else {let footer=if provider=="claude"{"? for shortcuts"}else{"Interactive · Manual Approval"};print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n─────────\r\n❯ \r\n─────────\r\n{footer}");}
+        else {let hinted=provider=="claude"&&directory.join("quota-hint-fixture").is_file();let footer=if hinted{"shift+tab to cycle"}else if provider=="claude"{"? for shortcuts"}else{"Interactive · Manual Approval"};let hint=if hinted{"\x1b[2mTry a small change\x1b[22m"}else{""};print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n────────────────────────────────────────\r\n❯ {hint}\r\n────────────────────────────────────────\r\n{footer}");}
         io::stdout().flush()
     };
     fs::write(directory.join(format!("quota-process-{provider}.txt")),std::process::id().to_string())?;
-    ready("")?;
+    if directory.join("quota-delayed-fixture").is_file() {
+        std::thread::sleep(std::time::Duration::from_secs(22));
+    }
+    if directory.join("quota-stale-fixture").is_file() {
+        let values=fs::read_to_string(directory.join("quota-values.txt"))?;
+        let budget=values.lines().nth(1).unwrap();
+        let spent=if directory.join("quota-identical-fixture").is_file(){values.lines().next().unwrap()}else{"0"};
+        ready(&format!("Startup status\r\nSpend ${spent}\r\nBudget ${budget}"))?;
+    } else {ready("")?;}
     let mut input=io::stdin().lock();let mut data=Vec::new();let mut buffer=[0;512];
     loop {
         let size=input.read(&mut buffer)?;if size==0{return Ok(());}
@@ -507,14 +569,41 @@ fn quota_terminal(provider:&str)->io::Result<()> {
         if !data.contains(&b'\r'){continue;}
         fs::OpenOptions::new().create(true).append(true).open(directory.join(format!("quota-input-{provider}.txt")))?.write_all(&data)?;
         if directory.join("quota-wait-fixture").is_file(){while input.read(&mut buffer)?>0{}return Ok(());}
+        if directory.join("quota-stale-fixture").is_file() {
+            for frame in 0..14 {
+                print!("{}",if frame%2==0 {"\x1b[?25l"} else {"\x1b[?25h"});io::stdout().flush()?;
+                std::thread::sleep(std::time::Duration::from_millis(75));
+            }
+        }
         if directory.join("quota-deny-fixture").is_file(){
             print!("\x1b[2J\x1b[HDo you want to allow this tool?\r\n› 1. Yes\r\n  2. No\r\nEnter to select");io::stdout().flush()?;
             while input.read(&mut buffer)?>0{}return Ok(());
         }
+        if directory.join("quota-delayed-fixture").is_file() {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
         let values=fs::read_to_string(directory.join("quota-values.txt"))?;
         let mut values=values.lines();let spent=values.next().unwrap();let budget=values.next().unwrap();
-        if directory.join("quota-json-fixture").is_file(){ready(&format!("Synthetic hook result\r\n{{\"spent\":{spent},\"budget\":{budget}}}"))?;}
+        if directory.join("quota-partial-fixture").is_file(){print!("\x1b[2;8H{spent}\x1b[K");if provider=="codex"{print!("\x1b[4;3H");}io::stdout().flush()?;}
+        else if directory.join("quota-json-fixture").is_file(){ready(&format!("Synthetic hook result\r\n{{\"spent\":{spent},\"budget\":{budget}}}"))?;}
         else {ready(&format!("Synthetic hook result\r\nPeriod runtime-month\r\nSpend ${spent}\r\nBudget ${budget}"))?;}
+        if directory.join("quota-changing-fixture").is_file() {
+            // A measured result must settle again when its actual values change.
+            let total: f64=budget.parse().map_err(|_|io::Error::other("invalid synthetic quota budget"))?;
+            for fraction in [0.5, 0.75] {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let updated=total*fraction;
+                ready(&format!("Synthetic hook result\r\nPeriod runtime-month\r\nSpend ${updated}\r\nBudget ${budget}"))?;
+            }
+        }
+        if directory.join("quota-cursor-fixture").is_file() {
+            // Keep actual PTY traffic flowing beyond the previous 25s deadline,
+            // while leaving the ready composer and measured quota text intact.
+            for frame in 0..400 {
+                print!("{}",if frame%2==0 {"\x1b[?25l"} else {"\x1b[?25h"});io::stdout().flush()?;
+                std::thread::sleep(std::time::Duration::from_millis(75));
+            }
+        }
         data.clear();
     }
 }
@@ -581,6 +670,17 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
                 _ => {} // Copilot puts the Esc hint in its final decision.
             }
             io::stdout().flush()?;
+            if round == 1 && env::current_dir()?.join("approval-activity-redraw-fixture").is_file()
+                && !path("activity-redraw-done").is_file() {
+                wait_for("activity-redraw-start")?;
+                // Cursor-only packets must not clear the still-unanswered menu's status.
+                for frame in 0..40 {
+                    print!("{}", if frame % 2 == 0 { "\x1b[?25l" } else { "\x1b[?25h" });
+                    io::stdout().flush()?;
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                fs::write(path("activity-redraw-done"), "")?;
+            }
             match byte()? {
                 b'\r' => {
                     fs::write(path(&format!("decision-{round}")), selected.to_string())?;

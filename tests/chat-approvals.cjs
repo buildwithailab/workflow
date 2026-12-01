@@ -21,7 +21,7 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
     for (const provider of Object.keys(labels)) {
       const folder = path.join(temporary, provider + "-approval-project");
       fs.mkdirSync(folder);
-      for (const marker of ["chat-terminal-fixture", "approval-permission-fixture"]) fs.writeFileSync(path.join(folder, marker), "");
+      for (const marker of ["chat-terminal-fixture", "approval-permission-fixture", "approval-activity-redraw-fixture"]) fs.writeFileSync(path.join(folder, marker), "");
       const project = await api("app", "add_project", { directory: folder });
       const session = await api("app", "create_session", { projectId: project.id, provider, workspaceMode: "isolated", tools: false });
       const { id } = session;
@@ -86,10 +86,31 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
       const draft = "Keep this follow-up in the composer.";
       for (let round = 1; round <= 4; round++) {
         if (round > 1) signal("open-" + round);
-        const menu = await visibleMenu("echo sample-" + round);
+        let menu = await visibleMenu("echo sample-" + round);
         const offset = wire().length;
         const movement = () => wire().slice(offset);
         if (round === 1) {
+          await window.locator("#session-terminal-view").click();
+          await until(()=>window.evaluate(id=>views.get(id)?.ready && views.get(id)?.nativeActivity?.promptKind==="approval" && activity.get(id)?.key==="permission",id),provider+" current-screen permission badge");
+          await window.evaluate(id=>{
+            const view=views.get(id), states=[];
+            const sample=()=>{const key=view.state.dataset.state;if(states.at(-1)!==key)states.push(key);};
+            sample();
+            const observer=new MutationObserver(sample);observer.observe(document.body,{subtree:true,childList:true,attributes:true});
+            window.activityRedrawTest={view,states,observer,seq:view.seq};
+          },id);
+          signal("activity-redraw-start");
+          await until(()=>fs.existsSync(artifact("activity-redraw-done")),provider+" actual PTY redraw stream");
+          await sleep(250);
+          const observed=await window.evaluate(()=>{
+            const test=window.activityRedrawTest;test.observer.disconnect();delete window.activityRedrawTest;
+            return {states:test.states,bytes:test.view.seq-test.seq};
+          });
+          assert(observed.bytes>10,"actual terminal redraw packets reached the renderer");
+          assert.deepEqual(observed.states,["permission"],provider+" permission badge never flickers during cursor redraws");
+          assert.equal(movement(),"","observing status writes no terminal input");
+          await window.locator("#session-chat-view").click();
+          menu=await visibleMenu("echo sample-"+round);
           await input.fill(draft);
           assert(await send.isDisabled());
           await rejectPrompt(answer(menu, 1, { runId: randomUUID() }), /Oturum çalıştırması değişti/);

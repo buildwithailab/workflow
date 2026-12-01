@@ -648,6 +648,7 @@ async function testCodexChat() {
   assert.equal(await page.locator("#chat-send").isDisabled(), false);
   await page.evaluate(id => { window.workflow.views.get(id).inputDraft = ""; }, s.id);
   const runId = (await api("terminal", "attach", { id: s.id })).runId;
+  await assertChatBlocksDelayedTerminalDraft(s,folder);
   const ticketBeforeModel = (await api("chat", "read", { id: s.id })).ticket;
   await assert.rejects(api("models", "apply", { id: s.id, surface: "chat", model: "fixture-chat", effort: "ultra", ...ticketBeforeModel }), /Düşünme seviyesi geçersiz/);
   await page.locator("#chat-effort").click();
@@ -738,6 +739,84 @@ async function testCodexChat() {
   console.log("PASS Codex Chat and Terminal share one run, render structured messages and steps, and review files in the inspector");
 }
 
+async function assertChatBlocksDelayedTerminalDraft(s, folder) {
+  const hold=path.join(folder,"chat-delay-echo-fixture");
+  const capture=path.join(data,"test-input",`${s.provider}-delayed-echo.bin`);
+  const ticket=(await api("chat","read",{id:s.id})).ticket;
+  assert(ticket,"initial composer is ready");
+  fs.writeFileSync(hold,"");
+  try {
+    await api("terminal","write",{id:s.id,runId:ticket.runId,data:"x"});
+    await until(()=>fs.existsSync(capture),"fixture holds a terminal key before echo");
+    assert.equal((await api("chat","read",{id:s.id})).ticket,null,"unreflected Terminal input cannot mint a Chat ticket");
+    await assert.rejects(api("chat","send",{id:s.id,runId:ticket.runId,inputRevision:ticket.inputRevision+1,text:"Do not paste into the draft."}),/Sağlayıcı hazır değil/);
+    assert.equal(fs.readFileSync(capture,"utf8"),"x");
+  } finally {fs.rmSync(hold,{force:true});}
+  await until(async()=>Buffer.from((await api("terminal","attach",{id:s.id})).data,"base64").toString().includes(s.provider==="codex"?"› x":"❯ x"),"the typed draft was actually drawn");
+  await api("terminal","write",{id:s.id,runId:ticket.runId,data:"\x17"});
+  await until(()=>fs.existsSync(path.join(data,"test-input",`${s.provider}-delayed-echo-cleared`)),"fixture observed explicit draft clearing");
+  await until(async()=>!!(await api("chat","read",{id:s.id})).ticket,"explicitly cleared terminal draft restores Chat readiness");
+}
+
+async function testSidebarQuotas() {
+  const profile=path.join(temporary,"toolbar-quota-profile");
+  await start("",profile);
+  await page.evaluate(()=>localStorage.setItem("workflow-language","tr"));await page.reload();
+  await until(()=>page.evaluate(()=>!!window.workflow),"localized toolbar initialized");
+  const quotaErrors=[];
+  const catchQuotaError=message=>{if(message.type()==="error")quotaErrors.push(message.text());};
+  page.on("console",catchQuotaError);
+  const quotaRoot=page.locator("#toolbar-quota"),anchor=page.locator("#toolbar-quota-toggle"),popup=page.locator("#toolbar-quota-popover");
+  const isOpen=()=>popup.evaluate(node=>node.matches(":popover-open"));
+  assert(await quotaRoot.isHidden(),"no selected session means no unrelated provider quota");
+  assert.equal(await page.locator("#sidebar-quotas").count(),0,"sidebar quota row is removed");
+  const folder=path.join(temporary,"toolbar-project");fs.mkdirSync(folder);
+  const project=await api("app","add_project",{directory:folder}),sessions=[];
+  for(const provider of ["codex","claude","copilot"])sessions.push(await api("app","create_session",{projectId:project.id,provider,workspaceMode:"direct",tools:false}));
+  for(const session of sessions) {
+    const provider=session.provider;
+    await page.evaluate(async id=>{await window.workflow.refresh();window.workflow.selectSession(id,true);},session.id);
+    await until(async()=>await quotaRoot.isVisible() && await popup.getAttribute("data-usage-provider")===provider && await popup.getAttribute("aria-busy")==="false" && await popup.locator('[role=progressbar]').count()>0,provider+" measured quota");
+    assert(await anchor.locator('svg').evaluate(n=>getComputedStyle(n).fill==='none' && getComputedStyle(n).stroke!=='none'),"quota icon renders as a theme-aware outline");
+    assert.equal(await popup.getAttribute("data-account-id"),"default");
+    await anchor.hover();await until(isOpen,provider+" hover opens quota without clicking");
+    const expected=provider==="codex"?75:provider==="claude"?85:40;
+    assert.equal(Number(await popup.locator('[role=progressbar]').first().getAttribute('aria-valuenow')),expected);
+    assert.equal(await page.locator('#toolbar-quota-summary').textContent(),'%'+expected);
+    assert.equal(await page.locator('#toolbar-quota-meter i').evaluate(n=>n.style.width),expected+'%');
+    assert(!(await anchor.textContent()).includes('Kota'),"toolbar shows the icon, measured percentage and bar without a quota label");
+    await page.mouse.move(10,10);await until(async()=>!await isOpen(),"hover closes when leaving");
+    await anchor.focus();await until(isOpen,"keyboard focus opens quota");
+    await anchor.press("Enter");await page.mouse.move(10,10);await page.waitForTimeout(250);assert(await isOpen(),"click or Enter pins the quota");
+    await page.locator("#toolbar-quota-refresh").click();
+    await until(async()=>await popup.getAttribute("aria-busy")==="false",provider+" refresh finished");
+    assert(await page.locator("#toolbar-quota-refresh").evaluate(n=>n===document.activeElement),"refresh retains keyboard focus");
+    await page.keyboard.press("Escape");await until(async()=>!await isOpen(),"Escape closes quota");
+    await anchor.click();await page.locator("#project-title").click();await until(async()=>!await isOpen(),"outside click closes quota");
+    await page.evaluate(provider=>{const account=providerAccount(provider);window.savedQuota=account.usage;account.usage={state:"unavailable",windows:[]};renderProviderCards();},provider);
+    await anchor.hover();await until(isOpen,"unavailable quota can still be inspected");
+    assert.equal(await popup.locator('[role=progressbar]').count(),0);assert.equal(await popup.locator('.toolbar-quota-missing').textContent(),"—");
+    assert.equal(await page.locator('#toolbar-quota-summary').textContent(),'—');assert(await page.locator('#toolbar-quota-meter').isHidden());
+    await page.evaluate(provider=>{providerAccount(provider).usage=window.savedQuota;delete window.savedQuota;renderProviderCards();},provider);
+    await page.locator("#show-providers").click();assert(await quotaRoot.isHidden());assert(!await isOpen(),"opening full providers closes the quota");
+    await page.locator("#show-providers").click();assert(await quotaRoot.isVisible());assert(!await isOpen());
+  }
+  // A delayed response from a previous provider cannot replace the current selection.
+  await page.evaluate(()=>{providerAccount('codex').usage={state:'ready',windows:[{label:'Generated',remainingPercent:1}]};renderProviderCards();});
+  assert.equal(await popup.getAttribute('data-usage-provider'),'copilot');
+  assert.equal(Number(await popup.locator('[role=progressbar]').first().getAttribute('aria-valuenow')),40);
+  for(const appearance of ["dark","light"]) {
+    await page.evaluate(value=>window.workflowTheme.setPreference(value),appearance);await anchor.hover();await until(isOpen,"themed quota popup");
+    const geometry=await popup.evaluate(n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,width:innerWidth,top:r.top,bottom:r.bottom,height:innerHeight}});
+    assert(geometry.left>=0 && geometry.right<=geometry.width && geometry.top>=0 && geometry.bottom<=geometry.height);
+    await page.screenshot({path:path.join(root,"target/toolbar-quota/Toolbar-"+appearance+".png")});
+    await page.mouse.move(10,10);await until(async()=>!await isOpen(),"theme hover closes");
+  }
+  assert.deepEqual((await api("app","state")).active,[],"quota inspection never starts provider sessions");
+  page.off("console",catchQuotaError);assert.equal(quotaErrors.length,0,"popover transitions do not produce UI errors");
+  await stop();console.log("PASS selected-provider toolbar icon/percentage/bar: all three measured sources, hover/focus/click/Escape/outside, refresh, failure, panel visibility, late response isolation and themes");
+}
+
 async function testAdditionalProviderChats() {
   for (const provider of ["claude", "copilot"]) {
     const claude = provider === "claude";
@@ -745,6 +824,7 @@ async function testAdditionalProviderChats() {
     const folder = path.join(temporary, provider + "-chat-workspace");
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "chat-terminal-fixture"), "");
+    if(claude)fs.writeFileSync(path.join(folder,"chat-hint-fixture"),"");
     const picture = path.join(temporary, provider + " sample.png");
     fs.copyFileSync(path.join(root, "icons", "icon.png"), picture);
     await start("", profile);
@@ -785,6 +865,7 @@ async function testAdditionalProviderChats() {
       await until(async () => await approval.inputValue() === "manual", "observed Copilot manual mode displayed");
     }
     const runId = (await api("terminal", "attach", { id: s.id })).runId;
+    await assertChatBlocksDelayedTerminalDraft(s,folder);
     if (!claude) {
       const oldTicket = (await api("chat", "read", { id: s.id })).ticket;
       await page.locator("#session-terminal-view").click();
@@ -830,6 +911,30 @@ async function testAdditionalProviderChats() {
   console.log("PASS Claude and Copilot Chat retain native conversation, file references, draft and approval settings");
 }
 
+const notificationNativeSource = `using System; using System.Runtime.InteropServices;
+    public static class NotificationWindowFixture {
+      [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+      [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int n);
+      [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+      [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);
+      [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,IntPtr p);
+      [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a,uint b,bool join);
+      [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+      public static bool Activate(IntPtr target) {
+        uint current = GetCurrentThreadId();
+        uint foreground = GetWindowThreadProcessId(GetForegroundWindow(),IntPtr.Zero);
+        uint destination = GetWindowThreadProcessId(target,IntPtr.Zero);
+        if (destination == 0) return false;
+        bool joinedForeground = foreground != 0 && foreground != current && AttachThreadInput(current,foreground,true);
+        bool joinedDestination = destination != current && destination != foreground && AttachThreadInput(current,destination,true);
+        try { ShowWindow(target,9); return SetForegroundWindow(target); }
+        finally {
+          if (joinedDestination) AttachThreadInput(current,destination,false);
+          if (joinedForeground) AttachThreadInput(current,foreground,false);
+        }
+      }
+    }`;
+
 async function testSessionNotifications() {
   const profile = path.join(temporary, "notification-profile");
   const folder = path.join(temporary, "notification-project");
@@ -850,10 +955,22 @@ async function testSessionNotifications() {
   assert(/^\d+$/.test(notificationMainHandle) && Number(notificationMainHandle) > 0);
   // Focus the synthetic application window, never an existing user terminal.
   const focusWindow = () => cp.execFileSync("powershell", ["-NoProfile", "-Command",
-    'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public static class WorkflowFocusFixture { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); }\'; $w=[IntPtr]' + notificationMainHandle + '; [WorkflowFocusFixture]::ShowWindow($w,9) | Out-Null; [WorkflowFocusFixture]::SetForegroundWindow($w) | Out-Null'
+    "Add-Type -TypeDefinition '" + notificationNativeSource + "'; [NotificationWindowFixture]::Activate([IntPtr]" + notificationMainHandle + ") | Out-Null"
   ], { windowsHide: true, stdio: "pipe" });
-  focusWindow();
-  await page.locator("#project-title").click();
+  const followForeground = async () => {
+    focusWindow();
+    await page.locator("#project-title").click();
+    let stableAt = 0;
+    await until(async () => {
+      const native = await api("notifications", "read");
+      const ready = await page.evaluate(() => notificationState.foreground === true && notificationReady
+        && !document.querySelector("#dialog").open && notificationFollowing() === focusId);
+      if (!native.foreground || !ready) { stableAt = 0; return false; }
+      if (!stableAt) stableAt = Date.now();
+      return Date.now() - stableAt > 1500;
+    }, "native and renderer foreground stable across two notification heartbeats");
+  };
+  await followForeground();
   await until(() => page.evaluate(() => document.hasFocus()), "native notification test window focused");
   assert.equal((await api("notifications", "read")).enabled, true, "notifications default to enabled");
   const nativePage = await api("browser", "open", {
@@ -890,6 +1007,7 @@ async function testSessionNotifications() {
   await sleep(2200);
   assert.deepEqual((await api("notifications", "read")).entries, [], "old history and initial ready prompts never notify");
   const first = cases[0];
+  await followForeground();
   first.work("Perform the synthetic change.");
   await sleep(1100);
   first.finish("The requested change is ready.");
@@ -915,11 +1033,13 @@ async function testSessionNotifications() {
   assert.equal((await api("terminal", "attach", { id: first.s.id })).runId, first.run.runId, "opening a notification keeps the same run");
   await until(async () => !(await entries()).length, "viewing completion clears its badge");
 
+  await followForeground();
   first.work("A foreground request."); await sleep(1100); first.finish("The foreground request is ready.");
   await sleep(1800);
   assert(await page.locator("#session-notification").isHidden(), "followed foreground session never shows a card");
   assert(!(await entries()).some(entry => entry.sessionId === first.s.id), "followed result is already seen");
   await page.evaluate(id => window.workflow.selectSession(id, true), followed.id);
+  await followForeground();
   for (const item of cases.slice(1)) {
     const background = item.s.provider === "copilot";
     const nativeBefore = (await api("notifications", "read")).diagnostics;
@@ -939,8 +1059,7 @@ async function testSessionNotifications() {
       assert.equal(native.diagnostics.mainMinimized, true);
       assert.equal(native.diagnostics.popupMinimized, false);
       await until(() => page.locator("#session-notification").isHidden(), "background native alert has no duplicate in-app card");
-      focusWindow();
-      await page.locator("#project-title").click();
+      await followForeground();
     }
   }
   await page.locator("#notifications-toggle").click();
@@ -969,8 +1088,7 @@ async function testSessionNotifications() {
   await sleep(1700);
   assert.deepEqual(await entries(), [], "re-enable does not replay results completed while muted");
   assert(await page.locator("#session-notification").isHidden());
-  focusWindow();
-  await page.locator("#project-title").click();
+  await followForeground();
   await until(async () => (await api("notifications", "read")).foreground, "main window focused for the in-app question card");
   first.work("Choose the files for this synthetic check.");
   await sleep(1100);
@@ -1012,31 +1130,8 @@ async function testMinimizedSelectedNotifications() {
   await page.evaluate(async id => { await window.workflow.refresh(); window.workflow.selectSession(id, true); setMode("focus"); }, s.id);
   const run = await api("terminal", "start", { id: s.id });
   await page.evaluate(() => window.workflow.refresh());
-  const nativeSource = `using System; using System.Runtime.InteropServices;
-    public static class NotificationWindowFixture {
-      [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-      [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int n);
-      [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-      [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);
-      [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,IntPtr p);
-      [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a,uint b,bool join);
-      [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-      public static bool Activate(IntPtr target) {
-        uint current = GetCurrentThreadId();
-        uint foreground = GetWindowThreadProcessId(GetForegroundWindow(),IntPtr.Zero);
-        uint destination = GetWindowThreadProcessId(target,IntPtr.Zero);
-        if (destination == 0) return false;
-        bool joinedForeground = foreground != 0 && foreground != current && AttachThreadInput(current,foreground,true);
-        bool joinedDestination = destination != current && destination != foreground && AttachThreadInput(current,destination,true);
-        try { ShowWindow(target,9); return SetForegroundWindow(target); }
-        finally {
-          if (joinedDestination) AttachThreadInput(current,destination,false);
-          if (joinedForeground) AttachThreadInput(current,foreground,false);
-        }
-      }
-    }`;
   const nativeWindow = (operation, handle = 0) => cp.execFileSync("powershell", ["-NoProfile", "-Command",
-    "Add-Type -TypeDefinition '" + nativeSource + "'; "
+    "Add-Type -TypeDefinition '" + notificationNativeSource + "'; "
       + (operation === "handle" ? '(Get-Process -Id ' + child.pid + ').MainWindowHandle.ToInt64()'
         : operation === "external" ? '(Get-Process -Name msedge | Where-Object { $_.MainWindowTitle.StartsWith(\'' + externalTitle + '\') } | Select-Object -First 1).MainWindowHandle.ToInt64()'
         : operation === "foreground" ? '[NotificationWindowFixture]::GetForegroundWindow().ToInt64()'
@@ -1138,6 +1233,7 @@ async function testMinimizedSelectedNotifications() {
 }
 
 async function testPendingChatInteraction() {
+  const longQuestions=process.env.WORKFLOW_TEST_LONG_QUESTIONS==="1";
   const cases = [["codex", "choice"], ["claude", "choice"], ["copilot", "choice"], ["codex", "custom"], ["codex", "composer"]];
   for (const [provider, replyMode] of cases.filter(([,mode]) => process.env.WORKFLOW_TEST_MAIN_COMPOSER_ONLY !== "1" || mode === "composer")) {
     const profile = path.join(temporary, provider + "-" + replyMode + "-interaction-profile");
@@ -1149,6 +1245,7 @@ async function testPendingChatInteraction() {
     for (const name of ["chat-terminal-fixture", "chat-interaction-fixture"]) {
       fs.writeFileSync(path.join(folder, name), "");
     }
+    if(longQuestions)fs.writeFileSync(path.join(folder,"long-question-fixture"),"");
     await start("", profile);
     assert(await page.evaluate(() => {
       const valid = chatReplyQuestion("  - Existing detail\n\nWhich change should I make?\n1. **One**\n   Keep other files.\n2. Everything?");
@@ -1309,6 +1406,7 @@ async function testPendingChatInteraction() {
       scheduleChatRead();
     }, s.id);
     const second = await choiceMenu();
+    if(longQuestions)assert(second.descriptions[0].includes("Generated continuation detail 15"),"the entire second question remains actionable after its long descriptions");
     assert.notEqual(first.key, second.key);
     await assert.rejects(answerPrompt({ ...second, key: first.key }, 2), /Soru değişti/);
     await assert.rejects(answerPrompt(first, 2), /Soru değişti/);
@@ -1322,6 +1420,9 @@ async function testPendingChatInteraction() {
       const customInput = card.getByRole("textbox", { name: "Your own answer", exact: true });
       const customAnswer = "Yalnızca yapılandırma dosyasını güncelle.";
       await customInput.fill(customAnswer);
+      // The raw fixture does not implement a CLI's SIGWINCH redraw. Exercise
+      // viewport shrinking with short menus, long complete menus separately.
+      if(!longQuestions) {
       await page.setViewportSize({ width: 1100, height: 620 });
       await card.getByRole("textbox", { name: "Your own answer", exact: true }).scrollIntoViewIfNeeded();
       assert(await card.getByRole("textbox", { name: "Your own answer", exact: true }).evaluate(field => {
@@ -1331,6 +1432,7 @@ async function testPendingChatInteraction() {
       const metrics = await page.context().newCDPSession(page);
       await metrics.send("Emulation.clearDeviceMetricsOverride");
       await metrics.detach();
+      }
       const captures = path.join(root, "target", "question-card-qa");
       fs.mkdirSync(captures, { recursive: true });
       await card.screenshot({ path: path.join(captures, provider + "-native-question.png") });
@@ -2238,6 +2340,59 @@ async function testCustomUsage() {
     const quota = await api("app", "provider_usage", { provider, refresh: true });
     assert.equal(quota.state, "ready", provider + " slash command completes");
     assert.equal(quota.windows[0].remainingPercent, 75);
+    if(provider!=="codex") {
+      const selected=await api("app","create_session",{projectId:project.id,provider,workspaceMode:"isolated",tools:false});
+      const scoped=await api("app","provider_usage",{provider,sessionId:selected.id,refresh:true});
+      assert.equal(scoped.state,"ready",provider+" queries the selected project's plugin context");
+      assert.equal(fs.realpathSync(fs.readFileSync(path.join(folder,`quota-cwd-${provider}.txt`),"utf8")),fs.realpathSync(selected.directory));
+      const processFile=path.join(folder,`quota-process-${provider}.txt`),previousProcess=fs.readFileSync(processFile,"utf8");
+      const invalidScope=await api("app","provider_usage",{provider,sessionId:sessions.find(s=>s.provider!==provider).id,refresh:true});
+      assert.equal(invalidScope.state,"unavailable");assert.equal(fs.readFileSync(processFile,"utf8"),previousProcess,"mismatched context starts no quota process");
+    }
+    if(provider==="claude") {
+      fs.writeFileSync(path.join(folder,"quota-delayed-fixture"),"");
+      const delayedStart=Date.now();
+      try {
+        const delayed=await api("app","provider_usage",{provider,refresh:true});
+        assert.equal(delayed.state,"ready","slow startup leaves a fresh bounded command result budget");
+        assert.equal(delayed.windows[0].remainingPercent,75);
+        assert(Date.now()-delayedStart>=26000,"the combined startup and command genuinely exceed the old shared budget");
+      } finally {fs.rmSync(path.join(folder,"quota-delayed-fixture"),{force:true});}
+    }
+    for(const kind of ["changed","identical","partial"]) {
+      fs.writeFileSync(path.join(folder,"quota-stale-fixture"),"");
+      if(kind==="identical")fs.writeFileSync(path.join(folder,"quota-identical-fixture"),"");
+      if(kind==="partial")fs.writeFileSync(path.join(folder,"quota-partial-fixture"),"");
+      const refreshStart=Date.now();
+      try {
+        const refreshed=await api("app","provider_usage",{provider,refresh:true});
+        assert.equal(refreshed.state,"ready");
+        assert.equal(refreshed.windows[0].remainingPercent,75,"startup quota with cursor traffic is not a command response");
+        assert(Date.now()-refreshStart>=1300,"identical values also require newly printed command output");
+      } finally {
+        fs.rmSync(path.join(folder,"quota-stale-fixture"),{force:true});
+        fs.rmSync(path.join(folder,"quota-identical-fixture"),{force:true});
+        fs.rmSync(path.join(folder,"quota-partial-fixture"),{force:true});
+      }
+    }
+    fs.writeFileSync(path.join(folder,"quota-cursor-fixture"),"");
+    if(provider==="claude")fs.writeFileSync(path.join(folder,"quota-hint-fixture"),"");
+    const animatedStart=Date.now();
+    try {
+      const animated=await api("app","provider_usage",{provider,refresh:true});
+      assert.equal(animated.state,"ready",provider+" stable quota survives continuous cursor redraws");
+      assert.equal(animated.windows[0].remainingPercent,75);
+      assert(Date.now()-animatedStart<15000,"a measured result does not wait for a silent terminal byte stream");
+    } finally {
+      fs.rmSync(path.join(folder,"quota-cursor-fixture"),{force:true});
+      fs.rmSync(path.join(folder,"quota-hint-fixture"),{force:true});
+    }
+    fs.writeFileSync(path.join(folder,"quota-changing-fixture"),"");
+    try {
+      const changing=await api("app","provider_usage",{provider,refresh:true});
+      assert.equal(changing.state,"ready");
+      assert.equal(changing.windows[0].remainingPercent,25,"changing measurements settle again before acceptance");
+    } finally {fs.rmSync(path.join(folder,"quota-changing-fixture"),{force:true});}
     const own=sessions.find(session=>session.provider===provider);
     assert.deepEqual(await api("history","list",{id:own.id}),[],"native quota logs never enter development history");
     assert.equal((await api("history","discover",{id:own.id})).found,false,"quota probe cannot bind the isolated card");
@@ -2728,6 +2883,11 @@ async function test() {
       res.end(JSON.stringify({ items: [{ id: 1, name: "Ada" }], ready: true }));
       return;
     }
+    if (req.url.startsWith("/layout-long")) {
+      res.setHeader("content-type","text/html; charset=utf-8");
+      res.end('<!doctype html><meta charset="utf-8"><h1>Generated scroll document</h1><output style="position:fixed;right:0;top:0" id="offset">Generated offset 0 trusted false</output><script>let trusted=false;addEventListener("wheel",e=>{trusted=e.isTrusted},{passive:true});addEventListener("scroll",()=>{document.querySelector("#offset").textContent="Generated offset "+Math.round(scrollY)+" trusted "+trusted})</script>'+Array.from({length:150},(_,index)=>'<p>Generated line '+index+'</p>').join(''));
+      return;
+    }
     res.setHeader("content-type", "text/html");
     res.end(
       '<!doctype html><html><head><title>Workflow Browser Test</title></head><body style="font:18px sans-serif;padding:25px"><h1>Browser test</h1><label>Name <input id="name"></label><button id="save" onclick="document.querySelector(\'#result\').textContent=document.querySelector(\'#name\').value">Save</button><p id="result"></p><select id="role"><option>User</option><option>Admin</option></select><input id="check" type="checkbox"><input id="note" aria-label="Note"></body></html>',
@@ -2736,6 +2896,26 @@ async function test() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   if (process.env.WORKFLOW_TEST_THEME_ONLY === "1") {
     await require("./theme-integration.cjs")({start,stop,api,until,sleep,page:()=>page,pages:()=>browser.contexts().flatMap(c=>c.pages()),temporary,data});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_BUTTON_LOADING_ONLY === "1") {
+    await require("./button-loading.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_WORKSPACE_BRANCHES_ONLY === "1") {
+    await require("./workspace-branches.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_STARTUP_REVIEWS_ONLY === "1") {
+    await require("./startup-performance.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_SETTINGS_NAVIGATION_ONLY === "1") {
+    await require("./settings-navigation.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_BROWSER_LAYOUT_ONLY === "1") {
+    await require("./browser-layout.cjs")({start,stop,api,until,page:()=>page,pages:()=>browser.contexts().flatMap(context=>context.pages()),temporary,address:"http://127.0.0.1:"+server.address().port});
     return;
   }
   if (process.env.WORKFLOW_TEST_APPROVALS_ONLY === "1") {
@@ -2752,6 +2932,10 @@ async function test() {
   }
   if (process.env.WORKFLOW_TEST_CUSTOM_USAGE_ONLY === "1") {
     await testCustomUsage();
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_CHAT_DRAFT_ONLY === "1") {
+    await require("./chat-draft-verification.cjs")({start,stop,api,until,sleep,page:()=>page,temporary,data});
     return;
   }
   if (process.env.WORKFLOW_TEST_MODEL_CONTEXT_ONLY === "1") {
@@ -2782,6 +2966,10 @@ async function test() {
     await testModelSettings();
     await testCodexChat();
     await testAdditionalProviderChats();
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_SIDEBAR_ONLY === "1") {
+    await testSidebarQuotas();
     return;
   }
   if (process.env.WORKFLOW_TEST_BASELINE_ONLY === "1") {
@@ -3576,6 +3764,7 @@ async function test() {
   await page.keyboard.press("Enter");
   await until(() => inputLog().slice(beforePaste.length).replace(/\r\n/g, "\n") === "synthetic clipboard second line end\n", "exactly one submitted line");
   console.log("PASS native Workflow WebView and provider PTY accept unbracketed multiline paste only as a confirmed single-line draft");
+  await page.evaluate(() => document.documentElement.style.setProperty("--sidebar", "250px"));
   const teamsRow = page.locator(".teams-control");
   const teamsEdit = teamsRow.getByRole("button", { name: "Teams hedefini düzenle", exact: true });
   assert.equal(await teamsRow.locator("#teams-state").textContent(), "Giriş gerekli");
@@ -3584,12 +3773,10 @@ async function test() {
   await page.evaluate(() => window.paintTeams({ state: "signing-in" }));
   assert.equal(await teamsRow.locator("#teams-state").textContent(), "Giriş bekleniyor");
   assert(await teamsRow.getByRole("button", { name: "Teams girişine devam et" }).isVisible());
-  await page.evaluate(() => window.paintTeams({ state: "connected" }));
+  await page.evaluate(() => { clearTimeout(teamsTimer); window.paintTeams({ state: "connected" }); });
   assert.equal(await teamsRow.locator("#teams-state").textContent(), "Bağlı");
-  const teamsOpen = teamsRow.getByRole("button", { name: "Teams’i aç", exact: true });
-  await teamsOpen.click();
+  await page.evaluate(() => { paintTeams({ state: "connected" }); document.querySelector("#teams").click(); });
   await page.locator("#toast").getByText("Önce Teams hesabına giriş yap.", { exact: true }).waitFor();
-  await teamsRow.locator(".teams-info strong").click();
   assert(await page.locator("#dialog").isHidden());
   await page.evaluate(() => window.paintTeams({ state: "disconnected" }));
   await page.evaluate((id) => window.workflow.selectSession(id), sessions[0].id);
@@ -3619,7 +3806,7 @@ async function test() {
   assert.match((await mcp(sessions[0].id, "teams_send_message", teamsAttempt)).error, /Önce Teams hesabına giriş yap/);
   assert.match((await mcp(sessions[1].id, "teams_send_message", teamsAttempt)).error, /Teams hedefini kaydet/);
   assert.match((await mcp(sessions[0].id, "teams_open")).error, /Önce Teams hesabına giriş yap/);
-  await page.evaluate(() => window.paintTeams({ state: "connected" }));
+  await page.evaluate(() => { clearTimeout(teamsTimer); window.paintTeams({ state: "connected" }); });
   await teamsEdit.click();
   assert.equal(await teamsDialog.locator("#dialog-title").textContent(), "Teams hedefi · " + sessions[0].name);
   assert.equal(await teamsLink.inputValue(), savedLink);
@@ -3636,6 +3823,7 @@ async function test() {
   await teamsDialog.getByRole("button", { name: "Vazgeç", exact: true }).click();
   await page.evaluate((id) => {
     window.paintTeams({ state: "disconnected" });
+    checkTeams(0);
     window.workflow.selectSession(id);
   }, sessions[0].id);
   await api("teams", "set_target", { sessionId: sessions[0].id, link: "" });
@@ -5390,15 +5578,15 @@ async function test() {
       return true;
     }
   }, "application exit stops preview descendants");
-  for (const pid of pids) {
-    let alive = true;
-    try {
-      process.kill(pid, 0);
-    } catch {
-      alive = false;
-    }
-    assert(!alive, "provider remains after exit " + pid);
-  }
+  // A PID from an earlier step can have been reused by an unrelated process.
+  // Confirm the owned executable and allow bounded native process teardown.
+  await until(() => {
+    const raw = cp.execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference='Stop'; $owned=@(Get-CimInstance Win32_Process -Filter \"Name='provider-fixture.exe'\" | Where-Object { $_.ExecutablePath -ieq $env:WORKFLOW_ACCEPTANCE_PROVIDER } | ForEach-Object { $_.ProcessId }); ConvertTo-Json -Compress -InputObject $owned"
+    ], { windowsHide: true, encoding: "utf8", timeout: 5000,
+      env: { ...process.env, WORKFLOW_ACCEPTANCE_PROVIDER: fixtureExe } });
+    return JSON.parse(raw).length === 0;
+  }, "application exit stops every owned provider fixture, including descendants", 10000);
   await start();
   await page.getByRole("button", { name: "+ Yeni oturum", exact: true }).waitFor();
   assert.equal((await api("app", "state")).active.length, 0);

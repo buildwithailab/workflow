@@ -9,6 +9,7 @@ use std::{
 };
 
 mod merge_target;
+pub(crate) mod workspace_branch;
 
 const CHANGED: &str = "Git durumu değişti; yenileyip yeniden dene";
 
@@ -216,6 +217,7 @@ fn validate_session_workspace(core: &Core, directory: &Path, root: &Path, args: 
 
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     let directory = core.root(args)?;
+    if action == "workspace_branches" { return workspace_branch::catalog(&directory); }
     // Footer reads only HEAD, never status/diffs, remotes or provider processes.
     if action == "current_branch" {
         return Ok(json!({"branch":git(&directory, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()}));

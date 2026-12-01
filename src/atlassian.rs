@@ -1,4 +1,4 @@
-//! Read-only Jira/Confluence Data Center APIs. Secrets live only in the OS vault.
+//! Read-only Jira/Confluence/Bitbucket/Bitbucket Data Center APIs. Secrets live only in the OS vault.
 use crate::{core::*, credential_store, provider_network};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,9 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod bitbucket;
 
-const INVALID: &str = "Jira/Confluence bağlantı ayarı geçersiz.";
+const INVALID: &str = "Jira/Confluence/Bitbucket bağlantı ayarı geçersiz.";
 const CHANGED: &str = "Bağlantı değişti veya kaldırıldı. İşlemi yeniden dene.";
 const NETWORK: &str =
     "Sunucuya güvenli bağlantı kurulamadı. Ağ, proxy ve sertifika ayarlarını kontrol et.";
@@ -58,7 +59,7 @@ impl Drop for Connection {
     }
 }
 fn kind(value: &str) -> Result<&str> {
-    if matches!(value, "jira" | "confluence") {
+    if matches!(value, "jira" | "confluence" | "bitbucket") {
         Ok(value)
     } else {
         bail!(INVALID)
@@ -135,7 +136,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
     if action == "status" {
         let _guard = core.atlassian.gate.lock().unwrap();
         let mut statuses = json!({});
-        for product in ["jira", "confluence"] {
+        for product in ["jira", "confluence", "bitbucket"] {
             statuses[product] = match load(core, product) {
                 Ok(s) => public(s.as_ref()),
                 Err(_) => {
@@ -239,6 +240,7 @@ fn get(saved: &Connection, endpoint: &str, query: &[(&str, String)]) -> Result<V
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(RESPONSE))
 }
 fn verify(product: &str, saved: &Connection) -> Result<()> {
+    if product == "bitbucket" { return bitbucket::verify(saved); }
     let v = get(
         saved,
         if product == "jira" {
@@ -329,6 +331,7 @@ fn plain_html(value: &str) -> String {
         .collect()
 }
 fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) -> Result<Value> {
+    if product == "bitbucket" { return bitbucket::read(saved, method, args); }
     match method {
         "jira_read_issue" => {
             let key = issue_key(&args["key"])?;
@@ -421,7 +424,7 @@ fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) ->
         }
         _ => {
             let _ = product;
-            bail!("Jira/Confluence aracı bulunamadı.");
+            bail!("Jira/Confluence/Bitbucket aracı bulunamadı.");
         }
     }
 }
@@ -466,6 +469,7 @@ pub(crate) fn tool(
     let product = match method {
         "jira_read_issue" | "jira_search" => "jira",
         "confluence_read_page" | "confluence_search" => "confluence",
+        "bitbucket_list_repositories" | "bitbucket_list_pull_requests" | "bitbucket_read_pull_request" | "bitbucket_pull_request_changes" | "bitbucket_read_pull_request_diff" => "bitbucket",
         _ => bail!(INVALID),
     };
     session_access(core, source, run)?;
@@ -473,7 +477,7 @@ pub(crate) fn tool(
     let saved = {
         let _guard = core.atlassian.gate.lock().unwrap();
         load(core, product)?.context(
-            "Önce Ayarlar → Bağlantılar bölümünden Jira veya Confluence bağlantısını kaydet.",
+            "Önce Ayarlar → Bağlantılar bölümünden Jira, Confluence veya Bitbucket bağlantısını kaydet.",
         )?
     };
     let mut result = read_action(product, &saved, method, args)?;

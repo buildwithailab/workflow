@@ -38,11 +38,11 @@ function resetClientLayout(eraseDrafts=false) {
   $("#providers-section").hidden=true;
 }
 
-async function openDataManagement() {
+async function openDataManagement(back = null) {
   const box=el("div","data-management");
   box.id="data-management";
   box.textContent=tr("Yükleniyor…");
-  modal(tr("Veri yönetimi"),box);
+  modal(tr("Veri yönetimi"),box,undefined,undefined,back);
   $("#dialog-footer button").textContent=tr("Kapat");
   async function refresh() {
     const status=await api("data_management","status");
@@ -70,7 +70,7 @@ async function openDataManagement() {
         await api("data_management","reset_layout");
         resetClientLayout();
         await sync(); setMode("map"); await openPanel("browser");
-      },tr("Sıfırla"));
+      },tr("Sıfırla"),()=>openDataManagement(back));
     });
     layout.id="data-reset-layout";
     const reset=button(tr("Proje ve oturum kayıtlarını sıfırla"),()=>confirmReset(status),"danger");
@@ -83,7 +83,7 @@ async function openDataManagement() {
         modal(tr("Son sıfırlamayı geri al"),el("p","help",tr("Yerel yedekteki proje ve oturum kayıtları geri gelir. Dosyalar değiştirilmez ve hiçbir sağlayıcı başlatılmaz. Bu işlem yalnızca liste boşken kullanılabilir.")),async()=>{
           await api("data_management","restore_records",{confirmation:"RESTORE"});
           resetClientLayout(); await sync(); setMode("map");
-        },tr("Geri yükle"));
+        },tr("Geri yükle"),()=>openDataManagement(back));
       });
       restore.id="data-restore-records"; records.append(restore);
     }
@@ -116,7 +116,7 @@ async function openDataManagement() {
       toast(tr(result.filesRemoved
         ? "Kayıtlar ve Workflow kopyaları temizlendi. Ana kaynak klasörleri ve hesaplar korundu."
         : "Kayıtlar yedeklenerek sıfırlandı. Veri yönetiminden geri alabilirsin."));
-    },tr("Yedekle ve sıfırla"));
+    },tr("Yedekle ve sıfırla"),()=>openDataManagement(back));
     const apply=$("#dialog-footer .primary");
     function controls() {
       required.textContent=tr(deleteFiles.checked?"Onaylamak için SIL VE SIFIRLA yaz":"Onaylamak için SIFIRLA yaz");

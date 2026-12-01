@@ -1,3 +1,4 @@
+pub(crate) mod reviews;
 use crate::core::{is_link, safe_path};
 use anyhow::{bail, Context, Result};
 use ignore::gitignore::GitignoreBuilder;
@@ -19,7 +20,7 @@ const SCAN_LIMIT: usize = 2_000;
 const RESULTS_LIMIT: usize = 30;
 pub(crate) const BATCH_LIMIT: usize = 20 * 1024 * 1024;
 
-fn sensitive_name(path: &Path) -> bool {
+pub(crate) fn sensitive_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return true;
     };

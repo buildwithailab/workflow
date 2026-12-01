@@ -33,6 +33,8 @@ function fixture(provider = "codex") {
         terminalPrompt: reply.prompt, terminalOutput: args.terminalOutput ? "Example output" : null };
     },
   });
+  const appSource = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
+  vm.runInContext(appSource.slice(appSource.indexOf("function setButtonLoading("), appSource.indexOf("function busy(")), context);
   vm.runInContext(source, context);
   // Keep the real control handlers, binding, polling and rendering code.
   Object.assign(context, { initAttachmentDrop() {}, paintChatModelControls() {}, paintChatApproval() {} });

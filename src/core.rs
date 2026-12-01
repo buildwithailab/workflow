@@ -196,6 +196,21 @@ pub(crate) fn scan_with(
     mut read: impl FnMut(&str, &Path) -> Result<String>,
 ) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
+    visit_files(root, |relative, path| {
+        out.insert(relative.to_owned(), read(relative, path)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn scan_paths(root: &Path) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    visit_files(root, |relative, _| { paths.push(relative.to_owned()); Ok(()) })?;
+    Ok(paths)
+}
+
+fn visit_files(root: &Path, mut visit: impl FnMut(&str, &Path) -> Result<()>) -> Result<()> {
+    let mut count = 0;
     let walker = ignore::WalkBuilder::new(root)
         .add_custom_ignore_filename(".agentloomignore")
         .add_custom_ignore_filename(".workflowignore")
@@ -234,13 +249,40 @@ pub(crate) fn scan_with(
             )
         }
         let relative = relative_name(e.path().strip_prefix(root)?)?;
-        if out.len() > 100_000 {
+        if count > 100_000 {
             bail!("Çalışma alanı dosya sınırını aşıyor")
         };
-        let digest = read(&relative, e.path())?;
-        out.insert(relative, digest);
+        visit(&relative, e.path())?;
+        count += 1;
     }
-    Ok(out)
+    Ok(())
+}
+
+pub(crate) fn filesystem_identity(path: &Path) -> Option<((u64, u128), Arc<fs::File>)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+            GetFileInformationByHandleEx, FileIdInfo, FILE_ID_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE,
+        }};
+        let file = fs::OpenOptions::new().read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path).ok()?;
+        let mut info = FILE_ID_INFO::default();
+        unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo,
+            &mut info as *mut _ as *mut _, std::mem::size_of::<FILE_ID_INFO>() as u32).ok()?; }
+        return Some(((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)), Arc::new(file)));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        Some(((metadata.dev(), metadata.ino() as u128), Arc::new(file)))
+    }
+    #[cfg(not(any(windows, unix)))]
+    { let _ = path; None }
 }
 
 pub struct Core {
@@ -248,6 +290,7 @@ pub struct Core {
     pub db: Mutex<Value>,
     pub terms: Mutex<HashMap<String, Arc<LiveTerminal>>>,
     pub login_terminal: Mutex<Option<crate::terminal::LoginTerminal>>,
+    pub(crate) sharing_reviews: Mutex<crate::sharing::reviews::Reviews>,
     pub(crate) chat_log: Mutex<crate::chat::LogCache>,
     pub(crate) session_usage: Mutex<crate::session_usage::Cache>,
     pub(crate) model_catalog: crate::models::CatalogCache,
@@ -303,6 +346,7 @@ impl Core {
             db: Mutex::new(db),
             terms: Mutex::new(HashMap::new()),
             login_terminal: Mutex::new(None),
+            sharing_reviews: Mutex::new(crate::sharing::reviews::Reviews::default()),
             chat_log: Mutex::new(crate::chat::LogCache::default()),
             session_usage: Mutex::new(crate::session_usage::Cache::default()),
             model_catalog: crate::models::CatalogCache::default(),
@@ -410,6 +454,12 @@ impl Core {
         Ok(directory)
     }
     pub fn update_session(&self, id: &str, patch: Value) -> Result<Value> {
+        if ["directory", "provider", "accountId", "login", "workspaceKind", "archived",
+            "archivedFromDirectory", "workspaceCleanupPending", "workspaceFilesRemoved"]
+            .iter().any(|key| patch.get(key).is_some()) {
+            self.sharing_reviews.lock().unwrap().invalidate(id);
+        }
+
         let out;
         {
             let patch = patch.as_object().context("Geçersiz güncelleme")?;

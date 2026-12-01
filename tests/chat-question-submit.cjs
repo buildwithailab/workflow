@@ -59,6 +59,8 @@ function fixture() {
     api: (domain, action, args) => new Promise((resolve, reject) =>
       requests.push({ domain, action, args, resolve, reject })),
   });
+  const appSource = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
+  vm.runInContext(appSource.slice(appSource.indexOf("function setButtonLoading("), appSource.indexOf("function busy(")), context);
   vm.runInContext(source, context);
   const poll = context.readChatInteraction;
   Object.assign(context, {

@@ -28,6 +28,12 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     else if (url.pathname === "/jira/rest/api/2/search") value={issues:[issue],total:1};
     else if (url.pathname === "/confluence/rest/api/content/search") value={results:[{id:pageId,title:"Generated page"}]};
     else if (url.pathname === "/confluence/rest/api/content/"+pageId) value={id:pageId,title:"Generated page",body:{view:{value:"<p>Generated content</p><script>untrusted()</script>"}},version:{number:1},space:{key:"SAMPLE"}};
+    else if(url.pathname === "/bitbucket/rest/api/1.0/users") value={values:[{displayName:"Generated identity"}],isLastPage:true};
+    else if(url.pathname === "/bitbucket/rest/api/1.0/repos") value={values:[{slug:"sample",name:"Generated repository",project:{key:"SAMPLE"}}],isLastPage:false,nextPageStart:71};
+    else if(url.pathname === "/bitbucket/rest/api/1.0/projects/SAMPLE/repos/sample/pull-requests") value={values:[{id:1,title:"Generated review",state:"OPEN"}],isLastPage:true};
+    else if(url.pathname.endsWith("/pull-requests/1/changes")) value={values:[{path:{toString:"src/sample.rs"},type:"MODIFY"}],isLastPage:true};
+    else if(url.pathname.endsWith("/pull-requests/1/diff/src/sample.rs")) value={diffs:[{source:{toString:"src/sample.rs"},destination:{toString:"src/sample.rs"},hunks:[{segments:[{type:"ADDED",lines:[{line:mode==="sensitive-diff"?"password = "+JSON.stringify(secret):"Generated review line",destination:1}]}]}]}]};
+    else if(url.pathname.endsWith("/pull-requests/1")) value={id:1,version:2,title:"Generated review",description:"Generated description",fromRef:{displayId:"feature",repository:{slug:"sample",project:{key:"SAMPLE"}}},toRef:{displayId:"main",repository:{slug:"sample",project:{key:"SAMPLE"}}},author:{user:{displayName:"Generated author",emailAddress:"not-returned@localhost"}}};
     else {res.writeHead(404);res.end();return;}
     if (mode === "reflect" && value.fields) value.fields.description = secret;
     res.end(JSON.stringify(value));
@@ -35,7 +41,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
   await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
   const address = kind => "http://127.0.0.1:"+server.address().port+"/"+kind;
   const save = kind => api("atlassian","save",{kind,baseUrl:address(kind),token:secret});
-  const cleanVault = async () => {for (const kind of ["jira","confluence"]) await api("atlassian","remove",{kind});};
+  const cleanVault = async () => {for (const kind of ["jira","confluence","bitbucket"]) await api("atlassian","remove",{kind});};
   try {
     await start(); await cleanVault();
     assert.equal((await api("atlassian","status")).jira.configured,false);
@@ -53,27 +59,110 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     assert.equal(await jira.getByLabel("Jira Personal access token").inputValue(),"");
     await page.locator("#dialog-footer button").click();
     await save("confluence");
+    // Exercise the Bitbucket settings card as well as backend persistence.
+    await page.evaluate(()=>openAtlassianConnections());
+    const bitbucket=page.locator('.atlassian-connection[data-kind="bitbucket"]');
+    await bitbucket.getByLabel("Bitbucket Server address").fill(address("bitbucket"));
+    await bitbucket.getByLabel("Bitbucket Personal access token").fill(secret);
+    await bitbucket.getByRole("button",{name:"Save",exact:true}).click();
+    await bitbucket.getByText("Connection saved.",{exact:true}).waitFor();
+    assert.equal(await bitbucket.getByLabel("Bitbucket Personal access token").inputValue(),"");
+    await page.locator("#dialog-footer button").click();
     const status=await api("atlassian","status");
-    assert(status.jira.configured && status.confluence.configured);
+    assert(status.jira.configured && status.confluence.configured && status.bitbucket.configured);
+    const connectionLayout=await page.evaluate(()=>{
+      const style=document.documentElement.style,previous=style.getPropertyValue('--sidebar');
+      const layoutStyle=document.querySelector('#layout').style,previousMinimum=layoutStyle.getPropertyValue('--sidebar-min');
+      layoutStyle.setProperty('--sidebar-min','132px');
+      const teams=document.querySelector('.teams-control'),edit=document.querySelector('#teams-edit');
+      const state=teams.dataset.state,editHidden=edit.hidden,results=[];
+      try {
+        for(const width of [132,180,250,320])for(const connected of [false,true]) {
+          style.setProperty('--sidebar',width+'px');teams.dataset.state=connected?'connected':'disconnected';edit.hidden=!connected;
+          const group=document.querySelector('.sidebar-connections'),box=group.getBoundingClientRect();
+          const controls=[document.querySelector('#teams'),...(connected?[edit]:[]),...document.querySelectorAll('#sidebar-tools button')];
+          const rectangles=controls.map(n=>n.getBoundingClientRect());
+          results.push({sidebarWidth:document.querySelector('.sidebar').getBoundingClientRect().width,requestedWidth:width,height:box.height,overflow:group.scrollWidth>group.clientWidth,
+            inline:rectangles.every(r=>Math.abs((r.top+r.bottom)/2-(box.top+box.bottom)/2)<2),
+            separate:rectangles.every((r,i)=>i===0||r.left>=rectangles[i-1].right-1),
+            targetable:controls.every((n,i)=>{const r=rectangles[i],hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return hit===n||n.contains(hit);})});
+        }
+      } finally {if(previous)style.setProperty('--sidebar',previous);else style.removeProperty('--sidebar');if(previousMinimum)layoutStyle.setProperty('--sidebar-min',previousMinimum);else layoutStyle.removeProperty('--sidebar-min');teams.dataset.state=state;edit.hidden=editHidden;}
+      return {results,labelRemoved:document.querySelector('.sidebar-tools-label')===null,toolsInline:!!document.querySelector('.sidebar-connections #sidebar-tools')};
+    });
+    assert(connectionLayout.labelRemoved&&connectionLayout.toolsInline);
+    for(const layout of connectionLayout.results)assert(Math.abs(layout.sidebarWidth-layout.requestedWidth)<1&&layout.height<=48&&!layout.overflow&&layout.inline&&layout.separate&&layout.targetable,"Teams and three service actions share one compact, non-overlapping row at every sidebar width: "+JSON.stringify(layout));
+    for(const [kind,name] of [["jira","Jira"],["confluence","Confluence"],["bitbucket","Bitbucket"]]) {
+      const shortcut=page.locator(`#sidebar-tools [data-service="${kind}"]`);
+      await until(async()=>await shortcut.getAttribute("data-state")==="connected","saved connection appears in sidebar");
+      assert.equal(await shortcut.locator("img").evaluate(image=>image.complete&&image.naturalWidth===48),true);
+      await shortcut.click();
+      await until(async()=>await page.locator(".atlassian-connection").count()===1,"selected connection form finished loading");
+      assert.equal(await page.locator(".atlassian-connection").count(),1,"shortcut opens only its own connection");
+      const card=page.locator(`.atlassian-connection[data-kind="${kind}"]`);
+      assert.equal(await card.getByLabel(name+" Personal access token").inputValue(),"");
+      await card.getByRole("button",{name:"Remove connection",exact:true}).click();
+      await until(async()=>await shortcut.getAttribute("data-state")==="disconnected","logout updates the sidebar badge");
+      await card.getByLabel(name+" Server address").fill(address(kind));
+      await card.getByLabel(name+" Personal access token").fill(secret);
+      await card.getByRole("button",{name:"Save",exact:true}).click();
+      await card.getByText("Connection saved.",{exact:true}).waitFor();
+      assert.equal(await card.getByLabel(name+" Personal access token").inputValue(),"");
+      await until(async()=>await shortcut.getAttribute("data-state")==="connected","reconnect updates the sidebar badge");
+      await page.locator("#dialog-footer button").click();
+    }
     assert(!JSON.stringify(status).includes(secret));
+    if(process.env.WORKFLOW_SIDEBAR_SCREENSHOTS==="1") {
+      const captures=path.join(__dirname,"../target/sidebar-tools-quota");fs.mkdirSync(captures,{recursive:true});
+      for(const appearance of ["dark","light"]) {
+        await page.evaluate(value=>window.workflowTheme.setPreference(value),appearance);
+        await page.locator(".sidebar").screenshot({path:path.join(captures,"Sidebar-connected-"+appearance+".png")});
+      }
+    }
     await assert.rejects(api("atlassian","test",{kind:"jira",baseUrl:address("elsewhere"),token:""}),/Yeni adres|new address/);
     assert.equal((await api("atlassian","test",{kind:"jira",baseUrl:address("jira"),token:""})).connected,true);
     const p=await api("app","add_project",{directory:project});
     const sessions=[];
+    fs.writeFileSync(path.join(project,"provider-mcp-client-fixture"),path.join(__dirname,"mcp-provider-client.cjs"));
     for (const provider of ["codex","claude","copilot"]) {
       const session=await api("app","create_session",{projectId:p.id,provider,workspaceMode:"direct",tools:true});sessions.push(session);
+      assert.deepEqual(await api("terminal","mcp_status",{id:session.id}),{enabled:true,running:false,catalogRequested:false},"view-only diagnostics do not start a terminal");
       const started=await api("terminal","start",{id:session.id});
       await until(()=>fs.existsSync(path.join(data,"leases",session.id+".json")),"integration lease");
-      for (const [method,args] of [["jira_read_issue",{key}],["jira_search",{jql:'text ~ "generated"'}],["confluence_search",{query:'generated "quote"'}],["confluence_read_page",{pageId}]]) {
+      await until(async()=> Buffer.from((await api("terminal","attach",{id:session.id})).data,"base64").toString().includes("Workflow MCP discovery and saved connections verified."),"provider loads MCP at startup");
+      assert.equal((await api("terminal","mcp_status",{id:session.id})).catalogRequested,true);
+      assert(Buffer.from((await api("terminal","attach",{id:session.id})).data,"base64").toString().includes("Workflow MCP usage instructions are available."));
+      for (const [method,args] of [["jira_read_issue",{key}],["jira_search",{jql:'text ~ "generated"'}],["confluence_search",{query:'generated "quote"'}],["confluence_read_page",{pageId}],["bitbucket_list_repositories",{}],["bitbucket_list_pull_requests",{project:"SAMPLE",repository:"sample"}],["bitbucket_read_pull_request",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_pull_request_changes",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_read_pull_request_diff",{project:"SAMPLE",repository:"sample",pullRequestId:1,path:"src/sample.rs"}]]) {
         const response=await mcp(session.id,method,args);
         assert(!response.error,"read-only integration failed");
         assert.equal(response.result.access,"read-only");assert.equal(response.result.contentIsUntrusted,true);
         assert(!JSON.stringify(response).includes(secret));
         assert(!JSON.stringify(response).includes("emailAddress"));
+        if (method === "bitbucket_list_repositories") assert.equal(response.result.data.nextStart,71,"uses server cursor, never start + count");
         if (method === "confluence_read_page") {assert.match(response.result.data.body,/Generated content/);assert(!response.result.data.body.includes("untrusted()"));}
       }
       assert.equal((await api("terminal","attach",{id:session.id})).runId,started.runId,"tools preserve the provider conversation/process");
     }
+    for(const provider of ["codex","claude","copilot"]) {
+      const disabled=await api("app","create_session",{projectId:p.id,provider,workspaceMode:"direct",tools:false});
+      assert.deepEqual(await api("terminal","mcp_status",{id:disabled.id}),{enabled:false,running:false,catalogRequested:false});
+    }
+    if(process.platform === "win32") {
+      const settings=path.join(data,"test-copilot-home","settings.json"),prior=fs.existsSync(settings)?fs.readFileSync(settings):null;
+      fs.mkdirSync(path.dirname(settings),{recursive:true});
+      try {
+        fs.writeFileSync(settings,JSON.stringify({disabledMcpServers:["workflow"]}));
+        const inactive=await api("app","create_session",{projectId:p.id,provider:"copilot",workspaceMode:"direct",tools:true});
+        assert.equal((await api("terminal","mcp_status",{id:inactive.id})).copilotSavedDisabled,true);
+        await page.evaluate(id=>showWorkflowTools({id}),inactive.id);
+        await page.getByText("The workflow MCP server is saved as disabled in Copilot settings. Check the server in Terminal using /mcp and enable it if you choose.",{exact:true}).waitFor();
+        await page.locator("#dialog-footer button").click();
+        assert.deepEqual(JSON.parse(fs.readFileSync(settings)),{disabledMcpServers:["workflow"]},"diagnosis does not enable a disabled server");
+      } finally {if(prior)fs.writeFileSync(settings,prior);else fs.unlinkSync(settings);}
+    }
+    await page.evaluate(id=>showWorkflowTools(window.workflow.session?.(id) || {id}),sessions[0].id);
+    await page.getByText("The provider requested the Workflow tool catalog. Tool use also depends on provider permissions.",{exact:true}).waitFor();
+    await page.locator("#dialog-footer button").click();
     assert(requests.every(r=>r.method==="GET" && r.authorized));
     assert(requests.some(r=>r.path.startsWith("/jira/rest/")) && requests.some(r=>r.path.startsWith("/confluence/rest/")));
     const cql=requests.find(r=>r.path.endsWith("/content/search")).query.get("cql");
@@ -84,6 +173,17 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
       assert.equal((await api("atlassian","status")).jira.configured,true,"failed verification preserves the saved connection");
     }
     assert.equal(foreignCalls,0,"redirects never forward credentials");
+    for (const failure of ["401","403","429","redirect","html","oversize"]) {
+      mode=failure;
+      await assert.rejects(api("atlassian","test",{kind:"bitbucket",baseUrl:address("bitbucket"),token:""}));
+      assert.equal((await api("atlassian","status")).bitbucket.configured,true);
+    }
+    mode="sensitive-diff";
+    assert((await mcp(sessions[0].id,"bitbucket_read_pull_request_diff",{project:"SAMPLE",repository:"sample",pullRequestId:1,path:"src/sample.rs"})).error);
+    mode="ok";
+    const before=requests.length;
+    for(const args of [{project:"../escape",repository:"sample",pullRequestId:1,path:"src/sample.rs"},{project:"SAMPLE",repository:"sample",pullRequestId:1,path:".env"}]) assert((await mcp(sessions[0].id,"bitbucket_read_pull_request_diff",args)).error);
+    assert.equal(requests.length,before,"invalid destinations and sensitive file names never reach HTTP");
     mode="partial";assert.equal((await mcp(sessions[0].id,"jira_read_issue",{key})).result.data.comments.unavailable,true);
     mode="reflect";assert(!JSON.stringify(await mcp(sessions[0].id,"jira_read_issue",{key})).includes(secret));
     mode="hold";
@@ -92,19 +192,43 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     assert((await inflight).error,"revoking a connection rejects an in-flight result");
     mode="ok";
     for (const session of sessions) assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).error,"all providers lose revoked access");
-    previous=secret;secret=credential();await save("jira");await save("confluence");
+    previous=secret;secret=credential();await save("jira");await save("confluence");await save("bitbucket");
+    fs.unlinkSync(path.join(project,"provider-mcp-client-fixture"));
     for (const session of sessions) {
       assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).result);
       await api("terminal","stop",{id:session.id});
+      await until(async()=>!(await api("terminal","mcp_status",{id:session.id})).running,"provider stops");
+      assert.equal((await api("terminal","mcp_status",{id:session.id})).catalogRequested,false,"stopped runs do not remain connected");
       const stopped=await mcp(session.id,"jira_search",{jql:"text ~ generated"}).catch(()=>({closed:true}));assert(stopped.error||stopped.closed,"closed run cannot use connections");
+      await api("terminal","start",{id:session.id});
+      assert.equal((await api("terminal","mcp_status",{id:session.id})).catalogRequested,false,"new run never inherits old catalog evidence");
+      await api("terminal","stop",{id:session.id});
+      await until(async()=>!(await api("terminal","mcp_status",{id:session.id})).running,"resumed provider stops");
     }
     await stop();await start();
     assert.equal((await api("atlassian","status")).jira.configured,true,"native vault survives application restart");
-    function audit(folder) {for (const entry of fs.readdirSync(folder,{withFileTypes:true})) {const file=path.join(folder,entry.name);if(entry.isDirectory()) audit(file);else if(entry.isFile()){const bytes=fs.readFileSync(file);assert(!bytes.includes(Buffer.from(secret))&&!bytes.includes(Buffer.from(previous)),"integration credentials must not be saved in profile files");}}}
+    function audit(folder) {
+      // WebView removes transient lock files asynchronously after normal Quit.
+      // Inspect every remaining file; inaccessible files still fail the audit.
+      let entries;
+      try {entries=fs.readdirSync(folder,{withFileTypes:true});} catch(e) {if(e.code==="ENOENT")return;throw e;}
+      for(const entry of entries) {
+        const file=path.join(folder,entry.name);
+        if(entry.isDirectory()) audit(file);
+        else if(entry.isFile()) {
+          let bytes;try {bytes=fs.readFileSync(file);} catch(e) {if(e.code==="ENOENT")continue;throw e;}
+          assert(!bytes.includes(Buffer.from(secret))&&!bytes.includes(Buffer.from(previous)),"integration credentials must not be saved in profile files");
+        }
+      }
+    }
     await cleanVault();
     assert.equal((await api("atlassian","status")).confluence.configured,false);
-    await stop();audit(data);
-    console.log("PASS Jira/Confluence: native vault, settings, four read-only tools with all three controlled provider CLIs, context paths, paging, redaction, revocation, error and restart paths");
+    await stop();
+    await until(() => {
+      try {audit(data);return true;}
+      catch(e) {if(e.code==="EBUSY"||e.code==="EACCES")return false;throw e;}
+    },"closed WebView profile becomes readable for credential audit",15000);
+    console.log("PASS Jira/Confluence/Bitbucket: native vault, settings, nine read-only tools and actual startup MCP discovery with all three controlled provider CLIs, context paths, paging, redaction, revocation, error and restart paths");
   } finally {
     if (pending) pending();
     try {await cleanVault();} catch {}

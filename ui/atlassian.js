@@ -1,17 +1,25 @@
 "use strict";
 
-async function openAtlassianConnections() {
+async function openAtlassianConnections(selectedKind = null, back = null) {
+  const services=[["jira", "Jira"], ["confluence", "Confluence"], ["bitbucket", "Bitbucket"]];
+  const selected=services.find(([kind])=>kind===selectedKind);
+  if(selectedKind && !selected)return;
   const box = el("div", "atlassian-connections");
-  box.append(el("p", "help", tr("Jira ve Confluence Data Center bağlantıları yalnızca okuma ve arama içindir.")),
+  box.append(el("p", "help", tr("Jira, Confluence ve Bitbucket Data Center bağlantıları yalnızca okuma ve arama içindir.")),
     el("p", "help", tr("MCP açık oturumlar bu bağlantıları kullanabilir. Okunan içerik oturumda seçtiğin modele iletilir; token iletilmez. Token güvenli sistem deposunda saklanır.")));
-  modal(tr("Bağlantılar"), box);
-  $("#dialog").addEventListener("close", () => {
+  modal(selected?selected[1]+" · "+tr("Bağlantılar"):tr("Bağlantılar"), box,undefined,undefined,back);
+  onDialogLeave(() => {
     for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
-  }, {once:true});
+  });
   $("#dialog-footer button").textContent = tr("Kapat");
-  const statuses = await api("atlassian", "status");
+  const loading=el("p","help",tr("Bağlantı bilgileri alınıyor…"));
+  loading.setAttribute("role","status");box.append(loading);
+  let statuses;
+  try {statuses=await refreshSidebarTools();}
+  catch(e) {if(box.isConnected){loading.textContent=uiError(e);loading.className="dialog-error";}return;}
   if (!box.isConnected) return;
-  for (const [kind, name] of [["jira", "Jira"], ["confluence", "Confluence"]]) {
+  loading.remove();
+  for (const [kind, name] of selected?[selected]:services) {
     let saved = statuses[kind];
     const card = el("section", "atlassian-connection"), title = el("strong", "", name);
     card.dataset.kind = kind;
@@ -33,6 +41,7 @@ async function openAtlassianConnections() {
       address.disabled = token.disabled = true;
       try {
         const result = await api("atlassian", action, { kind, baseUrl: address.value.trim(), token: token.value });
+        if(action!=="test")await refreshSidebarTools().catch(()=>{});
         if (!card.isConnected) return;
         if (action === "remove") { saved = {configured:false}; address.value = ""; }
         else if (action === "save") saved = result.connection;

@@ -1,6 +1,6 @@
 [package]
 name = "workflow"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "Local agent workbench"
 license = "MIT"
@@ -36,6 +36,8 @@ anyhow = "1"
 dunce = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "native-tls", "system-proxy"] }
 
+unicode-normalization = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
@@ -51,7 +53,6 @@ p256 = { version = "0.13.2", features = ["ecdsa"] }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 plist = "1"
 quick-xml = "0.42"
-unicode-normalization = "0.1"
 
 [profile.release]
 strip = true

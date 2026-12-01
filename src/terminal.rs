@@ -180,6 +180,7 @@ struct TerminalInput {
     answered_prompt: Option<AnsweredPrompt>,
     ordinary_draft: bool,
     ordinary_chars: usize,
+    ordinary_clear_revision: Option<u64>,
     verification_draft: Option<VerificationDraft>,
 }
 
@@ -214,7 +215,22 @@ impl AnsweredPrompt {
 }
 
 impl TerminalInput {
+    fn reconcile_ordinary_draft(&mut self, screen: &vt100::Screen, provider: &str) {
+        // An editor can clear a displayed draft with Ctrl+W, Ctrl+K or history
+        // navigation without reducing the key count. A subsequent input cancels
+        // that edit's acknowledgement, including an old empty redraw in flight.
+        if self.ordinary_draft
+            && self.ordinary_clear_revision==Some(self.revision)
+            && native_prompt_ready(screen,provider)
+        {self.ordinary_draft=false;self.ordinary_chars=0;self.ordinary_clear_revision=None;}
+    }
+
     fn records_message_submission(&mut self, screen: &vt100::Screen, provider: &str, data: &[u8]) -> bool {
+        let deleting=matches!(data,b"\x08"|b"\x7f"|b"\x1b[3~"|b"\x15"|b"\x17"|b"\x0b"|b"\x1b[A"|b"\x1b[B");
+        self.ordinary_clear_revision=if self.ordinary_draft && deleting
+            && terminal_composer_draft(screen,provider)
+                .is_some_and(|text| !text.trim().is_empty() && text.trim()!=CODEX_EMPTY_PROMPT)
+        {Some(self.revision+1)} else {None};
         if self.ordinary_draft && self.ordinary_chars == 0 {
             self.ordinary_chars = terminal_composer_draft(screen,provider)
                 .filter(|text| text.trim() != CODEX_EMPTY_PROMPT)
@@ -243,7 +259,7 @@ impl TerminalInput {
         }
         let submitted = terminal_submits_message(screen,provider,data,self.ordinary_draft,self.ordinary_chars);
         if pasted.is_none() && (data.iter().any(|byte| matches!(byte,b'\r'|b'\n'))
-            || matches!(data,b"\x1b"|b"\x03")) { self.ordinary_draft = false; self.ordinary_chars = 0; }
+            || matches!(data,b"\x1b"|b"\x03")) { self.ordinary_draft = false; self.ordinary_chars = 0; self.ordinary_clear_revision=None; }
         submitted
     }
     fn write(&mut self, data: &[u8]) -> Result<()> {
@@ -691,7 +707,7 @@ fn is_codex_mcp_bootstrap_error(bytes: &[u8]) -> bool {
         && output.ends_with("expected a sequence\nin `mcp_servers.workflow.args`")
 }
 
-pub fn start(core: &Arc<Core>, session_id: &str) -> Result<Value> {
+pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -> Result<Value> {
     let initial = core.session(session_id)?;
     if let Some(t) = core.terms.lock().unwrap().get(session_id) {
         if !t.exited.load(Ordering::SeqCst) { return Ok(t.snapshot()); }
@@ -716,6 +732,10 @@ pub fn start(core: &Arc<Core>, session_id: &str) -> Result<Value> {
         if !t.exited.load(Ordering::SeqCst) {
             return Ok(t.snapshot());
         }
+    }
+    if let Some((ticket, remember)) = review {
+        crate::sharing::reviews::validate(core, &session, ticket)?;
+        let _ = remember;
     }
     let provider = string(&session, "provider")?;
     let profile = crate::accounts::Profile::get(core, provider, &session["accountId"])?;
@@ -773,7 +793,8 @@ pub fn start(core: &Arc<Core>, session_id: &str) -> Result<Value> {
     };
     if fixture.is_some() {
         args = vec!["--fixture".into(), provider.to_string()];
-    } else if tools {
+    }
+    if tools {
         args.extend(tool_args);
     }
     args.extend(instructions.arguments);
@@ -811,6 +832,9 @@ pub fn start(core: &Arc<Core>, session_id: &str) -> Result<Value> {
         .append(true)
         .create(true)
         .open(folder.join(format!("{session_id}.ansi")))?;
+    if let Some((ticket, remember)) = review {
+        crate::sharing::reviews::accept(core, &session, ticket, remember)?;
+    }
     let (t, mut child, reader) = spawn_terminal(cmd, run_id.clone(), provider)?;
     *t.chat_thread.lock().unwrap() = conversation.clone().or_else(|| {
         (provider != "codex" && session["login"] != true).then(|| session_id.to_owned())
@@ -830,6 +854,9 @@ pub fn start(core: &Arc<Core>, session_id: &str) -> Result<Value> {
         drop(t);
         let _ = child.wait();
         return Err(error);
+    }
+    if let Some((ticket, remember)) = review {
+        crate::sharing::reviews::remember(core, session_id, ticket, remember);
     }
     let output_reader = read_terminal(
         core.clone(),
@@ -926,23 +953,59 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
     if let Err(error)=reserved.attach(terminal.clone()){let _=child.wait();return Err(error);}
     let output=read_terminal(core.clone(),terminal.clone(),reader,None);
     let result=(||->Result<String>{
-        let start=Instant::now();let(mut sent,mut sent_at,mut previous,mut changed)=(false,0,0,Instant::now());
+        let start=Instant::now();let(mut sent,mut sent_at)=(false,0);
+        let mut command_started=None;
+        let mut stable: Option<(Value,Instant)> = None;
+        let mut response = vt100::Parser::new(36,120,0);
+        let mut response_offset = 0;
+        let mut initial_quota = None;
+        let mut measurement_changed = false;
         loop {
-            if start.elapsed()>Duration::from_secs(25){bail!("Özel kota sorgusu zaman aşımına uğradı.");}
+            if usage_probe_expired(start,command_started,Instant::now()){bail!(if sent {crate::custom_usage::COMMAND_TIMED_OUT} else {crate::custom_usage::READY_TIMED_OUT});}
             let seq=terminal.seq.lock().unwrap();
             if *seq>crate::custom_usage::LIMIT as u64 {bail!("Özel kota sorgusu çıktısı çok büyük.");}
-            if *seq!=previous {previous=*seq;changed=Instant::now();}
             let parser=terminal.screen.lock().unwrap();
             if terminal_prompt(parser.screen(),provider).is_some(){bail!("Özel kota komutu giriş veya onay bekliyor. Sağlayıcıdaki durumu kontrol et.");}
+            if sent && *seq>sent_at {
+                // Parse only bytes received after the command, into a blank
+                // response screen. Cursor redraws cannot turn startup values into
+                // a fresh result; an identical but newly printed result is valid.
+                let history=terminal.history.lock().unwrap();
+                let end=*seq as usize;
+                response.process(history.get(response_offset..end).context("Özel kota sorgusu çıktısı okunamadı.")?);
+                response_offset=end;
+            }
             if provider_prompt_ready(parser.screen(),provider) {
                 if !sent {
+                    let(rows,cols)=parser.screen().size();
+                    response=vt100::Parser::new(rows,cols,0);
+                    let(row,col)=parser.screen().cursor_position();
+                    response.process(format!("\x1b[{};{}H",row+1,col+1).as_bytes());
+                    response_offset=*seq as usize;
+                    initial_quota=crate::custom_usage::terminal_payload(&screen_text(parser.screen(),0))
+                        .ok().and_then(|payload|crate::custom_usage::parse(&payload).ok());
                     terminal.input.lock().unwrap().write_bytes(format!("{query}\r").as_bytes())?;
-                    sent=true;sent_at=*seq;changed=Instant::now();
-                } else if *seq>sent_at && changed.elapsed()>Duration::from_millis(650) {
-                    let text=screen_text(parser.screen(),0);
-                    if let Ok(payload)=crate::custom_usage::terminal_payload(&text) {return Ok(payload);}
+                    command_started=Some(Instant::now());
+                    sent=true;sent_at=*seq;
+                } else if *seq>sent_at {
+                    let current=crate::custom_usage::terminal_payload(&screen_text(parser.screen(),0));
+                    if current.as_ref().ok().and_then(|payload|crate::custom_usage::parse(payload).ok())
+                        .is_some_and(|value|Some(value)!=initial_quota) {measurement_changed=true;}
+                    // A TUI may update only the digits of a measurement. Changed
+                    // values on the real screen also prove fresh output; unchanged
+                    // startup values still require a newly printed complete result.
+                    let payload=if measurement_changed {current} else {
+                        crate::custom_usage::terminal_payload(&screen_text(response.screen(),0))
+                    };
+                    if let Ok(payload)=payload {
+                        let value=crate::custom_usage::parse(&payload)?;
+                        // Cursor visibility, spinner and status-line redraws can continue forever
+                        // on a POSIX PTY. Settle actual measured values, not the raw byte stream.
+                        if stable.as_ref().is_some_and(|(previous,at)| previous==&value && at.elapsed()>Duration::from_millis(650)) {return Ok(payload);}
+                        if stable.as_ref().is_none_or(|(previous,_)|previous!=&value) {stable=Some((value,Instant::now()));}
+                    } else {stable=None;}
                 }
-            }
+            } else {stable=None;}
             drop(parser);drop(seq);
             if child.try_wait()?.is_some(){bail!("Özel kota sorgusu başarısız. Komutu ve sağlayıcı girişini kontrol et.");}
             std::thread::sleep(Duration::from_millis(30));
@@ -951,6 +1014,12 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
     terminal.stop();let _=child.wait();
     let master=terminal.master.lock().unwrap().take();drop(master);
     let _=output.join();result
+}
+
+fn usage_probe_expired(start:Instant,command_started:Option<Instant>,now:Instant)->bool {
+    // Startup/plugin discovery cannot consume the command's entire result budget.
+    now.duration_since(command_started.unwrap_or(start))>Duration::from_secs(25)
+        || now.duration_since(start)>Duration::from_secs(50)
 }
 
 type SpawnedTerminal = (
@@ -1028,6 +1097,7 @@ fn spawn_terminal(
             answered_prompt: None,
             ordinary_draft: false,
             ordinary_chars: 0,
+            ordinary_clear_revision: None,
             verification_draft: None,
         }),
         chat_thread: Mutex::new(None),
@@ -1112,9 +1182,7 @@ fn read_terminal(
                         tt.unbound_finished.store(submitted, Ordering::Relaxed);
                     }
                     input.chat_pending = false;
-                    if input.ordinary_draft && input.ordinary_chars == 0
-                        && native_prompt_ready(parser.screen(), &tt.provider)
-                    { input.ordinary_draft = false; }
+                    input.reconcile_ordinary_draft(parser.screen(),&tt.provider);
                     if let Some(answered) = &input.answered_prompt {
                         let different_menu = !input.chat_pasting
                             && terminal_prompt(parser.screen(), &tt.provider).is_some_and(
@@ -1371,7 +1439,7 @@ fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<Str
     } else {
         provider_composer(screen).and_then(|(draft,footer)| {
             let tags: &[&str] = match provider {
-                "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on"],
+                "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"],
                 "copilot" => &["manual approval", "assisted approval"],
                 _ => return None,
             };
@@ -1385,7 +1453,7 @@ fn native_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
         return codex_prompt_ready(screen);
     }
     let tags: &[&str] = match provider {
-        "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on"],
+        "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"],
         "copilot" => &["manual approval", "assisted approval"],
         _ => return false,
     };
@@ -1411,7 +1479,29 @@ fn question_overlay(text: &str) -> bool {
         .iter().any(|hint| text.contains(hint))
 }
 
+fn dim_composer_hint(screen: &vt100::Screen, start: usize, end: usize, width: u16, text: &str) -> bool {
+    // A plain or merely gray draft is never inferred to be empty. Only a known
+    // suggested-input prefix with every rendered text cell explicitly dim counts.
+    // Readiness still requires a framed composer, a provider footer and no overlay.
+    if !text.starts_with("Try ") || text.len() > 512 { return false; }
+    let mut count = 0;
+    for row in start..end {
+        for col in 0..width {
+            let Some(cell) = screen.cell(row as u16, col) else {continue;};
+            let contents = cell.contents();
+            if contents.trim().is_empty() || (row == start && contents == "❯") {continue;}
+            if !cell.dim() {return false;}
+            count += 1;
+        }
+    }
+    count > 4
+}
+
 fn provider_composer(screen: &vt100::Screen) -> Option<(String, String)> {
+    provider_composer_frame(screen).map(|(text,footer,_)|(text,footer))
+}
+
+fn provider_composer_frame(screen: &vt100::Screen) -> Option<(String, String, usize)> {
     if !screen.bracketed_paste() {
         return None;
     }
@@ -1450,7 +1540,7 @@ fn provider_composer(screen: &vt100::Screen) -> Option<(String, String)> {
         } else {
             screen.size().1
         };
-        let text = screen
+        let mut text = screen
             .rows(0, width)
             .skip(start)
             .take(end - start)
@@ -1465,7 +1555,8 @@ fn provider_composer(screen: &vt100::Screen) -> Option<(String, String)> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Some((text, footer))
+        if dim_composer_hint(screen,start,end,width,&text) {text.clear();}
+        Some((text, footer, end))
     })
 }
 
@@ -2004,6 +2095,39 @@ fn native_approval_menu(screen:&vt100::Screen,provider:&str,rows:&[String],start
     Some(menu)
 }
 
+fn approval_heading(line:&str,provider:&str)->bool {
+    let line=line.trim_start_matches(|ch:char|ch.is_whitespace()||"│›❯>●•▸".contains(ch)).trim_end().to_ascii_lowercase();
+    ["would you like to run","would you like to make","would you like to grant",
+        "would you like to send input to","do you want to approve","do you want to proceed",
+        "do you want to make this edit","do you trust","this command requires approval",
+        "permission request","approval required"].iter().any(|prefix|line.starts_with(prefix))
+        || native_approval_heading(&line,provider) || line.ends_with("needs your approval.")
+}
+
+fn current_question_scope(screen:&vt100::Screen,rows:&[String],start:usize,end:usize)->Option<(usize,String)> {
+    // Anchor to the latest complete menu, not a fixed tail of a long question.
+    let one=(start..end).rfind(|&row|(row==0 || !screen.row_wrapped((row-1) as u16))
+        && menu_line(&rows[row]).is_some_and(|(number,_,_)|number==1))?;
+    let boundary=(start..one).rfind(|&row|question_footer(&rows[row])).map_or(start,|row|row+1);
+    let counter=(boundary..one).rfind(|&row|question_counter(&rows[row]));
+    let first=counter.unwrap_or(boundary);
+    let text=screen_text(screen,first).trim_end().to_owned();
+    Some((first,text))
+}
+
+fn full_native_question(screen:&vt100::Screen,provider:&str,rows:&[String],start:usize,end:usize)->Option<TerminalPrompt> {
+    let (first,text)=current_question_scope(screen,rows,start,end)?;
+    let lines=text.lines().collect::<Vec<_>>();
+    if lines.iter().any(|line|approval_heading(line,provider)) {return None;}
+    // Claude can omit both a question counter and a custom-answer choice.
+    // The complete numbered menu and native footer remain mandatory below.
+    let mut footer_start=end.saturating_sub(5).max(first);
+    while footer_start>first && screen.row_wrapped((footer_start-1) as u16) {footer_start-=1;}
+    let footer=screen_text(screen,footer_start).trim_end().lines().map(str::trim).collect::<Vec<_>>().join(" | ").to_ascii_lowercase();
+    let menu=terminal_menu(&lines,&footer,"question",provider)?;
+    Some(TerminalPrompt {kind:"question",text,menu:Some(menu),first_row:first,end_row:end})
+}
+
 fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPrompt> {
     let rows = screen.rows(0, screen.size().1).collect::<Vec<_>>();
     let end = rows.iter().rposition(|line| !line.trim().is_empty())? + 1;
@@ -2014,17 +2138,14 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     } else if provider != "codex" && native_prompt_ready(screen, provider) {
         // Ignore old dialogs above the input while still checking for overlays
         // drawn below an otherwise recognizable native composer.
-        if let Some(frame) = rows[..end].windows(3).rposition(|rows| {
-            rows[0].trim_start().starts_with("─────")
-                && rows[1].trim() == "❯"
-                && rows[2].trim_start().starts_with("─────")
-        }) {
-            display_start = frame + 3;
+        if let Some((_,_,frame_end)) = provider_composer_frame(screen) {
+            display_start = frame_end + 1;
         }
     }
     if provider == "codex" {
         if let Some(prompt) = codex_mcp_prompt(screen,&rows,display_start,end) { return Some(prompt); }
     }
+    if let Some(prompt)=full_native_question(screen,provider,&rows,display_start,end) {return Some(prompt);}
     let visible = rows.get(display_start.max(end.saturating_sub(30))..end)?;
     let cues = visible
         .iter()
@@ -2034,30 +2155,16 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
                 .to_ascii_lowercase()
         })
         .collect::<Vec<_>>();
-    let footer = cues[cues.len().saturating_sub(5)..].join(" ");
+    let mut footer_start = display_start.max(end.saturating_sub(5));
+    while footer_start > display_start && screen.row_wrapped((footer_start-1) as u16) {footer_start-=1;}
+    let logical_footer = screen_text(screen,footer_start);
+    let menu_footer = logical_footer.trim_end().lines().map(str::trim).collect::<Vec<_>>().join(" | ").to_ascii_lowercase();
+    let footer = menu_footer.replace(" | "," ");
     let cancel = ["esc to cancel", "cancel with esc", "esc to reject"]
         .iter()
         .any(|hint| footer.contains(hint));
     let confirm = footer.contains("to confirm") && footer.contains("to cancel");
-    let approval_header = cues.iter().rposition(|line| {
-        [
-            "would you like to run",
-            "would you like to make",
-            "would you like to grant",
-            "would you like to send input to",
-            "do you want to approve",
-            "do you want to proceed",
-            "do you want to make this edit",
-            "do you trust",
-            "this command requires approval",
-            "permission request",
-            "approval required",
-        ]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-            || native_approval_heading(line,provider)
-            || line.ends_with("needs your approval.")
-    });
+    let approval_header = cues.iter().rposition(|line| approval_heading(line,provider));
     let decisions = cues
         .iter()
         .filter_map(|line| menu_line(line).map(|(_, text, _)| text))
@@ -2072,7 +2179,7 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
         line.trim_start().starts_with(['›', '❯', '>', '▸']) && menu_line(cue).is_some()
     });
     let question_header = cues.iter().rposition(|line| question_counter(line));
-    let question_footer = [
+    let has_question_footer = [
         "to submit answer",
         "to submit all",
         "to navigate questions",
@@ -2086,7 +2193,7 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     let (kind, first) =
         if approval_header.is_some() && (cancel || confirm || (yes_no && selected_option)) {
             ("approval", 0)
-        } else if question_footer
+        } else if has_question_footer
             && (question_header.is_some()
                 || !decisions.is_empty()
                 || footer.contains("to submit answer"))
@@ -2100,11 +2207,7 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
         } else {
             return None;
         };
-    let lines = visible[first..]
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let menu_footer = cues[cues.len().saturating_sub(5)..].join(" | ");
+    let lines = visible[first..].iter().map(String::as_str).collect::<Vec<_>>();
     // Generic approvals may describe their target above the visible question.
     // Only offer action buttons when a recognized heading frames a visible target.
     let can_choose = kind == "question"
@@ -2126,12 +2229,13 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     } else {
         can_choose.then(||terminal_menu(&lines,&menu_footer,kind,provider)).flatten()
     };
+    let scope=if kind=="question" {current_question_scope(screen,&rows,display_start,end)} else {None};
     Some(TerminalPrompt {
         kind,
         text: if kind == "approval" {
             rows[display_start..end].join("\n")
         } else {
-            lines.join("\n")
+            scope.as_ref().map(|(_,text)|text.clone()).unwrap_or_else(||lines.join("\n"))
         }
         .trim()
         .to_owned(),
@@ -2139,7 +2243,7 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
         first_row: if kind == "approval" {
             display_start
         } else {
-            display_start.max(end.saturating_sub(30)) + first
+            scope.as_ref().map_or(display_start.max(end.saturating_sub(30)) + first,|(row,_)|*row)
         },
         end_row: end,
     })
@@ -2342,6 +2446,7 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
         && !input.chat_pasting
         && !input.chat_pending
         && !input.terminal_slash
+        && !input.ordinary_draft
         && !raw_prompt_visible
         && native_prompt_ready(screen.screen(), &terminal.provider)
     {
@@ -2768,6 +2873,21 @@ fn codex_draft_visible(screen: &vt100::Screen, text: &str, indent: usize) -> boo
         .is_some_and(|draft| draft.starts_with(&excerpt) || draft.starts_with(&placeholder))
 }
 
+fn claude_paste_can_expand(screen: &vt100::Screen, text: &str) -> bool {
+    let text=text.trim_end();
+    let lines=text.split('\n').count();
+    if text.encode_utf16().count()<=800 && lines<=3 {return false;}
+    let Some((draft,footer))=provider_composer(screen) else {return false;};
+    if !footer.contains("paste again to expand") {return false;}
+    let draft=draft.chars().filter(|ch|!ch.is_whitespace()).collect::<String>();
+    let Some(marker)=draft.strip_prefix("[Pastedtext#") else {return false;};
+    let Some(marker)=marker.strip_suffix("lines]").or_else(||marker.strip_suffix("line]")) else {return false;};
+    let Some((number,count))=marker.split_once('+') else {return false;};
+    if number.is_empty() || count.is_empty() || !number.bytes().all(|b|b.is_ascii_digit()) || !count.bytes().all(|b|b.is_ascii_digit()) {return false;}
+    number.parse::<u64>().is_ok_and(|id|id>0)
+        && count.parse::<usize>().is_ok_and(|count|count==lines || (lines>1 && count==lines-1))
+}
+
 pub(crate) fn send_chat(core: &Core, args: &Value) -> Result<Value> {
     send_chat_for(core, args, None)
 }
@@ -2787,6 +2907,11 @@ pub(crate) fn acknowledge_verification(core: &Core, sid: &str, run: &str, operat
     if let Some(terminal)=terminal.filter(|terminal|terminal.run_id==run) {
         let mut input=terminal.input.lock().unwrap();
         if input.verification_draft.as_ref().is_some_and(|draft|draft.operation==operation) {
+            if input.verification_draft.as_ref().is_some_and(|draft|draft.revision==input.revision) {
+                input.ordinary_draft=false;
+                input.ordinary_chars=0;
+                input.ordinary_clear_revision=None;
+            }
             input.verification_draft=None;
             terminal.submitted.fetch_add(1,Ordering::Relaxed);
         }
@@ -2917,6 +3042,7 @@ fn submit_chat_input(
     if !chat_thread_matches(&terminal, &s) || !chat_is_bound(&s) {
         bail!("Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat.");
     }
+    let pasted_sequence = *terminal.seq.lock().unwrap();
     let screen = terminal.screen.lock().unwrap();
     let mut input = terminal.input.lock().unwrap();
     if terminal.exited.load(Ordering::SeqCst)
@@ -2924,6 +3050,7 @@ fn submit_chat_input(
         || input.chat_pending
         || input.terminal_slash
         || input.thread_uncertain
+        || input.ordinary_draft
         || args["inputRevision"].as_u64() != Some(input.revision)
         || !provider_prompt_ready(screen.screen(), &terminal.provider)
     {
@@ -2940,10 +3067,11 @@ fn submit_chat_input(
         .rows(0, screen.screen().size().1)
         .nth(composer_row)
         .map_or(0, |line| line.len() - line.trim_start().len());
-    // A cleared, abandoned raw draft must not leak its provenance into a new
-    // application-delivered message and its later provider permission dialogs.
-    input.ordinary_draft = false;
-    input.ordinary_chars = 0;
+    // Retain ownership even if no echo arrives or a write only partly succeeds.
+    // An old empty screen must not authorize a second paste over pending input.
+    input.ordinary_draft = true;
+    input.ordinary_chars = text.chars().filter(|ch|!ch.is_control()).count();
+    input.ordinary_clear_revision = None;
     input.verification_draft=operation.map(|operation|VerificationDraft {operation:operation.to_owned(),revision:input.revision+1});
     // write_all/flush can fail after some bytes reached the provider. Never
     // classify a write attempt as proof that no request was delivered.
@@ -2956,7 +3084,7 @@ fn submit_chat_input(
     drop(screen);
     drop(guard);
 
-    let result = submit_chat_draft(core, args, id, text, indent, pasted_revision, operation)
+    let result = submit_chat_draft(core, args, id, text, data, indent, pasted_revision, pasted_sequence, operation)
         .and_then(|revision| confirm(&terminal, revision));
     terminal.input.lock().unwrap().chat_pasting = false;
     result.map_err(|error|if operation.is_some() {error.context(VerificationDeliveryUnconfirmed)} else {error})
@@ -2967,22 +3095,23 @@ fn submit_chat_draft(
     args: &Value,
     id: &str,
     text: &str,
+    data: &str,
     indent: usize,
-    pasted_revision: u64,
+    mut pasted_revision: u64,
+    mut pasted_sequence: u64,
     operation: Option<&str>,
 ) -> Result<u64> {
     // Codex may treat Enter as part of the paste burst until the draft is rendered.
-    let timeout = if get(core, args)?.provider == "codex" {
-        2
-    } else {
-        8
-    };
+    let timeout = match get(core,args)?.provider.as_str() {"codex"=>2,"claude"=>15,_=>8};
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut expansion_attempted = false;
     std::thread::sleep(Duration::from_millis(150));
     loop {
         {
             let _guard = core.operations.lock().unwrap();
             let current = get(core, args)?;
+            // Match read_terminal's seq -> screen -> input lock order.
+            let sequence = *current.seq.lock().unwrap();
             let screen = current.screen.lock().unwrap();
             let input = &mut *current.input.lock().unwrap();
             if operation.is_some() && input.verification_draft.is_none() && input.revision==pasted_revision {
@@ -3013,13 +3142,29 @@ fn submit_chat_draft(
                 }
                 input.write(b"\r")?;
                 input.verification_draft=None;
+                input.ordinary_draft=false;
+                input.ordinary_chars=0;
+                input.ordinary_clear_revision=None;
                 current.submitted.fetch_add(1, Ordering::Relaxed);
                 input.chat_pending = true;
                 return Ok(input.revision);
             }
+            if current.provider=="claude" && !expansion_attempted && sequence>pasted_sequence
+                && terminal_prompt(screen.screen(),"claude").is_none()
+                && claude_paste_can_expand(screen.screen(),text)
+            {
+                // Use only the CLI's explicit expansion affordance, once. A
+                // placeholder is never accepted as proof of the message body.
+                if let Some(operation)=operation {crate::verification::authorize_delivery(core,id,&current.run_id,operation)?;}
+                expansion_attempted=true;
+                input.write(data.as_bytes())?;
+                pasted_revision=input.revision;
+                pasted_sequence=sequence;
+                if let Some(draft)=&mut input.verification_draft {draft.revision=pasted_revision;}
+            }
         }
         if Instant::now() >= deadline {
-            bail!("Sağlayıcı taslağı doğrulanamadı. Terminalden kontrol et.");
+            bail!("Sağlayıcı taslağı doğrulanamadı. Mesaj gönderilmedi; taslak Terminal’de kaldı.");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -3027,6 +3172,7 @@ fn submit_chat_draft(
 
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     match action {
+        "mcp_status" => crate::mcp::status(core, string(args,"id")?),
         "activity" => {
             let _ = string(args, "runId")?;
             let terminal = get(core, args)?;
@@ -3035,7 +3181,10 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             Ok(json!({"runId":terminal.run_id,"promptKind":prompt,"ready":ready,
                 "exited":terminal.exited.load(Ordering::SeqCst)}))
         }
-        "start" => start(core, string(args, "id")?),
+        "start" => {
+            let review = args["sharingReview"].as_str().map(|ticket| (ticket, args["rememberReview"] == true));
+            start(core, string(args, "id")?, review)
+        },
         "ack" => {
             let terminal = get(core,args)?;
             let seq = terminal.seq.lock().unwrap();
@@ -3166,6 +3315,59 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_sequential_native_questions_keep_the_entire_current_menu() {
+        for provider in ["codex","claude","copilot"] {
+            let mut parser=vt100::Parser::new(70,100,0);
+            let hint=if provider=="codex" {"Tab to add notes · Enter to submit answer"} else {"Enter to select · Tab/Arrow keys to navigate · Esc to cancel"};
+            let heading=if provider=="claude" {""} else {"Question 2/2\r\n"};
+            let custom=match provider {"codex"=>"None of the above","claude"=>"Type something.",_=>"Other (type your answer)"};
+            let descriptions=(0..24).map(|i|format!("     Generated detail {i} belongs to the first option.\r\n")).collect::<String>();
+            let old="Question 1/2\r\nChoose a generated file?\r\n> 1. One file\r\n  2. All files\r\nEnter to select\r\n";
+            parser.process(format!("\x1b[?2004h{old}{heading}Which generated behavior should continue?\r\n> 1. Continue this change\r\n{descriptions}  2. Wait for the other change\r\n  3. {custom}\r\n{}\r\n{hint}",if provider=="claude" {"────────────\r\n  4. Chat about this"} else {""}).as_bytes());
+            let prompt=terminal_prompt(parser.screen(),provider).unwrap();
+            assert_eq!(prompt.kind,"question");
+            let menu=prompt.menu.unwrap();
+            assert_eq!(menu.choices.len(),3,"{provider}");assert_eq!(menu.selected,1);
+            assert!(menu.question.contains("Which generated behavior"));
+            assert!(!menu.question.contains("Choose a generated file"));
+            assert!(menu.descriptions[0].contains("Generated detail 23"));
+            let mut ordinary=vt100::Parser::new(70,100,0);
+            ordinary.process(format!("\x1b[?2004h{heading}Which generated behavior should continue?\r\n> 1. Continue this change\r\n{descriptions}  2. Wait for the other change\r\n{hint}").as_bytes());
+            assert_eq!(terminal_prompt(ordinary.screen(),provider).unwrap().menu.unwrap().choices.len(),2);
+            let mut cropped=vt100::Parser::new(70,100,0);
+            cropped.process(format!("\x1b[?2004h{heading}Which generated behavior should continue?\r\n> 2. Wait for the other change\r\n  3. {custom}\r\n{hint}").as_bytes());
+            assert!(terminal_prompt(cropped.screen(),provider).unwrap().menu.is_none(),"a missing first choice stays read-only");
+            let mut approval=vt100::Parser::new(70,100,0);
+            approval.process(format!("\x1b[?2004hPermission request\r\n$ echo generated\r\n> 1. Yes\r\n{descriptions}  2. No\r\nEnter to select · Esc to cancel").as_bytes());
+            assert_ne!(terminal_prompt(approval.screen(),provider).unwrap().kind,"question","a long approval must not become a generic question");
+        }
+    }
+
+    #[test]
+    fn collapsed_claude_paste_is_only_an_expansion_hint_not_a_submission_proof() {
+        let text=(0..5).map(|_|"Generated request with Türkçe and emoji 🌱").collect::<Vec<_>>().join("\n");
+        let show=|draft:&str,footer:&str|format!("\x1b[?2004h\x1b[2J\x1b[H────────────────────────────────────────\r\n❯ {draft}\r\n────────────────────────────────────────\r\n? for shortcuts · {footer}");
+        let mut parser=vt100::Parser::new(16,80,0);
+        parser.process(show("[Pasted text #2 +5 lines]","paste again to expand").as_bytes());
+        assert!(claude_paste_can_expand(parser.screen(),&text));
+        assert!(!provider_composer(parser.screen()).unwrap().0.chars().filter(|c|!c.is_whitespace()).eq(text.chars().filter(|c|!c.is_whitespace())));
+        for (draft,footer) in [("[Pasted text #2 +5 lines]","no expansion control"),("[Pasted text #2 +99 lines]","paste again to expand"),("prefix [Pasted text #2 +5 lines]","paste again to expand"),("[Pasted text #2 +5 lines][Pasted text #3 +5 lines]","paste again to expand")] {
+            parser.process(show(draft,footer).as_bytes());assert!(!claude_paste_can_expand(parser.screen(),&text));
+        }
+        parser.process(show("[Pasted text #2 +5 lines]","paste again to expand · Esc to cancel").as_bytes());
+        assert!(!claude_paste_can_expand(parser.screen(),&text));
+    }
+
+    #[test]
+    fn usage_startup_and_result_have_separate_bounded_budgets() {
+        let start=Instant::now();let sent=start+Duration::from_secs(23);
+        assert!(!usage_probe_expired(start,Some(sent),start+Duration::from_secs(28)));
+        assert!(usage_probe_expired(start,None,start+Duration::from_secs(26)));
+        assert!(usage_probe_expired(start,Some(sent),start+Duration::from_secs(49)));
+        assert!(usage_probe_expired(start,Some(start+Duration::from_secs(30)),start+Duration::from_secs(51)));
+    }
     #[cfg(not(target_os = "macos"))]
     #[derive(Debug)]
     struct TestKiller;
@@ -3179,7 +3381,7 @@ mod tests {
             display:Mutex::new(DisplayStream::default()),submitted:Default::default(),prompt_answers:Default::default(),
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),
             input:Mutex::new(TerminalInput { writer:Box::new(std::io::sink()),revision:0,chat_pasting:false,chat_pending:false,
-                terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,verification_draft:None }),
+                terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None }),
             chat_thread:Mutex::new(None),provider:provider.into(),master:Mutex::new(None),screen:Mutex::new(vt100::Parser::new(36,120,0)),
             #[cfg(not(target_os = "macos"))] killer:Mutex::new(Box::new(TestKiller)),
             #[cfg(windows)] job:Mutex::new(None),
@@ -3501,7 +3703,7 @@ mod tests {
         for provider in ["codex","claude","copilot"] {
             let mut input=TerminalInput {writer:Box::new(Vec::<u8>::new()),revision:0,
                 chat_pasting:false,chat_pending:false,terminal_slash:false,thread_uncertain:false,
-                answered_prompt:None,ordinary_draft:false,ordinary_chars:0,verification_draft:None};
+                answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None};
             for choice in ["Allow once","Yalnızca bu kez izin ver","1. Allow once"] {
                 let mut menu=vt100::Parser::new(24,80,0);
                 menu.process(format!("\x1b[?2004hWorkflow tool\r\n› {choice}\r\nConfirm selection\x1b[2;5H").as_bytes());
@@ -3615,6 +3817,84 @@ mod tests {
             codex_composer_text(parser.screen()).as_deref(),
             Some("/resume")
         );
+    }
+
+    #[test]
+    fn delayed_clear_frames_cannot_acknowledge_a_newer_terminal_key() {
+        for provider in ["codex","claude","copilot"] {
+            let terminal=memory_terminal(provider);
+            let mut input=terminal.input.lock().unwrap();
+            let mut parser=vt100::Parser::new(20,120,0);
+            let show=|parser:&mut vt100::Parser,draft:&str| {
+                let content=if provider=="codex" {
+                    if draft.is_empty(){"› Ask Codex to do anything\x1b[1;3H".to_owned()}
+                    else {format!("› {draft}")}
+                } else {
+                    let footer=if provider=="claude" {"shift+tab to cycle"} else {"Interactive · Manual Approval"};
+                    format!("────────────────────────────────────────\r\n❯ {draft}\r\n────────────────────────────────────────\r\n{footer}")
+                };
+                parser.process(format!("\x1b[?2004h\x1b[2J\x1b[H{content}").as_bytes());
+            };
+            let key=|input:&mut TerminalInput,screen:&vt100::Screen,data:&[u8]| {
+                input.records_message_submission(screen,provider,data);
+                input.write(data).unwrap();
+            };
+            show(&mut parser,"");
+            key(&mut input,parser.screen(),b"x");
+            key(&mut input,parser.screen(),b"\x1b[3~");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(input.ordinary_draft,"{provider} forward Delete cannot acknowledge a first echo that is still pending");
+            show(&mut parser,"x");
+            key(&mut input,parser.screen(),b"\x17");
+            key(&mut input,parser.screen(),b"y");
+            show(&mut parser,"");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(input.ordinary_draft,"{provider} an older empty frame cannot acknowledge y");
+            show(&mut parser,"y");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(input.ordinary_draft);
+            key(&mut input,parser.screen(),b"\x17");
+            show(&mut parser,"");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(!input.ordinary_draft,"{provider} latest explicit clearing restores readiness");
+            key(&mut input,parser.screen(),b"two words");
+            show(&mut parser,"two words");
+            key(&mut input,parser.screen(),b"\x17");
+            show(&mut parser,"two ");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(input.ordinary_draft,"{provider} deleting only one word preserves the remaining draft");
+            key(&mut input,parser.screen(),b"\x0b");
+            show(&mut parser,"");
+            input.reconcile_ordinary_draft(parser.screen(),provider);
+            assert!(!input.ordinary_draft);
+        }
+    }
+
+    #[test]
+    fn native_input_hints_are_not_drafts_but_typed_text_and_overlays_still_block_input() {
+        for (provider, footer) in [("claude","shift+tab to cycle"),("claude","? for shortcuts"),("copilot","Interactive · Manual Approval")] {
+            let show=|body:&str,tail:&str|format!("\x1b[?2004h\x1b[2J\x1b[H────────────────────────────────────────\r\n❯ {body}\r\n────────────────────────────────────────\r\n{tail}");
+            let mut parser=vt100::Parser::new(16,100,0);
+            parser.process(show("\x1b[2mTry a small change\x1b[22m",footer).as_bytes());
+            assert!(native_prompt_ready(parser.screen(),provider),"{provider} faint suggested input");
+            assert_eq!(terminal_composer_draft(parser.screen(),provider).as_deref(),Some(""));
+            let history="Would you like to run the following command?\r\n❯ 1. Yes\r\n  2. No\r\nEsc to cancel\r\n";
+            let framed=show("\x1b[2mTry a small change\x1b[22m",footer);
+            parser.process(framed.replace("\x1b[H",&format!("\x1b[H{history}")).as_bytes());
+            assert!(provider_prompt_ready(parser.screen(),provider),"{provider} answered approval above a valid hinted composer");
+            parser.process("\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\nEnter to confirm - Esc to cancel".as_bytes());
+            assert!(!provider_prompt_ready(parser.screen(),provider));
+            assert!(terminal_prompt(parser.screen(),provider).is_some(),"a real new approval below the hint remains visible");
+            for draft in ["Try a small change","\x1b[90mTry a small change\x1b[39m","Try \x1b[2ma small change\x1b[22m","\x1b[2mActual typed request\x1b[22m"] {
+                parser.process(show(draft,footer).as_bytes());
+                assert!(!native_prompt_ready(parser.screen(),provider),"{provider} actual or ambiguous draft is preserved");
+                assert!(terminal_composer_draft(parser.screen(),provider).is_some_and(|text|!text.is_empty()));
+            }
+            for blocked in ["Esc to cancel","esc to interrupt","Question 1/1 · Enter to select"] {
+                parser.process(show("\x1b[2mTry a small change\x1b[22m",&format!("{footer} · {blocked}")).as_bytes());
+                assert!(!native_prompt_ready(parser.screen(),provider),"{provider} blocked prompt");
+            }
+        }
     }
 
     #[test]
@@ -4041,6 +4321,7 @@ mod tests {
             answered_prompt: None,
             ordinary_draft: false,
             ordinary_chars: 0,
+            ordinary_clear_revision: None,
             verification_draft: None,
         };
         input.write_from_terminal(b"/", true, None).unwrap();
