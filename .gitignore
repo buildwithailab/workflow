@@ -66,6 +66,7 @@ blob-report/
 coverage/
 __pycache__/
 *.pyc
+workspace-store/
 workspace.json
 ready.json
 *.ansi

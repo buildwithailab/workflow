@@ -36,7 +36,15 @@ function request(action,args={}) { return new Promise((resolve,reject)=>{
   socket.on("end",()=>{if(!text)reject(Error("test connection closed"));});
 }); }
 const evaluate = script=>request("evaluate",{script});
-const api = (domain,action,args={})=>evaluate(`window.workflow.api(${JSON.stringify(domain)},${JSON.stringify(action)},${JSON.stringify(args)})`).catch(e=>{throw Error(domain+"."+action+": "+e.message);});
+async function api(domain,action,args={}) {
+  // Native operations may outlast WebKit's 15-second evaluate reply window.
+  // Poll a per-request reply without extending that native bridge deadline.
+  const key=randomUUID(),timeout=domain==="addons"&&action==="install"?240000:60000;
+  await evaluate(`(()=>{const replies=window.__nativeApiReplies??=new Map();window.workflow.api(${JSON.stringify(domain)},${JSON.stringify(action)},${JSON.stringify(args)}).then(value=>replies.set(${JSON.stringify(key)},{accepted:true,value}),error=>replies.set(${JSON.stringify(key)},{accepted:false,message:String(error?.message??error)}));return true})()`);
+  const result=await until(()=>evaluate(`(()=>{const replies=window.__nativeApiReplies;const reply=replies?.get(${JSON.stringify(key)});if(reply)replies.delete(${JSON.stringify(key)});return reply??null})()`),domain+"."+action,timeout);
+  if(!result.accepted)throw Error(domain+"."+action+": "+result.message);
+  return result.value;
+}
 const passed = label=>{checks++;console.log("PASS "+label);};
 let clipboardChild, clipboardPending, clipboardBuffer="";
 const maxClipboardWire=64*1024*1024;

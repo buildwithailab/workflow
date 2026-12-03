@@ -116,7 +116,7 @@ fn snapshot(core: &Core) -> Result<Value> {
         "projects":db["projects"].as_array().map_or(0,Vec::len),
         "sessions":sessions.len(),"archived":sessions.iter().filter(|s|s["archived"]==true).count(),
         "retainedTerminals":core.terms.lock().unwrap().len(),"revision":revision(&db)?,
-        "workspaceBytes":fs::metadata(core.directory.join("workspace.json")).map_or(0,|m|m.len()),
+        "workspaceBytes":crate::workspace_store::bytes(&core.directory),
         "lastReset":db["dataManagement"]["lastReset"],
         "pendingCleanup":db["dataManagement"]["pendingCleanup"].is_object(),
         "hasRecords":!sessions.is_empty() || db["projects"].as_array().is_some_and(|p|!p.is_empty())

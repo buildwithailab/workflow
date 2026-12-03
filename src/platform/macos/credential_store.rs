@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use std::{ffi::c_void, ptr};
 
 const SERVICE: &str = "local.workflow.desktop.atlassian";
+#[cfg(test)]
 const PREFIX: &str = "local.workflow.desktop.atlassian.";
 const MAX_BYTES: usize = 2500;
 const FAILED: &str = "Güvenli kimlik bilgisi deposuna erişilemedi.";
@@ -119,13 +120,7 @@ fn dictionary(entries: &[(Ref, Ref)]) -> Result<Owned> {
 }
 
 fn validate_target(target: &str) -> Result<()> {
-    let suffix = target.strip_prefix(PREFIX).ok_or_else(|| anyhow!(FAILED))?;
-    let profile = suffix.strip_suffix(".jira").or_else(|| suffix.strip_suffix(".confluence")).or_else(|| suffix.strip_suffix(".bitbucket"))
-        .ok_or_else(|| anyhow!(FAILED))?;
-    if profile.len() != 64 || !profile.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(anyhow!(FAILED));
-    }
-    Ok(())
+    super::validate(target).map_err(|_|anyhow!(FAILED))
 }
 
 fn base_entries(target: &str) -> Result<(Owned, Owned, Vec<(Ref, Ref)>)> {

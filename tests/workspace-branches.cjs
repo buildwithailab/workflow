@@ -82,10 +82,9 @@ module.exports=async function({start,stop,api,until,page,temporary}){
     assert.equal(fs.readFileSync(path.join(remote.directory,"sample.txt"),"utf8"),"copilot branch\n");
     await assert.rejects(create("claude","refs/remotes/origin/remote-choice",heads.copilot),/yerel dal zaten var/);
     // Publishing failure must also keep a pre-existing branch, even after its baseline was captured.
-    const recordsFile=path.join(profile,"workspace.json"),parkedRecords=path.join(profile,"parked-records.json");
-    fs.renameSync(recordsFile,parkedRecords);fs.mkdirSync(recordsFile);
+    const recordsLock=require("./profile-records.cjs").open(profile);recordsLock.exec("BEGIN IMMEDIATE");
     try{await assert.rejects(create("codex","refs/heads/publish-failure",mainHead));}
-    finally{fs.rmdirSync(recordsFile);fs.renameSync(parkedRecords,recordsFile);}
+    finally{recordsLock.exec("ROLLBACK");recordsLock.close();}
     assert.equal(git("rev-parse","refs/heads/publish-failure"),mainHead);assert(!git("worktree","list","--porcelain").includes("branch refs/heads/publish-failure"));
     const blob=git("rev-parse",mainHead+":sample.txt");
     const tree=cp.execFileSync("git",["mktree"],{cwd:folder,input:`100644 blob ${blob}\tCase.txt\n100644 blob ${blob}\tcase.txt\n`,encoding:"utf8",windowsHide:true}).trim();

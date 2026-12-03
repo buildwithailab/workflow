@@ -223,7 +223,7 @@ async function flows() {
       await request(control,"quit").catch(()=>{});await exited(child,0);assert.equal(hash(fs.readFileSync(executable(app))),original);preserved(p);
       passed("native update "+scenario+": no install and no cached download");continue;
     }
-    const saved=JSON.parse(fs.readFileSync(path.join(p.data,"workspace.json")));
+    const saved=require("./profile-records.cjs").read(p.data);
     if(scenario==="restart")console.log("READY update restart: click the real Update and restart button in the native UI");
     else await request(control,"quit").catch(()=>{});
     step="flow "+scenario+" old app and provider exit";
@@ -241,7 +241,7 @@ async function flows() {
     step="flow "+scenario+" native normal target";
     await observeNormal(app,p,"updated normal application "+scenario);
     step="flow "+scenario+" saved provider settings and conversations";
-    const after=JSON.parse(fs.readFileSync(path.join(p.data,"workspace.json")));
+    const after=require("./profile-records.cjs").read(p.data);
     for(const provider of providers) {
       const a=saved.sessions.find(s=>s.id===provider.id),b=after.sessions.find(s=>s.id===provider.id);assert(a&&b);
       // Stopping the old PTY and viewing a saved session legitimately changes

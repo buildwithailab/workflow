@@ -81,11 +81,30 @@ Choose **Open** in the Teams row or ask the agent to show Teams to inspect the e
 
 Use **Session options > Workflow tools connection** to check whether the provider requested the current run's tool catalog. This is separate from account sign-in and does not start a session or send a prompt. If the catalog has not been requested, inspect the provider's `/mcp` screen for disabled servers, startup errors or organization restrictions. Configuration changes apply on the next explicit session start.
 
-### Jira, Confluence and Bitbucket connections
+### Jira, Confluence, Bitbucket and SonarQube connections
 
 Open **Settings → Connections** and enter each application's HTTPS base address and personal access token. Include a context path such as `/jira`, `/confluence` or `/bitbucket` when your server uses one. **Test connection** checks access without saving; **Save** verifies and stores the connection in Windows Credential Manager or macOS Keychain. Leave the token blank to retain it for the same address. **Remove connection** revokes Workflow's saved access without changing the server account.
 
 Sessions with MCP tools enabled can read issues, comments and linked page references, search Jira with JQL, and read or search Confluence pages. Ask the session to inspect an issue key or page ID. Returned content is sent to the session's selected model as reference data; the token is not. These tools do not edit issues or pages, download attachments, or follow arbitrary authenticated URLs. This connection supports Data Center personal access tokens; Cloud authentication is not supported. Server permissions and personal access token support must be enabled by your administrator. Bitbucket tools list accessible repositories, inspect pull requests and changed paths, and read a bounded per-file diff. They do not merge, approve, comment or modify remote content. Diff reads exclude common sensitive filenames and detected credentials. Pagination returns the server-provided next cursor.
+
+SonarQube Server connections use a user token to list accessible projects, read a project's issues and inspect its quality gate. Results are bounded and paginated. These tools do not start analyses, change findings or update project settings.
+
+Fortify SSC connections accept an SSC REST token and support reading application versions, issues and issue details/recommendations. UUID tokens are encoded automatically. These tools do not start scans, upload artifacts or change findings.
+
+### SQL Server and PostgreSQL
+
+Open **Settings → Connections → Database** or its tool shortcut. Save a display name, engine and connection string, then explicitly select allowed projects and permissions. The connection string is stored only in Windows Credential Manager or macOS Keychain. It is not added to provider arguments, environment variables, project files or MCP results. A blank connection field keeps the saved value when editing the same engine. **Test connection** does not save changes.
+
+All permissions default to off. **Read schema and definitions** allows bounded object discovery and paged view/routine definitions. **Read bounded data** allows table/view reads with selected columns, text/null equality filters and at most 200 rows. **Unrestricted SQL** also permits writes, DDL and procedures using the database account's server permissions. It includes the read capabilities and must be enabled separately. These controls govern Workflow tools; they do not isolate a provider's independent terminal/system permissions. Use a least-privileged database account too.
+
+SQL Server uses an ADO.NET connection string; PostgreSQL uses a URI or libpq key=value string. TLS certificates are verified. Requests have a 16-second deadline, a network response budget and bounded results. Every request opens its own connection; complete explicit transactions in one SQL call. Uncertain SQL results are never automatically replayed. Revoking access blocks new requests and pending results, but a SQL operation already accepted by the database may have completed. Removing a connection removes its saved secret; it does not alter the server account.
+
+
+### Local records and recovery
+
+Workflow keeps catalog/settings, projects, sessions and verification reports in separate indexed SQLite stores in the private application profile. Session updates write the affected record rather than rewriting the workspace. Transcripts and attachments remain separate and are loaded when needed. Transactions cover all four stores; an interrupted write is rolled back when the profile opens again.
+
+The first migration preserves the original legacy metadata file unchanged as a migration backup. Once migrated, the indexed stores are authoritative: older application versions cannot read subsequent changes. Do not alternate old and new executables against the same profile. Back up the entire closed application profile, including all four stores, when making a manual backup. Settings → Data management retains record reset/restore and separate confirmation for deleting Workflow-owned workspaces; source projects and accounts are preserved.
 
 ## From local preview to browser evidence
 

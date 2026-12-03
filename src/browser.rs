@@ -15,20 +15,47 @@ use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl};
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
 pub struct Remote {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    socket: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
+    socket_url: String,
     sequence: u64,
 }
 impl Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let retry=matches!(method,"DOM.getDocument"|"DOM.describeNode"|"DOM.getBoxModel"|"Runtime.getProperties"|"Page.captureScreenshot"|"Page.getNavigationHistory"|"Browser.getVersion");
+        for attempt in 0..=1 {
+            match self.call_once(method,params.clone()) {
+                Ok(value)=>return Ok(value),
+                Err(error) if error.downcast_ref::<tungstenite::Error>().is_some()=>{
+                    self.socket=None;
+                    if retry&&attempt==0{continue;}
+                    bail!("Chrome bağlantısı kesildi. Yenile ile tekrar bağlan. İşlemin sonucu doğrulanamadı.");
+                }
+                Err(error)=>return Err(error),
+            }
+        }
+        unreachable!()
+    }
+    fn call_once(&mut self, method:&str,params:Value)->Result<Value> {
+        if self.socket.is_none(){
+            let endpoint=url::Url::parse(&self.socket_url)?;
+            if endpoint.scheme()!="ws"||endpoint.host_str()!=Some("127.0.0.1")||endpoint.port().is_none(){bail!("Chrome bağlantısı yerel değil");}
+            let (mut socket,_)=tungstenite::connect(self.socket_url.as_str())?;
+            if let MaybeTlsStream::Plain(stream)=socket.get_mut(){
+                stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(12)))?;
+            }
+            self.socket=Some(socket);
+        }
         self.sequence += 1;
         let id = self.sequence;
-        self.socket.send(Message::Text(
+        let socket=self.socket.as_mut().unwrap();
+        socket.send(Message::Text(
             json!({"id":id,"method":method,"params":params})
                 .to_string()
                 .into(),
         ))?;
         loop {
-            let message = self.socket.read()?;
+            let message = socket.read()?;
             if let Message::Text(text) = message {
                 let v: Value = serde_json::from_str(text.as_str())?;
                 if v["id"] == id {
@@ -219,7 +246,7 @@ impl BrowserState {
     pub fn close(&mut self) {
         for p in self.pages.values() {
             if let Some(r) = &p.remote {
-                let _ = r.lock().unwrap().socket.close(None);
+                if let Some(socket)=r.lock().unwrap().socket.as_mut(){let _=socket.close(None);}
             }
         }
     }
@@ -708,7 +735,7 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
             stream.set_read_timeout(Some(Duration::from_secs(12)))?;
         }
         let mut browser = Remote {
-            socket,
+            socket:Some(socket),socket_url:socket_url.into(),
             sequence: 0,
         };
         let target = browser.call("Target.createTarget", json!({"url":address}))?;
@@ -739,7 +766,7 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
             poll_gate: Arc::new(tokio::sync::Mutex::new(())),
             revision: 0,
             remote: Some(Arc::new(Mutex::new(Remote {
-                socket,
+                socket:Some(socket),socket_url:es.into(),
                 sequence: 0,
             }))),
             #[cfg(target_os = "macos")]
@@ -1321,6 +1348,34 @@ const READ_SCRIPT: &str = r#"documentId=>{window.__workflowDocument=documentId;w
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interrupted_chrome_links_reconnect_without_replaying_mutations(){
+        use std::net::{TcpListener,Shutdown};
+        for method in ["Browser.getVersion","Runtime.evaluate"] {
+            let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+            let endpoint=format!("ws://127.0.0.1:{}/devtools/page/generated",listener.local_addr().unwrap().port());
+            let worker=std::thread::spawn(move||{
+                let mut methods=Vec::new();
+                for attempt in 0..2 {
+                    let (stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut socket=tungstenite::accept(stream).unwrap();
+                    let message=socket.read().unwrap().into_text().unwrap();let request:Value=serde_json::from_str(&message).unwrap();
+                    methods.push(request["method"].as_str().unwrap().to_owned());
+                    if attempt==0 {socket.get_mut().shutdown(Shutdown::Both).unwrap();continue;}
+                    socket.send(Message::Text(json!({"id":request["id"],"result":{"ok":true}}).to_string().into())).unwrap();
+                }
+                methods
+            });
+            let mut remote=Remote{socket:None,socket_url:endpoint,sequence:0};
+            let result=remote.call(method,json!({}));
+            if method=="Runtime.evaluate" {
+                assert!(result.is_err());assert_eq!(remote.sequence,1,"an unconfirmed action is never replayed");
+                assert_eq!(remote.call("Browser.getVersion",json!({})).unwrap()["ok"],true);
+            }else{assert_eq!(result.unwrap()["ok"],true);}
+            let methods=worker.join().unwrap();assert_eq!(methods.len(),2);
+            assert_eq!(methods.iter().filter(|value|value.as_str()=="Runtime.evaluate").count(),usize::from(method=="Runtime.evaluate"));
+        }
+    }
     use super::*;
     #[test]
     fn hundreds_of_browser_histories_obey_global_cache_and_image_limits() {

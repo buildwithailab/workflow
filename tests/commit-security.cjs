@@ -20,7 +20,7 @@ function repository() {
   return directory;
 }
 test("blocks runtime, environment, account and generated test files at any depth", () => {
-  for (const name of [".env", ".env.example", "nested/.env.production", "local.env", "accounts/a/auth.json", "nested/sessions/a.json", "transcripts/a.ansi", "test-input/provider.txt", "target/fixture/data.json", "dist/release.zip", "test-results/capture.png", "browser-profiles/p/Cookies", "ui-profile/Preferences", "workspace.json", "database.sqlite-wal", "nested/.cargo/credentials.toml", "key.pfx", "fixtures/recorded.json"]) {
+  for (const name of [".env", ".env.example", "nested/.env.production", "local.env", "accounts/a/auth.json", "nested/sessions/a.json", "transcripts/a.ansi", "test-input/provider.txt", "target/fixture/data.json", "dist/release.zip", "test-results/capture.png", "browser-profiles/p/Cookies", "ui-profile/Preferences", "workspace.json", "workspace-store/catalog", "database.sqlite-wal", "nested/.cargo/credentials.toml", "key.pfx", "fixtures/recorded.json"]) {
     assert(pathRule(name), name);
   }
   for (const name of ["src/terminal.rs", "tests/provider-fixture.rs", "tests/terminal-input.cjs", "Cargo.lock", ".gitignore", "AGENTS.md"]) assert.equal(pathRule(name), null, name);

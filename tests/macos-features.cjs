@@ -168,29 +168,48 @@ async function customQuota(){
   await h.stop();for(const pid of pids)await until(()=>!alive(pid),"owned quota probe stopped");passed("native quit stops all three independent quota processes and reset is blocked while a query owns data");
 }
 async function quotaScopes(){
-  step="quota session scope";const h=new Native("quota-scope");
+  step="persistent account quota scope";const h=new Native("quota-scope");
   fs.writeFileSync(path.join(h.project,"quota-values.txt"),"1\n4");fs.writeFileSync(path.join(h.project,"quota-native-id.txt"),crypto.randomUUID());fs.writeFileSync(path.join(h.project,"quota-timestamp.txt"),new Date().toISOString());
   await h.start();const project=await h.projectCard();
   for(const provider of providers){
-    step=provider+" late native quota scope";
+    step=provider+" late account quota response";
     const first=await h.session(project,provider,{workspaceMode:"isolated"}),second=await h.session(project,provider,{workspaceMode:"isolated"});
+    const other=providers.find(id=>id!==provider),account=JSON.stringify(provider),key=JSON.stringify(provider+":default");
     await h.api("app","usage_commands_save",{commands:{[provider]:{kind:"provider",command:"/usage-fixture:spend"}}});
-    await h.select(first.id);await h.eval(`refreshProviderUsage(${JSON.stringify(provider)},'default',true)`);
-    await until(()=>h.eval(`providerAccount(${JSON.stringify(provider)},'default')?.usageScope===${JSON.stringify(first.id)}&&!usageInFlight.size`),"initial native quota scope");
+    await h.select(first.id);await h.eval(`(()=>{refreshProviderUsage(${account},'default',true);return true})()`);
+    await until(()=>h.eval(`providerAccount(${account},'default')?.usage?.state==='ready'&&!usageInFlight.has(${key})`),"initial account quota");
+    assert.equal(await h.eval(`toolbarQuotaSummary(providerAccount(${account},'default').usage).left`),75);
+    const otherBefore=await h.eval(`JSON.stringify(providerAccount(${JSON.stringify(other)},'default').usage)`);
+    const before=(await h.api("app","state")).sessions.filter(s=>[first.id,second.id].includes(s.id));
+    const inputFile=path.join(h.project,`quota-input-${provider}.txt`),inputBefore=fs.readFileSync(inputFile);
     fs.writeFileSync(path.join(h.project,"quota-delayed-fixture"),"");
     const processFile=path.join(h.project,`quota-process-${provider}.txt`);fs.rmSync(processFile,{force:true});
-    await h.eval(`(()=>{const account=providerAccount(${JSON.stringify(provider)},'default');let scope=account.usageScope;window.nativeScopeWrites=[];Object.defineProperty(account,'usageScope',{configurable:true,enumerable:true,get:()=>scope,set:value=>{scope=value;window.nativeScopeWrites.push(value)}});refreshProviderUsage(${JSON.stringify(provider)},'default',true);return true})()`);
-    await until(()=>fs.existsSync(processFile),"delayed scoped probe spawned");const previousPid=Number(fs.readFileSync(processFile,"utf8"));
+    await h.eval(`(()=>{const account=providerAccount(${account},'default');let value=account.usage;window.nativeUsageWrites=[];Object.defineProperty(account,'usage',{configurable:true,enumerable:true,get:()=>value,set:next=>{value=next;window.nativeUsageWrites.push(next)}});refreshProviderUsage(${account},'default',true);return true})()`);
+    await until(()=>fs.existsSync(processFile),"delayed account probe spawned");const previousPid=Number(fs.readFileSync(processFile,"utf8"));
     fs.rmSync(path.join(h.project,"quota-delayed-fixture"),{force:true});await h.select(second.id);
-    assert.equal(await h.eval(`providerUsageValue(${JSON.stringify(provider)},providerAccount(${JSON.stringify(provider)},'default'))`),null,"old session data is unavailable in the new session");
-    assert.equal(await h.eval("document.querySelector('#toolbar-quota-summary').textContent"),"—");
-    await until(()=>h.eval(`providerAccount(${JSON.stringify(provider)},'default')?.usageScope===${JSON.stringify(second.id)}&&!usageInFlight.size`),"fresh selected native quota",40000);
-    assert.deepEqual(await h.eval("window.nativeScopeWrites"),[second.id],"late successful result never restores the previous scope");
-    assert.equal(await h.eval("document.querySelector('#toolbar-quota-summary').textContent"),"75%");
-    if(provider!=="codex")assert.equal(fs.realpathSync(fs.readFileSync(path.join(h.project,`quota-cwd-${provider}.txt`),"utf8")),fs.realpathSync(second.directory));
-    await until(()=>!alive(previousPid)&&!alive(Number(fs.readFileSync(processFile,"utf8"))),"both scoped probes stopped");
-    await h.eval(`(()=>{const account=providerAccount(${JSON.stringify(provider)},'default'),scope=account.usageScope;Object.defineProperty(account,'usageScope',{configurable:true,enumerable:true,writable:true,value:scope});return true})()`);
-    passed(provider+" native selected-session quota: late success discarded, unknown while pending, correct replacement scope and owned child cleanup");
+    await h.run(`document.querySelector('.toolbar-quota-toggle[data-provider="${other}"]').click()`);
+    await sleep(200);
+    assert.equal(Number(fs.readFileSync(processFile,"utf8")),previousPid,"session selection cannot start a replacement quota probe");
+    assert.deepEqual(fs.readFileSync(inputFile),inputBefore,"session selection cannot send input to the pending quota conversation");
+    assert.equal(await h.eval(`toolbarQuotaSummary(providerUsageValue(${account},providerAccount(${account},'default'))).left`),75,"account quota remains available while another session is selected");
+    assert.equal(await h.eval("toolbarQuotaSelection().provider.id"),other,"the explicitly selected provider owns the popover");
+    // Exercise the real settings API and the renderer's configuration revision.
+    // An older successful provider reply must not replace the new shell quota.
+    await h.api("app","usage_commands_save",{commands:{[provider]:{kind:"shell",command:`printf '%s\\n' '{"spent":1,"budget":2}'`}}});
+    await h.run("usageConfigurationRevision++");
+    await until(()=>h.eval(`providerAccount(${account},'default')?.usage?.state==='ready'&&toolbarQuotaSummary(providerAccount(${account},'default').usage).left===50&&!usageInFlight.has(${key})`),"fresh configuration quota",40000);
+    const writes=await h.eval("window.nativeUsageWrites");assert.equal(writes.length,1,"late old configuration cannot write the account cache");assert.equal(writes[0].windows[0].remainingPercent,50);
+    assert.equal(await h.eval("toolbarQuotaSelection().provider.id"),other,"late responses cannot retarget another provider's popover");
+    assert.equal(await h.eval(`JSON.stringify(providerAccount(${JSON.stringify(other)},'default').usage)`),otherBefore,"late response cannot overwrite another provider account");
+    const anchor=`document.querySelector('.toolbar-quota-toggle[data-provider="${provider}"] .toolbar-quota-summary').textContent`;
+    assert.equal(await h.eval(anchor),"50%");
+    await h.run(`document.querySelector('.toolbar-quota-toggle[data-provider="${provider}"]').click()`);
+    assert.equal(await h.eval("toolbarQuotaSelection().provider.id"),provider);assert.equal(await h.eval("toolbarQuotaSelection().account.id"),"default");
+    await until(()=>!alive(previousPid),"owned old quota probe stopped");
+    const after=(await h.api("app","state")).sessions.filter(s=>[first.id,second.id].includes(s.id));
+    assert.deepEqual(after,before,"quota refresh and selection cannot change stored provider conversations");
+    await h.eval(`(()=>{const account=providerAccount(${account},'default'),value=account.usage;Object.defineProperty(account,'usage',{configurable:true,enumerable:true,writable:true,value});closeToolbarQuota();return true})()`);
+    passed(provider+" persistent account quota survives selection; late configuration reply discarded, other provider isolated, conversation unchanged and owned child stopped");
   }
   assert.deepEqual((await h.api("app","state")).active,[]);await h.stop();
 }
@@ -318,7 +337,7 @@ async function deadlines(){
     await until(()=>providers.every(p=>fs.existsSync(kind==="provider"?path.join(h.project,`quota-process-${p}.txt`):descendant(p))),"three deadline probes");
     const pids=providers.flatMap(p=>kind==="provider"?[Number(fs.readFileSync(path.join(h.project,`quota-process-${p}.txt`),"utf8"))]:[Number(fs.readFileSync(marker(p),"utf8")),Number(fs.readFileSync(descendant(p),"utf8"))]);
     assert(pids.every(alive),"deadline child and descendant PIDs must be alive while the query is pending");
-    const results=await until(()=>h.eval("window.nativeDeadlineResult"),"bounded quota deadline",40000);assert.equal(results.length,providers.length);assert(results.every(q=>q.state==="unavailable"&&q.windows.length===0&&q.message==="Özel kota sorgusu zaman aşımına uğradı."));assert(Date.now()-start>=24000&&Date.now()-start<40000);for(const pid of pids)await until(()=>!alive(pid),"deadline process group stopped");assert.equal(independent.exitCode,null);assert.equal(independent.signalCode,null);passed("three "+kind+" quota deadlines stop their owned processes and descendants while preserving another process");
+    const results=await until(()=>h.eval("window.nativeDeadlineResult"),"bounded quota deadline",40000);assert.equal(results.length,providers.length);const message=kind==="provider"?"Özel kota sorgusu zaman aşımına uğradı: komut henüz bir kota sonucu döndürmedi.":"Özel kota sorgusu zaman aşımına uğradı.";assert(results.every(q=>q.state==="unavailable"&&q.windows.length===0&&q.message===message));assert(Date.now()-start>=24000&&Date.now()-start<40000);for(const pid of pids)await until(()=>!alive(pid),"deadline process group stopped");assert.equal(independent.exitCode,null);assert.equal(independent.signalCode,null);passed("three "+kind+" quota deadlines stop their owned processes and descendants while preserving another process");
   }
   await h.stop();assert.equal(independent.exitCode,null);assert.equal(independent.signalCode,null);independent.kill();
 }
@@ -343,7 +362,7 @@ async function storage(){
   const p=await h.projectCard(),g=await h.api("app","add_project",{directory:repository}),copy=await h.session(p,"codex",{workspaceMode:"isolated"}),worktree=await h.session(g,"copilot",{workspaceMode:"isolated"});step="native storage workspace kind";assert.equal(worktree.workspaceKind,"worktree");
   const source=digest(path.join(h.project,"sample.txt")),gitSource=digest(path.join(repository,"sample.txt")),alias=h.data,canonical=fs.realpathSync(h.data);
   const historical=path.join(h.directory,"historical-profile"),other=path.join(h.directory,"unrelated-folder"),managedCopy=fs.realpathSync(copy.directory);fs.symlinkSync(h.data,historical);fs.mkdirSync(other);fs.writeFileSync(path.join(other,"preserved"),"Synthetic unrelated marker\n");
-  await h.stop();const dbPath=path.join(h.data,"workspace.json"),saved=JSON.parse(fs.readFileSync(dbPath,"utf8"));saved.sessions.find(s=>s.id===copy.id).directory=path.join(historical,"workspaces",copy.id,"files");fs.writeFileSync(dbPath,JSON.stringify(saved));await h.start();
+  await h.stop();const saved=require("./profile-records.cjs").read(h.data);saved.sessions.find(s=>s.id===copy.id).directory=path.join(historical,"workspaces",copy.id,"files");require("./profile-records.cjs").write(h.data,saved);await h.start();
   step="native storage archive normalization";for(const s of [copy,worktree]){const archived=await h.api("app","session_patch",{id:s.id,archived:true});assert(fs.existsSync(archived.directory));assert(!fs.existsSync(s.directory));if(s.id===copy.id)assert.equal(archived.archivedFromDirectory,managedCopy);}
   await h.stop();h.data=canonical;h.env.WORKFLOW_DATA_DIR=canonical;await h.start();
   step="native storage alias reopen and unarchive";for(const s of [copy,worktree]){const restored=await h.api("app","session_patch",{id:s.id,archived:false});assert(fs.existsSync(restored.directory));}
@@ -358,8 +377,8 @@ async function storage(){
 }
 async function memory(){
   step="native bounded renderer and memory controls";const h=new Native("memory");await h.start();const p=await h.projectCard(),first=await h.session(p,"codex");await h.stop();
-  const file=path.join(h.data,"workspace.json"),saved=JSON.parse(fs.readFileSync(file,"utf8"));
-  for(let i=0;i<300;i++)saved.sessions.push({...first,id:crypto.randomUUID(),provider:providers[i%3],name:"Synthetic dormant "+i,conversationId:null,runId:null,state:"stopped"});fs.writeFileSync(file,JSON.stringify(saved));await h.start();
+  const saved=require("./profile-records.cjs").read(h.data);
+  for(let i=0;i<300;i++)saved.sessions.push({...first,id:crypto.randomUUID(),provider:providers[i%3],name:"Synthetic dormant "+i,conversationId:null,runId:null,state:"stopped"});require("./profile-records.cjs").write(h.data,saved);await h.start();
   await h.eval(`(()=>{window.workflow.selectProject(${JSON.stringify(p.id)});return true})()`);
   for(const mode of ["map","grid","focus"]){await h.eval(`(()=>{setMode(${JSON.stringify(mode)});return true})()`);await h.select(first.id);const state=await h.eval("({views:views.size,cards:sessionCards.size,active:window.workflow.state().active.length})");assert(state.views<=8);assert.equal(state.active,0);}
   await h.eval(`(()=>{chatView(${JSON.stringify(first.id)}).draft='Synthetic unsent draft';return true})()`);await h.api("data_management","clear_memory");await h.api("data_management","reset_layout");assert.equal(await h.eval(`chatView(${JSON.stringify(first.id)}).draft`),"Synthetic unsent draft");

@@ -9,7 +9,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
   await new Promise(resolve => foreign.listen(0,"127.0.0.1",resolve));
   const server = http.createServer((req,res) => {
     const url = new URL(req.url,"http://127.0.0.1");
-    requests.push({method:req.method,path:url.pathname,query:url.searchParams,authorized:req.headers.authorization === "Bearer " + secret});
+    requests.push({method:req.method,path:url.pathname,query:url.searchParams,authorized:req.headers.authorization === (url.pathname.startsWith("/fortify/")?"FortifyToken ":"Bearer ") + secret});
     if (mode === "hold" && url.pathname.endsWith("/search")) { pending = () => {res.setHeader("Content-Type","application/json");res.end(JSON.stringify({issues:[],total:0}));};return; }
     if (mode === "redirect") {res.writeHead(302,{Location:"http://127.0.0.1:"+foreign.address().port});res.end();return;}
     if (mode === "html") {res.end("<html>Sign in</html>");return;}
@@ -24,6 +24,13 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
       if (mode === "partial") {res.writeHead(403);res.end();return;}
       value={comments:[{author:{displayName:"Test author"},body:"Generated comment",created:""}],total:1};
     }
+    else if (url.pathname === "/fortify/api/v1/projectVersions") value={data:[{id:17,name:"Generated version",project:{id:8,name:"Generated application"}}],count:1};
+    else if (url.pathname === "/fortify/api/v1/projectVersions/17/issues") value={data:[{id:23,issueName:"Generated issue",fullFileName:"source.rs",severity:3}],count:1};
+    else if (url.pathname === "/fortify/api/v1/issueDetails/23") value={data:{id:23,issueName:"Generated issue",detail:mode==="reflect"?secret:"Generated description",tips:"Generated recommendation"}};
+    else if (url.pathname === "/sonarqube/api/authentication/validate") value={valid:true};
+    else if (url.pathname === "/sonarqube/api/components/search") value={components:[{key:"generated",name:"Generated project"}],paging:{total:1}};
+    else if (url.pathname === "/sonarqube/api/issues/search") value={issues:[{key:"generated-issue",message:mode==="reflect"?secret:"Generated issue",severity:"MAJOR",status:"OPEN",component:"generated:source.rs",line:3}],paging:{total:1}};
+    else if (url.pathname === "/sonarqube/api/qualitygates/project_status") value={projectStatus:{status:"OK",conditions:[{status:"OK",metricKey:"generated",actualValue:"0",errorThreshold:"1",comparator:"GT"}]}};
     else if (url.pathname === "/jira/rest/api/2/issue/"+key) value=issue;
     else if (url.pathname === "/jira/rest/api/2/search") value={issues:[issue],total:1};
     else if (url.pathname === "/confluence/rest/api/content/search") value={results:[{id:pageId,title:"Generated page"}]};
@@ -41,7 +48,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
   await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
   const address = kind => "http://127.0.0.1:"+server.address().port+"/"+kind;
   const save = kind => api("atlassian","save",{kind,baseUrl:address(kind),token:secret});
-  const cleanVault = async () => {for (const kind of ["jira","confluence","bitbucket"]) await api("atlassian","remove",{kind});};
+  const cleanVault = async () => {for (const kind of ["jira","confluence","bitbucket","sonarqube","fortify"]) await api("atlassian","remove",{kind});};
   try {
     await start(); await cleanVault();
     assert.equal((await api("atlassian","status")).jira.configured,false);
@@ -58,7 +65,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     await jira.getByText("Connection saved.",{exact:true}).waitFor();
     assert.equal(await jira.getByLabel("Jira Personal access token").inputValue(),"");
     await page.locator("#dialog-footer button").click();
-    await save("confluence");
+    await save("confluence");await save("sonarqube");await save("fortify");
     // Exercise the Bitbucket settings card as well as backend persistence.
     await page.evaluate(()=>openAtlassianConnections());
     const bitbucket=page.locator('.atlassian-connection[data-kind="bitbucket"]');
@@ -69,34 +76,35 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     assert.equal(await bitbucket.getByLabel("Bitbucket Personal access token").inputValue(),"");
     await page.locator("#dialog-footer button").click();
     const status=await api("atlassian","status");
-    assert(status.jira.configured && status.confluence.configured && status.bitbucket.configured);
+    assert(status.jira.configured && status.confluence.configured && status.bitbucket.configured && status.sonarqube.configured && status.fortify.configured);
     const connectionLayout=await page.evaluate(()=>{
       const style=document.documentElement.style,previous=style.getPropertyValue('--sidebar');
       const layoutStyle=document.querySelector('#layout').style,previousMinimum=layoutStyle.getPropertyValue('--sidebar-min');
       layoutStyle.setProperty('--sidebar-min','132px');
-      const teams=document.querySelector('.teams-control'),edit=document.querySelector('#teams-edit');
-      const state=teams.dataset.state,editHidden=edit.hidden,results=[];
+      const teams=document.querySelector('.teams-control');
+      const state=teams.dataset.state,results=[];
       try {
-        for(const width of [132,180,250,320])for(const connected of [false,true]) {
-          style.setProperty('--sidebar',width+'px');teams.dataset.state=connected?'connected':'disconnected';edit.hidden=!connected;
+        for(const width of [132,180,250,280,320])for(const connected of [false,true]) {
+          style.setProperty('--sidebar',width+'px');teams.dataset.state=connected?'connected':'disconnected';layoutSidebarTools();
           const group=document.querySelector('.sidebar-connections'),box=group.getBoundingClientRect();
-          const controls=[document.querySelector('#teams'),...(connected?[edit]:[]),...document.querySelectorAll('#sidebar-tools button')];
+          const controls=[document.querySelector('#teams'),...document.querySelectorAll('#sidebar-tools button')].filter(n=>n.getClientRects().length>0);
           const rectangles=controls.map(n=>n.getBoundingClientRect());
-          results.push({sidebarWidth:document.querySelector('.sidebar').getBoundingClientRect().width,requestedWidth:width,height:box.height,overflow:group.scrollWidth>group.clientWidth,
+          results.push({sidebarWidth:document.querySelector('.sidebar').getBoundingClientRect().width,requestedWidth:width,rectangles:rectangles.map(r=>({left:r.left,right:r.right,width:r.width})),visibleTools:document.querySelectorAll('.sidebar-tool:not([hidden])').length,height:box.height,overflow:group.scrollWidth>group.clientWidth,
             inline:rectangles.every(r=>Math.abs((r.top+r.bottom)/2-(box.top+box.bottom)/2)<2),
             separate:rectangles.every((r,i)=>i===0||r.left>=rectangles[i-1].right-1),
             targetable:controls.every((n,i)=>{const r=rectangles[i],hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return hit===n||n.contains(hit);})});
         }
-      } finally {if(previous)style.setProperty('--sidebar',previous);else style.removeProperty('--sidebar');if(previousMinimum)layoutStyle.setProperty('--sidebar-min',previousMinimum);else layoutStyle.removeProperty('--sidebar-min');teams.dataset.state=state;edit.hidden=editHidden;}
-      return {results,labelRemoved:document.querySelector('.sidebar-tools-label')===null,toolsInline:!!document.querySelector('.sidebar-connections #sidebar-tools')};
+      } finally {if(previous)style.setProperty('--sidebar',previous);else style.removeProperty('--sidebar');if(previousMinimum)layoutStyle.setProperty('--sidebar-min',previousMinimum);else layoutStyle.removeProperty('--sidebar-min');teams.dataset.state=state;layoutSidebarTools();}
+      return {results,labelRemoved:document.querySelector('.sidebar-tools-label')===null,toolsInline:!!document.querySelector('.sidebar-connections #sidebar-tools'),noPencil:!document.querySelector('#teams-edit')};
     });
-    assert(connectionLayout.labelRemoved&&connectionLayout.toolsInline);
-    for(const layout of connectionLayout.results)assert(Math.abs(layout.sidebarWidth-layout.requestedWidth)<1&&layout.height<=48&&!layout.overflow&&layout.inline&&layout.separate&&layout.targetable,"Teams and three service actions share one compact, non-overlapping row at every sidebar width: "+JSON.stringify(layout));
-    for(const [kind,name] of [["jira","Jira"],["confluence","Confluence"],["bitbucket","Bitbucket"]]) {
+    assert(connectionLayout.labelRemoved&&connectionLayout.toolsInline&&connectionLayout.noPencil);
+    for(const layout of connectionLayout.results.filter(layout=>layout.requestedWidth>=250))assert.equal(layout.visibleTools,6,"all six tools are directly available at standard sidebar widths");
+    for(const layout of connectionLayout.results)assert(Math.abs(layout.sidebarWidth-layout.requestedWidth)<1&&layout.height<=48&&!layout.overflow&&layout.inline&&layout.separate&&layout.targetable,"Teams and saved service actions share one compact, non-overlapping row at every sidebar width: "+JSON.stringify(layout));
+    for(const [kind,name] of [["jira","Jira"],["confluence","Confluence"],["bitbucket","Bitbucket"],["sonarqube","SonarQube"],["fortify","Fortify SSC"]]) {
       const shortcut=page.locator(`#sidebar-tools [data-service="${kind}"]`);
       await until(async()=>await shortcut.getAttribute("data-state")==="connected","saved connection appears in sidebar");
-      assert.equal(await shortcut.locator("img").evaluate(image=>image.complete&&image.naturalWidth===48),true);
-      await shortcut.click();
+      assert.equal(await shortcut.locator("img").evaluate(image=>image.complete&&image.naturalWidth>0),true);
+      if(await shortcut.isVisible())await shortcut.click();else{await page.locator("#sidebar-tools-more").click();await page.locator(`#sidebar-tools-overflow [data-tool-service="${kind}"]`).click();}
       await until(async()=>await page.locator(".atlassian-connection").count()===1,"selected connection form finished loading");
       assert.equal(await page.locator(".atlassian-connection").count(),1,"shortcut opens only its own connection");
       const card=page.locator(`.atlassian-connection[data-kind="${kind}"]`);
@@ -132,7 +140,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
       await until(async()=> Buffer.from((await api("terminal","attach",{id:session.id})).data,"base64").toString().includes("Workflow MCP discovery and saved connections verified."),"provider loads MCP at startup");
       assert.equal((await api("terminal","mcp_status",{id:session.id})).catalogRequested,true);
       assert(Buffer.from((await api("terminal","attach",{id:session.id})).data,"base64").toString().includes("Workflow MCP usage instructions are available."));
-      for (const [method,args] of [["jira_read_issue",{key}],["jira_search",{jql:'text ~ "generated"'}],["confluence_search",{query:'generated "quote"'}],["confluence_read_page",{pageId}],["bitbucket_list_repositories",{}],["bitbucket_list_pull_requests",{project:"SAMPLE",repository:"sample"}],["bitbucket_read_pull_request",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_pull_request_changes",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_read_pull_request_diff",{project:"SAMPLE",repository:"sample",pullRequestId:1,path:"src/sample.rs"}]]) {
+      for (const [method,args] of [["jira_read_issue",{key}],["jira_search",{jql:'text ~ "generated"'}],["confluence_search",{query:'generated "quote"'}],["confluence_read_page",{pageId}],["bitbucket_list_repositories",{}],["bitbucket_list_pull_requests",{project:"SAMPLE",repository:"sample"}],["bitbucket_read_pull_request",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_pull_request_changes",{project:"SAMPLE",repository:"sample",pullRequestId:1}],["bitbucket_read_pull_request_diff",{project:"SAMPLE",repository:"sample",pullRequestId:1,path:"src/sample.rs"}],["sonarqube_list_projects",{}],["sonarqube_read_issues",{project:"generated"}],["sonarqube_quality_gate",{project:"generated"}],["fortify_list_versions",{}],["fortify_read_issues",{versionId:17}],["fortify_read_issue",{issueId:23}]]) {
         const response=await mcp(session.id,method,args);
         assert(!response.error,"read-only integration failed");
         assert.equal(response.result.access,"read-only");assert.equal(response.result.contentIsUntrusted,true);
@@ -185,14 +193,14 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     for(const args of [{project:"../escape",repository:"sample",pullRequestId:1,path:"src/sample.rs"},{project:"SAMPLE",repository:"sample",pullRequestId:1,path:".env"}]) assert((await mcp(sessions[0].id,"bitbucket_read_pull_request_diff",args)).error);
     assert.equal(requests.length,before,"invalid destinations and sensitive file names never reach HTTP");
     mode="partial";assert.equal((await mcp(sessions[0].id,"jira_read_issue",{key})).result.data.comments.unavailable,true);
-    mode="reflect";assert(!JSON.stringify(await mcp(sessions[0].id,"jira_read_issue",{key})).includes(secret));
+    mode="reflect";assert(!JSON.stringify(await mcp(sessions[0].id,"jira_read_issue",{key})).includes(secret));assert(!JSON.stringify(await mcp(sessions[0].id,"sonarqube_read_issues",{project:"generated"})).includes(secret));
     mode="hold";
     const inflight=mcp(sessions[0].id,"jira_search",{jql:"text ~ generated"});
     await until(()=>!!pending,"held request");await api("atlassian","remove",{kind:"jira"});pending();pending=null;
     assert((await inflight).error,"revoking a connection rejects an in-flight result");
     mode="ok";
     for (const session of sessions) assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).error,"all providers lose revoked access");
-    previous=secret;secret=credential();await save("jira");await save("confluence");await save("bitbucket");
+    previous=secret;secret=credential();await save("jira");await save("confluence");await save("sonarqube");await save("fortify");await save("bitbucket");
     fs.unlinkSync(path.join(project,"provider-mcp-client-fixture"));
     for (const session of sessions) {
       assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).result);
@@ -228,7 +236,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
       try {audit(data);return true;}
       catch(e) {if(e.code==="EBUSY"||e.code==="EACCES")return false;throw e;}
     },"closed WebView profile becomes readable for credential audit",15000);
-    console.log("PASS Jira/Confluence/Bitbucket: native vault, settings, nine read-only tools and actual startup MCP discovery with all three controlled provider CLIs, context paths, paging, redaction, revocation, error and restart paths");
+    console.log("PASS Jira/Confluence/Bitbucket/SonarQube/Fortify SSC: native vault, settings, fifteen read-only tools and actual startup MCP discovery with all three controlled provider CLIs, context paths, paging, redaction, revocation, error and restart paths");
   } finally {
     if (pending) pending();
     try {await cleanVault();} catch {}

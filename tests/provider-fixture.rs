@@ -21,6 +21,9 @@ fn main() -> io::Result<()> {
     }
     let login = env::args().nth(1).as_deref() == Some("--login-fixture");
     let provider = env::args().nth(2).unwrap_or_else(|| "codex".into());
+    if env::current_dir()?.join("terminal-layout-fixture").is_file() {
+        return layout_terminal(&provider);
+    }
     #[cfg(any(windows, unix))]
     if env::current_dir()?.join("chat-terminal-fixture").is_file() {
         return chat_terminal(&provider);
@@ -174,6 +177,30 @@ fn main() -> io::Result<()> {
 }
 
 #[cfg(any(windows, unix))]
+fn redraw_terminal(provider: &str) -> io::Result<()> {
+    let release = env::current_dir()?.join("redraw-release");
+    print!("\x1b[2J\x1b[HGenerated redraw\r\n");
+    let mut rendered = false;
+    for frame in 0..5000 {
+        if rendered { print!("\r\x1b[3A\x1b[J"); }
+        let done = release.is_file();
+        let draft = if done { "REDRAW-DONE".to_owned() } else { format!("frame {frame}") };
+        let bar = "#".repeat(if done { 12 } else { frame % 12 + 1 });
+        print!("> {draft}\r\n\x1b[47;30m{bar}\x1b[0m\r\nFTR {provider} {}\r\n", if done { "DONE".to_owned() } else { frame.to_string() });
+        io::stdout().flush()?;
+        rendered = true;
+        if done {
+            // Stay alive until the application explicitly stops this owned PTY.
+            let mut input = [0; 1];
+            while io::stdin().read(&mut input)? != 0 {}
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(io::Error::other("generated redraw fixture was not released"))
+}
+
+#[cfg(any(windows, unix))]
 fn chat_terminal(provider: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -202,6 +229,9 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
     }
     if env::current_dir()?.join("verification-terminal-fixture").is_file() {
         return verification_terminal(provider);
+    }
+    if env::current_dir()?.join("terminal-redraw-fixture").is_file() {
+        return redraw_terminal(provider);
     }
     let native = provider != "codex";
     let dim_hint=provider=="claude" && env::current_dir()?.join("chat-hint-fixture").is_file();
@@ -611,6 +641,7 @@ fn quota_terminal(provider:&str)->io::Result<()> {
 #[cfg(any(windows, unix))]
 fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> io::Result<()> {
     let inline_diff = env::current_dir()?.join("approval-inline-diff-fixture").is_file();
+    let keyboard_fixture=env::current_dir()?.join("approval-keyboard-fixture").is_file();
     let path = |part: &str| directory.join(format!("{provider}-approval-{part}"));
     let wait_for = |name: &str| -> io::Result<()> {
         let signal = path(name);
@@ -650,19 +681,30 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
         if round > 1 { wait_for(&format!("open-{round}"))?; }
         let mut selected = if round == 1 { 2 } else { 1 };
         let mut target = format!("echo sample-{round}");
+        let keyboard=keyboard_fixture&&round>=3;
+        let path_labels=["Yes","Yes, and remember this path for this session","Yes, allow Copilot to read files in the listed directory for this session","No (Esc)"];
+        let current_labels:Vec<&str>=if keyboard&&provider=="copilot"{path_labels.to_vec()}else{labels.to_vec()};
         loop {
             print!("\x1b[?2004h\x1b[2J\x1b[H");
-            match (provider, inline_diff) {
+            if keyboard&&provider=="copilot" {
+                let scope=directory.join(format!("generated-access-{round}"));
+                print!("╭─────────────────────────╮\r\n│ {}\r\n╰─────────────────────────╯\r\nDo you want to allow this?\r\n",scope.display());
+            } else {match (provider, inline_diff) {
                 ("codex", true) => print!("Would you like to run the following command?\r\n$ echo fixed-sample\r\n- previous sample\r\n+ {target}\r\n"),
                 ("claude", true) => print!("- previous sample\r\n+ {target}\r\nDo you want to make this edit to sample.rs?\r\n"),
                 (_, true) => print!("Edit file\r\nsample.rs\r\n- previous sample\r\n+ {target}\r\nApproval required\r\n"),
                 ("codex", false) => print!("Would you like to run the following command?\r\n$ {target}\r\n"),
                 ("claude", false) => print!("Bash command\r\n  {target}\r\n\r\nDo you want to proceed?\r\n"),
                 _ => print!("Approval required\r\n$ {target}\r\n"),
-            }
-            for (index, label) in labels.iter().enumerate() {
-                print!("{} {}. {label}\r\n", if selected == index + 1 { marker } else { ' ' }, index + 1);
-                if index==1 {print!("    Only this tool and the displayed scope.\r\n");}
+            }}
+            for (index, label) in current_labels.iter().enumerate() {
+                if keyboard {
+                    let color=if selected==index+1 {"\x1b[7m"}else{""};
+                    print!("{color}{} {label}\x1b[0m\r\n",if selected==index+1 {'●'}else{'○'});
+                } else {
+                    print!("{} {}. {label}\r\n", if selected == index + 1 { marker } else { ' ' }, index + 1);
+                    if index==1 {print!("    Only this tool and the displayed scope.\r\n");}
+                }
             }
             match provider {
                 "codex" => print!("Enter to confirm · Esc to cancel"),
@@ -686,14 +728,21 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
                     fs::write(path(&format!("decision-{round}")), selected.to_string())?;
                     break;
                 }
-                b'\x1b' if byte()? == b'[' => {
+                b'\x1b' => {
+                    match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(b'[')=>{},
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if keyboard=>{
+                            fs::write(path(&format!("decision-{round}")),"cancel")?;break;
+                        }
+                        _=>return Err(io::Error::other("invalid native escape input")),
+                    }
                     selected = match byte()? {
                         b'A' if selected > 1 => selected - 1,
-                        b'B' if selected < labels.len() => selected + 1,
+                        b'B' if selected < current_labels.len() => selected + 1,
                         _ => return Err(io::Error::other("invalid native selection movement")),
                     };
-                    if round == 3 && selected == 2 { wait_for("release-redraw")?; }
-                    if round == 4 { target = "echo changed-target".to_owned(); }
+                    if round == 3 && selected == 2 && !keyboard { wait_for("release-redraw")?; }
+                    if round == 4 && !keyboard { target = "echo changed-target".to_owned(); }
                 }
                 _ => return Err(io::Error::other("unexpected native approval input")),
             }
@@ -857,4 +906,77 @@ fn notification_terminal() -> io::Result<()> {
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+// Controlled raw TUI: redraw on terminal resize and record submitted input exactly once.
+fn layout_raw_mode() -> io::Result<()> {
+    #[cfg(windows)] {
+        use std::ffi::c_void;
+        #[link(name="kernel32")] extern "system" {
+            fn GetStdHandle(kind:u32)->*mut c_void;
+            fn GetConsoleMode(h:*mut c_void,m:*mut u32)->i32;
+            fn SetConsoleMode(h:*mut c_void,m:u32)->i32;
+        }
+        let input=unsafe{GetStdHandle(-10_i32 as u32)};let mut mode=0;
+        if unsafe{GetConsoleMode(input,&mut mode)==0||SetConsoleMode(input,(mode&!7)|0x200)==0}{return Err(io::Error::last_os_error());}
+    }
+    #[cfg(unix)] if !std::process::Command::new("/bin/stty").args(["raw","-echo"]).status()?.success(){return Err(io::Error::other("fixture raw input unavailable"));}
+    Ok(())
+}
+fn layout_terminal_size()->io::Result<(u16,u16)> {
+    #[cfg(windows)] {
+        use std::ffi::c_void;
+        #[repr(C)] #[derive(Default)] struct Coord{x:i16,y:i16}
+        #[repr(C)] #[derive(Default)] struct Rect{left:i16,top:i16,right:i16,bottom:i16}
+        #[repr(C)] #[derive(Default)] struct Info{size:Coord,cursor:Coord,attributes:u16,window:Rect,maximum:Coord}
+        #[link(name="kernel32")] extern "system"{fn GetStdHandle(kind:u32)->*mut c_void;fn GetConsoleScreenBufferInfo(h:*mut c_void,v:*mut Info)->i32;}
+        let mut info=Info::default();if unsafe{GetConsoleScreenBufferInfo(GetStdHandle(-11_i32 as u32),&mut info)}==0{return Err(io::Error::last_os_error());}
+        return Ok(((info.window.right-info.window.left+1).max(1)as u16,(info.window.bottom-info.window.top+1).max(1)as u16));
+    }
+    #[cfg(unix)] {
+        #[repr(C)] #[derive(Default)] struct Size{rows:u16,cols:u16,x:u16,y:u16}
+        extern "C"{fn ioctl(fd:std::os::raw::c_int,request:std::os::raw::c_ulong,...)->std::os::raw::c_int;}
+        #[cfg(target_os="macos")] const REQUEST:std::os::raw::c_ulong=0x40087468;
+        #[cfg(not(target_os="macos"))] const REQUEST:std::os::raw::c_ulong=0x5413;
+        let mut size=Size::default();if unsafe{ioctl(0,REQUEST,&mut size)}!=0{return Err(io::Error::last_os_error());}
+        return Ok((size.cols.max(1),size.rows.max(1)));
+    }
+    #[allow(unreachable_code)] Err(io::Error::other("fixture terminal size unavailable"))
+}
+fn layout_terminal(provider:&str)->io::Result<()> {
+    layout_raw_mode()?;
+    if env::current_dir()?.join("terminal-memory-fixture").is_file(){let row="synthetic terminal output ".repeat(12);for _ in 0..4096{println!("{row}");}}
+    let(tx,rx)=std::sync::mpsc::sync_channel(8);
+    std::thread::spawn(move||{let mut input=io::stdin().lock();loop{let mut packet=[0;1024];match input.read(&mut packet){Ok(0)=>break,Ok(n)=>if tx.send(packet[..n].to_vec()).is_err(){break},Err(e)if e.kind()==io::ErrorKind::Interrupted=>continue,Err(_)=>break}}});
+    let mut draft=Vec::<u8>::new();let mut pending=Vec::<u8>::new();let mut previous=None;let mut dirty=true;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(12)){
+            Ok(bytes)=>{pending.extend(bytes);while !pending.is_empty(){
+                if pending[0]==0x1b{
+                    if pending.len()<6&&(b"\x1b[200~".starts_with(&pending)||b"\x1b[201~".starts_with(&pending)){break;}
+                    if pending.starts_with(b"\x1b[200~")||pending.starts_with(b"\x1b[201~"){pending.drain(..6);continue;}
+                    pending.remove(0);continue;
+                }
+                let byte=pending.remove(0);dirty=true;
+                match byte {
+                    b'\r'|b'\n'=>{
+                        let line=std::str::from_utf8(&draft).map_err(|_|io::Error::other("fixture UTF8 incomplete"))?;
+                        let folder=PathBuf::from(env::var_os("WORKFLOW_TEST_INPUT_DIR").ok_or_else(||io::Error::other("fixture input directory absent"))?);fs::create_dir_all(&folder)?;
+                        let mut log=fs::OpenOptions::new().create(true).append(true).open(folder.join(format!("{provider}.txt")))?;writeln!(log,"{line}")?;
+                        if line=="exit"{return Ok(());}draft.clear();
+                    }
+                    0x7f|0x08=>{if let Ok(text)=std::str::from_utf8(&draft){if let Some((offset,_))=text.char_indices().last(){draft.truncate(offset);}}}
+                    0x20..=0xff=>{if draft.len()>=64*1024{return Err(io::Error::other("fixture input budget exceeded"));}draft.push(byte);}
+                    _=>{}
+                }
+            }}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
+        }
+        let size=layout_terminal_size()?;
+        if (dirty||previous!=Some(size))&&std::str::from_utf8(&draft).is_ok(){
+            // A real raw TUI redraws on terminal resize; canonical echo does not.
+            print!("\x1b[?2004h\x1b[2J\x1b[HReady > {}",std::str::from_utf8(&draft).unwrap());io::stdout().flush()?;previous=Some(size);dirty=false;
+        }
+    }
 }

@@ -6,7 +6,7 @@
     "source": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE"
   },
   {
-    "packages": ["block2@0.6.2", "dispatch2@0.3.1", "objc2@0.6.5", "objc2-app-kit@0.3.2", "objc2-core-foundation@0.3.2", "objc2-core-graphics@0.3.2", "objc2-encode@4.1.0", "objc2-exception-helper@0.1.1", "objc2-foundation@0.3.2", "objc2-io-surface@0.3.2", "objc2-quartz-core@0.3.2", "objc2-web-kit@0.3.2"],
+    "packages": ["block2@0.6.2", "dispatch2@0.3.1", "objc2@0.6.5", "objc2-app-kit@0.3.2", "objc2-core-foundation@0.3.2", "objc2-core-graphics@0.3.2", "objc2-encode@4.1.0", "objc2-exception-helper@0.1.1", "objc2-foundation@0.3.2", "objc2-io-surface@0.3.2", "objc2-quartz-core@0.3.2", "objc2-web-kit@0.3.2", "objc2-system-configuration@0.3.2"],
     "repository": "https://github.com/madsmtm/objc2",
     "file": "objc2-MIT.txt",
     "source": "https://raw.githubusercontent.com/madsmtm/objc2/8a5abacd90d5403fc0463459a35826f892b9142e/LICENSE-MIT.txt"
@@ -34,5 +34,11 @@
     "repository": "https://github.com/tauri-apps/tauri",
     "file": "tauri-plugin-MIT.txt",
     "source": "https://raw.githubusercontent.com/tauri-apps/tauri/59b63ab500da9859f12d8888c3298bc29bba0b92/LICENSE-MIT"
+  },
+  {
+    "packages": ["winauth@0.0.4"],
+    "repository": "https://github.com/steffengy/winauth-rs",
+    "file": "winauth-Apache2.txt",
+    "source": "https://www.apache.org/licenses/LICENSE-2.0.txt"
   }
 ]

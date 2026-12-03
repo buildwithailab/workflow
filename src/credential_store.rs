@@ -1,4 +1,4 @@
-//! Only the application backend can access these native credentials.
+//! Backend credential access. Credentials are never exposed through MCP.
 use anyhow::{bail, Result};
 pub(crate) const ERROR: &str = "Güvenli token deposuna erişilemedi. Sistem izinlerini kontrol et.";
 pub(crate) const MAX_BYTES: usize = 2500;
@@ -11,7 +11,8 @@ fn validate(target: &str) -> Result<()> {
     };
     if profile.len() != 64
         || !profile.bytes().all(|b| b.is_ascii_hexdigit())
-        || !matches!(kind, "jira" | "confluence" | "bitbucket")
+        || !(matches!(kind, "jira" | "confluence" | "bitbucket" | "sonarqube" | "fortify")
+            || kind.strip_prefix("database.").is_some_and(|id|uuid::Uuid::parse_str(id).is_ok_and(|v|v.to_string()==id)))
     {
         bail!(ERROR);
     }
@@ -140,6 +141,18 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_profile_scoped_known_connections_are_accessible(){
+        let profile=crate::core::hash(crate::core::id().as_bytes());
+        for kind in ["jira","confluence","bitbucket","sonarqube","fortify"]{
+            assert!(validate(&format!("local.workflow.desktop.atlassian.{profile}.{kind}")).is_ok());
+        }
+        assert!(validate(&format!("local.workflow.desktop.atlassian.{profile}.database.{}",crate::core::id())).is_ok());
+        for suffix in ["database.invalid","unknown","sonarqube.extra","../sonarqube"]{
+            assert!(validate(&format!("local.workflow.desktop.atlassian.{profile}.{suffix}")).is_err());
+        }
+        assert!(validate("local.workflow.desktop.atlassian.short.sonarqube").is_err());
+    }
     #[test]
     fn native_store_roundtrip_is_isolated_and_never_writes_project_files() {
         let target = format!(

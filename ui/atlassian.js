@@ -1,17 +1,19 @@
 "use strict";
 
 async function openAtlassianConnections(selectedKind = null, back = null) {
-  const services=[["jira", "Jira"], ["confluence", "Confluence"], ["bitbucket", "Bitbucket"]];
+  if(selectedKind==="database")return openDatabaseConnections(back);
+  const services=[["jira", "Jira"], ["confluence", "Confluence"], ["bitbucket", "Bitbucket"], ["sonarqube", "SonarQube"],["fortify","Fortify SSC"]];
   const selected=services.find(([kind])=>kind===selectedKind);
   if(selectedKind && !selected)return;
   const box = el("div", "atlassian-connections");
-  box.append(el("p", "help", tr("Jira, Confluence ve Bitbucket Data Center bağlantıları yalnızca okuma ve arama içindir.")),
+  box.append(el("p", "help", tr("Bağlantılar yalnızca okuma ve arama içindir.")),
     el("p", "help", tr("MCP açık oturumlar bu bağlantıları kullanabilir. Okunan içerik oturumda seçtiğin modele iletilir; token iletilmez. Token güvenli sistem deposunda saklanır.")));
   modal(selected?selected[1]+" · "+tr("Bağlantılar"):tr("Bağlantılar"), box,undefined,undefined,back);
   onDialogLeave(() => {
     for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
   });
   $("#dialog-footer button").textContent = tr("Kapat");
+  if(!selected)box.append(button("Database · "+tr("Bağlantıları yönet"),()=>openDatabaseConnections(()=>openAtlassianConnections(null,back)),"database-settings-link"));
   const loading=el("p","help",tr("Bağlantı bilgileri alınıyor…"));
   loading.setAttribute("role","status");box.append(loading);
   let statuses;
@@ -62,6 +64,7 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
     const test = button(tr("Test et"), () => act("test")), save = button(tr("Kaydet"), () => act("save"), "primary"), remove = button(tr("Bağlantıyı kaldır"), () => act("remove"));
     actions.append(test, save, remove);
     card.append(title, field(tr("Sunucu adresi"), address), field(tr("Kişisel erişim token’ı"), token), status, actions);
+    if(kind==="fortify")card.append(el("p","help",tr("Fortify SSC REST token’ı kullanılır. UUID biçimindeki token otomatik olarak encoded biçime çevrilir. Tarama başlatma ve bulgu değiştirme araçları açılmaz.")));
     box.append(card); paint();
   }
 }

@@ -4,6 +4,7 @@ const chatViews = new Map();
 let shownChatId = null;
 let chatPollTimer;
 let chatInteractionTimer;
+let chatPromptPreview = null;
 
 function scheduleChatInteraction(delay = 0) {
   if (chatInteractionTimer !== undefined || !shownChatId) return;
@@ -32,7 +33,7 @@ async function readChatInteraction() {
     view.mismatch = update.mismatch;
     view.ticket = update.ticket;
     view.liveApproval = update.liveApprovalMode;
-    if (!view.answeringPrompt) view.terminalPrompt = update.terminalPrompt;
+    if (!view.answeringPrompt) {view.terminalPrompt = update.terminalPrompt;view.terminalControl=update.terminalControl;}
     view.terminalOutput = update.terminalOutput;
     view.terminalRunId = update.terminalRunId;
   } catch {
@@ -40,6 +41,7 @@ async function readChatInteraction() {
       && view.bindingRevision === bindingRevision && (view.promptRevision || 0) === promptRevision) {
       view.ticket = null;
       view.terminalPrompt = null;
+      view.terminalControl = null;
       view.terminalOutput = null;
       view.terminalRunId = null;
       view.liveApproval = null;
@@ -107,6 +109,7 @@ function renderChatView() {
   if(typeof scheduleSessionUsage==="function") scheduleSessionUsage();
   scheduleNotificationContext();
   if (switched) {
+    disposeChatPromptPreview();
     clearTimeout(chatPollTimer);
     chatPollTimer = undefined;
     clearTimeout(chatInteractionTimer);
@@ -157,6 +160,7 @@ function syncChatBinding(selected, view) {
   view.ticket = null;
   view.liveApproval = null;
   view.terminalPrompt = null;
+  view.terminalControl = null;
   view.terminalOutput = null;
   view.terminalRunId = null;
   view.terminalPreviewOpen = false;
@@ -260,7 +264,8 @@ function paintChatComposer(selected, chat) {
   if (promptText.textContent !== promptBody) promptText.textContent = promptBody;
   const choiceArea = $("#chat-terminal-choices");
   const menu = prompt?.menu;
-  const choiceKey = menu ? `${id}:${runId}:${menu.key}` : "";
+  const control=prompt&&!menu?chat.terminalControl:null;
+  const choiceKey = menu ? `${id}:${runId}:${menu.key}` : control?`${id}:${runId}:${control.key}`:"";
   const questionCard = prompt?.kind === "question" && menu;
   choiceArea.classList.toggle("chat-choices", !questionCard);
   const renderKey = `${choiceKey}:${uiLanguage}`;
@@ -272,6 +277,12 @@ function paintChatComposer(selected, chat) {
         menu.choices.map((label, index) => ({ number: index + 1, label, description: menu.descriptions?.[index] || "" }))
           .filter(choice => choice.number !== menu.customChoice),
         response => answerTerminalChoice(id, choiceKey, response), !!menu.customChoice));
+    } else if (control) {
+      for(const [key,label,title] of [['up','↑','Önceki seçenek'],['down','↓','Sonraki seçenek'],['confirm','Enter','Seçili seçeneği gönder'],['cancel','Esc','İptal']]){
+        const button=el('button','chat-prompt-key',label);button.type='button';button.title=tr(title);button.setAttribute('aria-label',tr(title));
+        button.onclick=event=>{if(event.detail>1)return;sendChatPromptKey(id,choiceKey,key).catch(error);};choiceArea.append(button);
+      }
+      choiceArea.append(el('span','help',tr('Seçimi oklarla değiştirip Enter ile gönder.')));
     } else if (menu) {
       for (const [index, label] of menu.choices.entries()) {
         const button = el("button", "", `${index + 1} · ${label}`);
@@ -290,8 +301,9 @@ function paintChatComposer(selected, chat) {
     }
   }
   $("#chat-terminal-prompt").classList.toggle("question-card", !!questionCard);
-  promptText.hidden = !!questionCard;
-  choiceArea.hidden = !menu;
+  promptText.hidden = !!questionCard||!!control;
+  paintChatPromptPreview(id,control);
+  choiceArea.hidden = !menu&&!control;
   updateQuestionControls(choiceArea, !!chat.answeringPrompt || !!terminalInputPending);
   for (const card of $("#chat-turns").querySelectorAll(".chat-question-card")) {
     updateQuestionControls(card, !ready || terminalInputPending || chat.sending || !!chat.pending || !!chat.loadError
@@ -312,6 +324,54 @@ function paintChatComposer(selected, chat) {
   if (output.textContent !== liveText) output.textContent = liveText;
   paintChatModelControls(selected, chat);
   paintChatApproval(selected, chat);
+}
+
+function disposeChatPromptPreview(){
+  if(!chatPromptPreview)return;
+  const preview=chatPromptPreview;chatPromptPreview=null;
+  preview.releaseTheme();preview.term.dispose();preview.host.remove();
+}
+function paintChatPromptPreview(id,control){
+  if(!control?.screen){disposeChatPromptPreview();return;}
+  if(chatPromptPreview?.id!==id){
+    disposeChatPromptPreview();
+    const host=el('div','chat-permission-screen'),content=el('div','chat-permission-screen-content');host.append(content);
+    host.setAttribute('aria-label',tr('Canlı izin ekranı'));
+    $('#chat-terminal-prompt-text').after(host);
+    const screen=control.screen;
+    const term=new Terminal({cols:screen.cols,rows:screen.rows,fontSize:12,lineHeight:1.25,fontFamily:'Consolas, Menlo, monospace',scrollback:0,disableStdin:true,cursorBlink:false,theme:workflowTheme.terminalTheme()});
+    term.open(content);
+    chatPromptPreview={id,host,content,term,releaseTheme:workflowTheme.bindTerminal(term),latest:null,drawing:false,data:null};
+  }
+  const preview=chatPromptPreview,screen=control.screen;
+  const signature=screen.rows+':'+screen.cols+':'+screen.data;
+  if(preview.data===signature)return;
+  preview.data=signature;preview.latest=screen;
+  if(preview.drawing)return;
+  preview.drawing=true;
+  (async()=>{
+    const current=()=>chatPromptPreview===preview&&shownChatId===id;
+    while(preview.latest&&current()){
+      const packet=preview.latest;preview.latest=null;
+      preview.content.style.width=`calc(${packet.cols}ch + 12px)`;preview.content.style.height=(packet.rows*16+10)+'px';
+      await applyTerminalFrame(preview.term,packet,decode(packet.data),async bytes=>{
+        for(let offset=0;offset<bytes.length&&current();offset+=16*1024)
+          await new Promise(resolve=>preview.term.write(bytes.subarray(offset,offset+16*1024),resolve));
+      },current);
+      if(current()&&!preview.initialPaint){preview.host.scrollTop=preview.host.scrollHeight;preview.initialPaint=true;}
+    }
+  })().catch(error).finally(()=>{preview.drawing=false;});
+}
+async function sendChatPromptKey(id,key,keyPress){
+  const chat=chatView(id),control=chat.terminalControl,runId=db.active.find(item=>item.id===id)?.runId;
+  if(shownChatId!==id||!runId||chat.answeringPrompt||!control||chat.terminalRunId!==runId
+    ||views.get(id)?.hasPendingInput()||key!==`${id}:${runId}:${control.key}`)return false;
+  chat.answeringPrompt=true;chat.promptRevision=(chat.promptRevision||0)+1;paintChatComposer(session(id),chat);
+  try{return await api('chat','prompt_key',{id,runId,key:control.key,inputRevision:control.inputRevision,keyPress});}
+  finally{
+    chat.answeringPrompt=false;chat.promptRevision=(chat.promptRevision||0)+1;
+    if(shownChatId===id){paintChatComposer(session(id),chat);readChatInteraction().catch(error);}
+  }
 }
 
 async function answerTerminalChoice(id, key, response) {

@@ -12,7 +12,7 @@ const labels = {
 };
 
 module.exports = async function testChatApprovals({ start, stop, api, until, sleep, page, temporary, data, inlineDiff = false,
-  rejectPrompt = (pending, pattern) => assert.rejects(pending, pattern) }) {
+  rejectPrompt = (pending, pattern) => assert.rejects(pending, pattern),keyboardFallback=false }) {
   await start();
   try {
     const window = page();
@@ -22,6 +22,7 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
       const folder = path.join(temporary, provider + "-approval-project");
       fs.mkdirSync(folder);
       for (const marker of ["chat-terminal-fixture", "approval-permission-fixture", "approval-activity-redraw-fixture"]) fs.writeFileSync(path.join(folder, marker), "");
+      if(keyboardFallback)fs.writeFileSync(path.join(folder,'approval-keyboard-fixture'),'');
       const project = await api("app", "add_project", { directory: folder });
       const session = await api("app", "create_session", { projectId: project.id, provider, workspaceMode: "isolated", tools: false });
       const { id } = session;
@@ -86,6 +87,30 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
       const draft = "Keep this follow-up in the composer.";
       for (let round = 1; round <= 4; round++) {
         if (round > 1) signal("open-" + round);
+        if(keyboardFallback&&round>=3){
+          const live=await until(async()=>{const state=await api('chat','interaction',{id});return state.terminalPrompt?.kind==='approval'&&!state.terminalPrompt.menu&&state.terminalControl&&state;},provider+' unsupported menu remains actionable inside Chat');
+          await card.getByRole('button',{name:'Next option',exact:true}).waitFor();
+          assert(await card.locator('.chat-permission-screen .xterm').isVisible(),'the actual native colors and selected row are visible');
+          const action=(keyPress,extra={})=>api('chat','prompt_key',{id,runId,...live.terminalControl,keyPress,...extra});
+          const offset=wire().length;
+          await rejectPrompt(action('confirm',{inputRevision:live.terminalControl.inputRevision+1}),/Soru değişti/);
+          await rejectPrompt(action('confirm',{runId:randomUUID()}),/Oturum çalıştırması değişti/);
+          await rejectPrompt(action('unknown'),/Geçersiz seçim/);
+          assert.equal(wire().length,offset,'stale or unsupported actions never write input');
+          if(round===3){
+            await card.getByRole('button',{name:'Next option',exact:true}).click();
+            await until(async()=>((await api('chat','interaction',{id})).terminalControl?.inputRevision||0)>live.terminalControl.inputRevision,'arrow input has a new revision');
+            await window.waitForTimeout(350);
+            await card.getByRole('button',{name:'Next option',exact:true}).click();
+            await window.waitForTimeout(350);
+            await card.getByRole('button',{name:'Submit selected option',exact:true}).click();
+          }else await card.getByRole('button',{name:'İptal',exact:true}).or(card.getByRole('button',{name:'Cancel',exact:true})).click();
+          await until(()=>decision(round)===(round===3?'3':'cancel'),provider+' native keyboard decision');
+          await card.waitFor({state:'hidden'});
+          assert.equal(wire().slice(offset),round===3?'\x1b[B\x1b[B\r':'\x1b','one deliberate key per user action');
+          const retained=await api('terminal','attach',{id});assert.equal(retained.runId,runId);assert.equal(retained.pid,pid);
+          continue;
+        }
         let menu = await visibleMenu("echo sample-" + round);
         const offset = wire().length;
         const movement = () => wire().slice(offset);

@@ -11,6 +11,7 @@ use portable_pty::ChildKiller;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -24,6 +25,9 @@ use std::{
 // Limit only the display replay. The complete transcript remains on disk.
 const MAX_TERMINAL_REPLAY: usize = 512 * 1024;
 const MAX_OSC_BYTES: usize = 16 * 1024;
+const INITIAL_ROWS: u16 = 36;
+const INITIAL_COLS: u16 = 120;
+const MAX_GEOMETRY_CHANGES: usize = 1024;
 
 #[derive(Default)]
 enum OscState {
@@ -153,6 +157,8 @@ pub struct LiveTerminal {
     pub history: Mutex<Vec<u8>>,
     pub seq: Mutex<u64>,
     display: Mutex<DisplayStream>,
+    // Byte positions tie viewport changes to the output that used that size.
+    geometry: Mutex<VecDeque<(u64, u16, u16)>>,
     submitted: std::sync::atomic::AtomicU64,
     prompt_answers: std::sync::atomic::AtomicU64,
     unbound_finished: std::sync::atomic::AtomicU64,
@@ -394,16 +400,37 @@ impl LiveTerminal {
         };
         self.input.lock().unwrap().write(data)
     }
+    // Caller holds seq, as do output reads and resizes. A bounded history of
+    // size changes is enough to replay raw bytes without guessing their width.
+    fn remember_geometry(&self, seq: u64, rows: u16, cols: u16) {
+        let mut geometry = self.geometry.lock().unwrap();
+        if geometry.back().is_some_and(|entry| entry.0 == seq) { geometry.pop_back(); }
+        geometry.push_back((seq, rows, cols));
+        while geometry.len() > MAX_GEOMETRY_CHANGES { geometry.pop_front(); }
+    }
+
+    fn with_geometry(&self, mut packet: Value, start: u64, end: u64) -> Value {
+        let geometry = self.geometry.lock().unwrap();
+        let (_, rows, cols) = geometry.iter().rev().find(|entry| entry.0 <= start)
+            .expect("raw terminal replay requires a geometry checkpoint");
+        packet["rows"] = json!(rows);
+        packet["cols"] = json!(cols);
+        packet["geometry"] = json!(true);
+        packet["resizes"] = json!(geometry.iter().filter(|entry| entry.0 > start && entry.0 <= end)
+            .map(|&(seq, rows, cols)| json!({"offset":seq-start,"rows":rows,"cols":cols})).collect::<Vec<_>>());
+        packet
+    }
+
     pub fn snapshot(&self) -> Value {
         let seq = self.seq.lock().unwrap();
         let history = self.history.lock().unwrap();
-        let truncated = *seq > history.len() as u64;
+        let truncated = *seq > history.len() as u64 || self.geometry.lock().unwrap().front().is_none_or(|entry| entry.0 != 0);
         if truncated {
             drop(history);
             return self.snapshot_screen(*seq);
         }
-        json!({"runId":self.run_id,"pid":self.pid,"seq":*seq,"data":B64.encode(&*history),
-            "exited":self.exited.load(Ordering::SeqCst),"truncated":false})
+        self.with_geometry(json!({"runId":self.run_id,"pid":self.pid,"seq":*seq,"data":B64.encode(&*history),
+            "exited":self.exited.load(Ordering::SeqCst),"truncated":false}), 0, *seq)
     }
 
     fn screen_snapshot(&self) -> Value {
@@ -416,7 +443,8 @@ impl LiveTerminal {
         let seq = self.seq.lock().unwrap();
         let history = self.history.lock().unwrap();
         let mut display = self.display.lock().unwrap();
-        if since > *seq || since < seq.saturating_sub(history.len() as u64) {
+        if since > *seq || since < seq.saturating_sub(history.len() as u64)
+            || self.geometry.lock().unwrap().front().is_none_or(|entry| since < entry.0) {
             display.screen_only = true;
         }
         if display.screen_only && (display.dirty || since != *seq) {
@@ -427,30 +455,31 @@ impl LiveTerminal {
             return frame;
         }
         let count = seq.saturating_sub(since) as usize;
-        json!({"seq":*seq,"data":B64.encode(&history[history.len()-count..]),
-            "exited":self.exited.load(Ordering::SeqCst)})
+        self.with_geometry(json!({"seq":*seq,"data":B64.encode(&history[history.len()-count..]),
+            "exited":self.exited.load(Ordering::SeqCst)}), since, *seq)
     }
 
     fn snapshot_screen(&self, seq: u64) -> Value {
         let parser = self.screen.lock().unwrap();
         let screen = parser.screen();
         let (rows, cols) = screen.size();
-        let mut data = if screen.alternate_screen() { b"\x1b[?1049h".to_vec() } else { Vec::new() };
+        let mut data = if screen.alternate_screen() { b"\x1b[?1049h".to_vec() } else { b"\x1b[?1049l".to_vec() };
         data.extend(screen.state_formatted());
         json!({"runId":self.run_id,"pid":self.pid,"seq":seq,"data":B64.encode(data),
-            "rows":rows,"cols":cols,"exited":self.exited.load(Ordering::SeqCst),"truncated":true})
+            "rows":rows,"cols":cols,"screen":true,"exited":self.exited.load(Ordering::SeqCst),"truncated":true})
     }
 
     fn subscribe(&self, screen_only: bool) -> Value {
         let seq = self.seq.lock().unwrap();
         let history = self.history.lock().unwrap();
-        let screen_only = screen_only || *seq > history.len() as u64;
+        let screen_only = screen_only || *seq > history.len() as u64
+            || self.geometry.lock().unwrap().front().is_none_or(|entry| entry.0 != 0);
         let mut snapshot = if screen_only {
             drop(history);
             self.snapshot_screen(*seq)
         } else {
-            json!({"runId":self.run_id,"pid":self.pid,"seq":*seq,"data":B64.encode(&*history),
-                "exited":self.exited.load(Ordering::SeqCst),"truncated":false})
+            self.with_geometry(json!({"runId":self.run_id,"pid":self.pid,"seq":*seq,"data":B64.encode(&*history),
+                "exited":self.exited.load(Ordering::SeqCst),"truncated":false}), 0, *seq)
         };
         let subscription = id();
         *self.display.lock().unwrap() = DisplayStream {
@@ -469,7 +498,10 @@ impl LiveTerminal {
         if stream.subscription.is_empty() || stream.pending.is_some() || (stream.acknowledged >= seq && !stream.dirty) { return None; }
         let history = self.history.lock().unwrap();
         let first = seq.saturating_sub(history.len() as u64);
-        if stream.acknowledged < first { stream.screen_only = true; }
+        if stream.acknowledged < first
+            || self.geometry.lock().unwrap().front().is_none_or(|entry| stream.acknowledged < entry.0) {
+            stream.screen_only = true;
+        }
         let mut packet = if stream.screen_only {
             drop(history);
             let mut packet = self.snapshot_screen(seq);
@@ -480,8 +512,8 @@ impl LiveTerminal {
         } else {
             let offset = (stream.acknowledged - first) as usize;
             let length = (history.len() - offset).min(16 * 1024);
-            json!({"runId":self.run_id,"seq":stream.acknowledged + length as u64,
-                "data":B64.encode(&history[offset..offset+length])})
+            self.with_geometry(json!({"runId":self.run_id,"seq":stream.acknowledged + length as u64,
+                "data":B64.encode(&history[offset..offset+length])}), stream.acknowledged, stream.acknowledged + length as u64)
         };
         stream.pending = packet["seq"].as_u64();
         stream.frame += 1;
@@ -1087,6 +1119,7 @@ fn spawn_terminal(
         history: Mutex::new(vec![]),
         seq: Mutex::new(0),
         display: Mutex::new(DisplayStream::default()),
+        geometry: Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
         input: Mutex::new(TerminalInput {
             writer,
             revision: 0,
@@ -1350,7 +1383,7 @@ pub fn get(core: &Core, args: &Value) -> Result<Arc<LiveTerminal>> {
     Ok(t)
 }
 fn resize_terminal(t: &LiveTerminal, args: &Value) -> Result<Value> {
-    let _seq = t.seq.lock().unwrap();
+    let seq = t.seq.lock().unwrap();
     let cols = args["cols"].as_u64().unwrap_or(120).clamp(20, 500) as u16;
     let rows = args["rows"].as_u64().unwrap_or(36).clamp(5, 300) as u16;
     if t.screen.lock().unwrap().screen().size() == (rows,cols) { return Ok(json!(true)); }
@@ -1366,8 +1399,8 @@ fn resize_terminal(t: &LiveTerminal, args: &Value) -> Result<Value> {
             pixel_height: 0,
         })?;
     t.screen.lock().unwrap().screen_mut().set_size(rows, cols);
-    let mut display = t.display.lock().unwrap();
-    if display.screen_only { display.dirty = true; }
+    t.remember_geometry(*seq, rows, cols);
+    t.display.lock().unwrap().dirty = true;
     Ok(json!(true))
 }
 
@@ -2128,6 +2161,29 @@ fn full_native_question(screen:&vt100::Screen,provider:&str,rows:&[String],start
     Some(TerminalPrompt {kind:"question",text,menu:Some(menu),first_row:first,end_row:end})
 }
 
+fn copilot_path_permission(screen:&vt100::Screen,rows:&[String],start:usize,end:usize)->Option<TerminalPrompt> {
+    if !screen.bracketed_paste(){return None;}
+    let clean=|line:&str|line.trim_matches(|c:char|c.is_whitespace()||"│┃|╭╮╰╯".contains(c)).to_owned();
+    let header=(start..end).rfind(|&i|clean(&rows[i]).eq_ignore_ascii_case("Do you want to allow this?"))?;
+    let labels=["Yes","Yes, and remember this path for this session","Yes, allow Copilot to read files in the listed directory for this session","No (Esc)"];
+    let mut next=0;
+    for line in &rows[header+1..end] {
+        let text=clean(line);
+        let text=text.trim_start_matches(|c:char|c.is_whitespace()||"○◯◉●❯›>".contains(c));
+        if text.is_empty()||text.chars().all(|c|"─━│┃|╭╮╰╯".contains(c)){continue;}
+        if text!=*labels.get(next)?{return None;}
+        next+=1;
+    }
+    if next!=labels.len(){return None;}
+    let scope_start=(start..header).rev().find(|&i|{
+        let text=clean(&rows[i]);
+        text.starts_with('/')||text.starts_with("\\\\")||(text.as_bytes().get(1)==Some(&b':')&&text.as_bytes().get(2).is_some_and(|c|matches!(c,b'\\'|b'/')))
+    })?;
+    let scope=rows[scope_start..end].join("\n");
+    if scope.contains('…')||scope.contains("..."){return None;}
+    Some(TerminalPrompt{kind:"approval",text:scope,menu:None,first_row:scope_start,end_row:end})
+}
+
 fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPrompt> {
     let rows = screen.rows(0, screen.size().1).collect::<Vec<_>>();
     let end = rows.iter().rposition(|line| !line.trim().is_empty())? + 1;
@@ -2144,6 +2200,9 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     }
     if provider == "codex" {
         if let Some(prompt) = codex_mcp_prompt(screen,&rows,display_start,end) { return Some(prompt); }
+    }
+    if provider=="copilot" {
+        if let Some(prompt)=copilot_path_permission(screen,&rows,display_start,end){return Some(prompt);}
     }
     if let Some(prompt)=full_native_question(screen,provider,&rows,display_start,end) {return Some(prompt);}
     let visible = rows.get(display_start.max(end.saturating_sub(30))..end)?;
@@ -2274,6 +2333,7 @@ pub(crate) struct ChatTerminalState {
     pub mismatch: bool,
     pub approval_mode: Option<&'static str>,
     pub prompt: Option<TerminalPrompt>,
+    pub control: Option<Value>,
     pub output: Option<String>,
     pub run_id: Option<String>,
 }
@@ -2415,6 +2475,12 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
             prompt.menu = None;
         } else if let Some(menu) = &mut prompt.menu {
             menu.input_revision = input.revision;
+        } else if terminal_prompt(screen.screen(),&terminal.provider).is_some() {
+            let native=screen.screen();let (rows,cols)=native.size();
+            let mut bytes=if native.alternate_screen(){b"\x1b[?1049h".to_vec()}else{b"\x1b[?1049l".to_vec()};
+            bytes.extend(native.state_formatted());
+            state.control=Some(json!({"key":prompt_keyboard_key(prompt),"inputRevision":input.revision,
+                "screen":{"rows":rows,"cols":cols,"data":B64.encode(bytes),"screen":true}}));
         }
     }
     if include_output && state.prompt.is_none() {
@@ -2453,6 +2519,33 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
         state.ticket = json!({"runId":terminal.run_id,"inputRevision":input.revision});
     }
     state
+}
+
+fn prompt_keyboard_key(prompt:&TerminalPrompt)->String {
+    format!("keyboard:{:x}",Sha256::digest(format!("{}\n{}",prompt.kind,prompt.text).as_bytes()))
+}
+
+pub(crate) fn chat_prompt_key(core:&Core,args:&Value)->Result<Value> {
+    let data:&[u8]=match string(args,"keyPress")? {"up"=>b"\x1b[A","down"=>b"\x1b[B","confirm"=>b"\r","cancel"=>b"\x1b",_=>bail!("Geçersiz seçim.")};
+    let _guard=core.operations.lock().unwrap();
+    let session=core.session(string(args,"id")?)?;
+    let _=string(args,"runId")?;
+    let terminal=get(core,args)?;
+    if !chat_is_bound(&session)||!chat_thread_matches(&terminal,&session){bail!("Soru değişti. Güncel seçeneklerden birini seç.");}
+    let screen=terminal.screen.lock().unwrap();let mut input=terminal.input.lock().unwrap();
+    let prompt=terminal_prompt(screen.screen(),&terminal.provider).context("Soru değişti. Güncel seçeneklerden birini seç.")?;
+    let key=prompt_keyboard_key(&prompt);
+    if prompt.menu.is_some()||string(args,"key")?!=key||args["inputRevision"].as_u64()!=Some(input.revision)
+        ||input.thread_uncertain||input.chat_pasting||input.chat_pending||input.terminal_slash
+        ||input.answered_prompt.as_ref().is_some_and(|answered|answered.matches(&prompt))
+        ||terminal.exited.load(Ordering::SeqCst)||session["archived"]==true||session["login"]==true {
+        bail!("Soru değişti. Güncel seçeneklerden birini seç.");
+    }
+    input.write(data)?;
+    if matches!(data,b"\r"|b"\x1b") {
+        terminal.prompt_answers.fetch_add(1,Ordering::Relaxed);
+    }
+    Ok(json!(true))
 }
 
 pub(crate) fn answer_chat_prompt(core: &Core, args: &Value) -> Result<Value> {
@@ -3378,7 +3471,8 @@ mod tests {
     }
     fn memory_terminal(provider: &str) -> LiveTerminal {
         LiveTerminal { run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
-            display:Mutex::new(DisplayStream::default()),submitted:Default::default(),prompt_answers:Default::default(),
+            display:Mutex::new(DisplayStream::default()),geometry:Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
+            submitted:Default::default(),prompt_answers:Default::default(),
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),
             input:Mutex::new(TerminalInput { writer:Box::new(std::io::sink()),revision:0,chat_pasting:false,chat_pending:false,
                 terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None }),
@@ -3395,6 +3489,98 @@ mod tests {
         history.extend_from_slice(data);
         if history.len()>MAX_TERMINAL_REPLAY { let discard=history.len()-MAX_TERMINAL_REPLAY; history.drain(..discard); }
         *seq+=data.len() as u64;
+    }
+
+    fn change_geometry(terminal: &LiveTerminal, rows: u16, cols: u16) {
+        let seq = terminal.seq.lock().unwrap();
+        terminal.screen.lock().unwrap().screen_mut().set_size(rows, cols);
+        terminal.remember_geometry(*seq, rows, cols);
+        terminal.display.lock().unwrap().dirty = true;
+    }
+
+    fn replay_geometry(parser: &mut vt100::Parser, packet: &Value) {
+        parser.screen_mut().set_size(packet["rows"].as_u64().unwrap() as u16, packet["cols"].as_u64().unwrap() as u16);
+        let bytes = B64.decode(packet["data"].as_str().unwrap()).unwrap();
+        let mut offset = 0;
+        for change in packet["resizes"].as_array().into_iter().flatten() {
+            let end = change["offset"].as_u64().unwrap() as usize;
+            parser.process(&bytes[offset..end]);
+            parser.screen_mut().set_size(change["rows"].as_u64().unwrap() as u16, change["cols"].as_u64().unwrap() as u16);
+            offset = end;
+        }
+        parser.process(&bytes[offset..]);
+    }
+
+    #[test]
+    fn long_drafts_replay_with_their_original_geometry_for_all_providers() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            let draft = "generated long draft ".repeat(20);
+            feed_memory_terminal(&terminal, draft.as_bytes());
+            let initial = terminal.snapshot();
+            assert_eq!((initial["rows"].as_u64(), initial["cols"].as_u64()), (Some(36), Some(120)));
+            let mut wrong = vt100::Parser::new(24, 80, 0);
+            wrong.process(draft.as_bytes());
+            assert_ne!(wrong.screen().cursor_position(), terminal.screen.lock().unwrap().screen().cursor_position());
+            feed_memory_terminal(&terminal, b"\xf0\x9f");
+            change_geometry(&terminal, 12, 42);
+            feed_memory_terminal(&terminal, b"\x98\x80\r\n");
+            feed_memory_terminal(&terminal, "generated ".repeat(15).as_bytes());
+            change_geometry(&terminal, 20, 94);
+            feed_memory_terminal(&terminal, b"\x1b[2Dab");
+            let snapshot = terminal.subscribe(false);
+            let mut renderer = vt100::Parser::new(24, 80, 0);
+            replay_geometry(&mut renderer, &snapshot);
+            let native = terminal.screen.lock().unwrap();
+            assert_eq!(renderer.screen().size(), native.screen().size());
+            assert_eq!(renderer.screen().contents(), native.screen().contents());
+            assert_eq!(renderer.screen().cursor_position(), native.screen().cursor_position());
+            assert_eq!(terminal.input.lock().unwrap().revision, 0);
+        }
+    }
+
+    #[test]
+    fn native_resize_without_output_is_a_sequenced_acknowledged_frame() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            let initial = terminal.subscribe(false);
+            let token = initial["subscription"].as_str().unwrap();
+            assert!(terminal.display.lock().unwrap().acknowledge(token, 0, 0));
+            change_geometry(&terminal, 17, 52);
+            let frame = terminal.display_packet(0).unwrap();
+            assert_eq!(frame["data"], "");
+            assert_eq!(frame["seq"], 0);
+            assert_eq!(frame["geometry"], true);
+            assert_eq!((frame["rows"].as_u64(), frame["cols"].as_u64()), (Some(17), Some(52)));
+            assert!(terminal.display_packet(0).is_none());
+            assert!(terminal.display.lock().unwrap().acknowledge(token, 0, 1));
+            assert!(!terminal.display.lock().unwrap().acknowledge(token, 0, 1));
+            assert!(terminal.display_packet(0).is_none());
+            feed_memory_terminal(&terminal, b"generated");
+            let next = terminal.display_packet(9).unwrap();
+            let mut renderer = vt100::Parser::new(36, 120, 0);
+            replay_geometry(&mut renderer, &frame);
+            replay_geometry(&mut renderer, &next);
+            assert_eq!(renderer.screen().contents(), "generated");
+        }
+    }
+
+    #[test]
+    fn geometry_history_is_bounded_and_lost_checkpoints_use_complete_frames() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            for index in 0..MAX_GEOMETRY_CHANGES + 5 {
+                feed_memory_terminal(&terminal, b"x");
+                change_geometry(&terminal, 8, 40 + (index % 2) as u16);
+            }
+            assert_eq!(terminal.geometry.lock().unwrap().len(), MAX_GEOMETRY_CHANGES);
+            let frame = terminal.snapshot();
+            assert_eq!(frame["truncated"], true);
+            let mut renderer = vt100::Parser::new(8, frame["cols"].as_u64().unwrap() as u16, 0);
+            renderer.process(&B64.decode(frame["data"].as_str().unwrap()).unwrap());
+            assert_eq!(renderer.screen().contents(), terminal.screen.lock().unwrap().screen().contents());
+            assert_eq!(terminal.login_snapshot(0)["reset"], true);
+        }
     }
 
     #[test]
@@ -3576,6 +3762,24 @@ mod tests {
         }
     }
     #[test]
+    fn normalized_frames_switch_buffers_without_repeated_renderer_resets() {
+        for provider in ["codex","claude","copilot"] {
+            let terminal=memory_terminal(provider);
+            let mut renderer=vt100::Parser::new(36,120,0);
+            for data in [b"normal body".as_slice(),b"\x1b[?1049h\x1b[2J\x1b[Halternate body",b"\x1b[?1049l\r\nnormal again"] {
+                feed_memory_terminal(&terminal,data);
+                let frame=terminal.screen_snapshot();
+                assert_eq!(frame["screen"],true);
+                renderer.process(&B64.decode(frame["data"].as_str().unwrap()).unwrap());
+                let native=terminal.screen.lock().unwrap();
+                assert_eq!(renderer.screen().alternate_screen(),native.screen().alternate_screen());
+                assert_eq!(renderer.screen().contents(),native.screen().contents());
+                assert_eq!(renderer.screen().cursor_position(),native.screen().cursor_position());
+            }
+        }
+    }
+
+    #[test]
     fn saved_replay_reads_a_bounded_tail_and_preserves_full_transcripts_for_all_providers() {
         let directory = std::env::temp_dir().join(format!("workflow-replay-test-{}", id()));
         fs::create_dir(&directory).unwrap();
@@ -3609,6 +3813,24 @@ mod tests {
         let text = "Türkçe 😀\r\nready".as_bytes();
         assert_eq!(replay_tail(text, false), text);
         assert!(saved_terminal_replay(&std::env::temp_dir().join(id())).unwrap()["data"] == "");
+    }
+
+    #[test]
+    fn copilot_radio_path_permissions_remain_visible_without_guessing_a_selected_scope() {
+        let mut parser=vt100::Parser::new(30,120,0);
+        let dialog="\x1b[?2004h\x1b[2J\x1b[H╭─────────────────────────╮\r\n│ C:\\generated\\attachments\\sample\r\n╰─────────────────────────╯\r\nDo you want to allow this?\r\n○ Yes\r\n○ Yes, and remember this path for this session\r\n○ Yes, allow Copilot to read files in the listed directory for this session\r\n○ No (Esc)";
+        parser.process(dialog.as_bytes());
+        let prompt=terminal_prompt(parser.screen(),"copilot").unwrap();
+        assert_eq!(prompt.kind,"approval");assert!(prompt.menu.is_none());
+        assert!(prompt.text.contains("C:\\generated\\attachments\\sample"));
+        let first=prompt_keyboard_key(&prompt);
+        parser.process(dialog.replace("sample","next-scope").as_bytes());
+        assert_ne!(first,prompt_keyboard_key(&terminal_prompt(parser.screen(),"copilot").unwrap()));
+        for broken in [dialog.replace("sample","…"),dialog.replace("○ No (Esc)",""),dialog.replace("○ Yes\r\n","○ Unknown grant\r\n")] {
+            parser.process(broken.as_bytes());
+            let rows=parser.screen().rows(0,120).collect::<Vec<_>>();
+            assert!(copilot_path_permission(parser.screen(),&rows,0,30).is_none());
+        }
     }
 
     #[test]

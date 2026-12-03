@@ -529,7 +529,7 @@ async function testVerification() {
     await api("terminal", "stop", { id: s.id });
     console.log("PASS " + provider + " user-initiated verification, editable checks, one CLI run, guarded MCP callbacks, stale source/input and honest model evidence");
   }
-  const persisted = JSON.parse(fs.readFileSync(path.join(data, "workspace.json")));
+  const persisted = require("./profile-records.cjs").read(data);
   assert.equal(Object.keys(persisted.verifications).length, 3);
   for (const s of sessions) assert.equal(fs.existsSync(path.join(s.directory, "verification.json")), false, "verification data never enters the project");
   await stop();
@@ -766,24 +766,54 @@ async function testSidebarQuotas() {
   const quotaErrors=[];
   const catchQuotaError=message=>{if(message.type()==="error")quotaErrors.push(message.text());};
   page.on("console",catchQuotaError);
-  const quotaRoot=page.locator("#toolbar-quota"),anchor=page.locator("#toolbar-quota-toggle"),popup=page.locator("#toolbar-quota-popover");
+  const quotaRoot=page.locator("#toolbar-quota"),popup=page.locator("#toolbar-quota-popover");
   const isOpen=()=>popup.evaluate(node=>node.matches(":popover-open"));
-  assert(await quotaRoot.isHidden(),"no selected session means no unrelated provider quota");
+  await until(()=>page.locator('.toolbar-quota-toggle').count().then(count=>count===3),'all connected provider quotas load without a session');
+  assert(await quotaRoot.isVisible());
+  const quotaLayouts=await page.evaluate(()=>{
+    const main=document.querySelector('.main'),previous=main.style.width;
+    const saved=providers.map(p=>({account:providerAccount(p.id),usage:providerAccount(p.id).usage}));
+    const layouts=[];
+    try{
+      for(const entry of saved)entry.account.usage={connection:'connected',state:'ready',windows:[{label:'Generated',remainingPercent:95.6}]};
+      renderProviderCards();
+      const style=getComputedStyle(main),padding=parseFloat(style.paddingLeft)+parseFloat(style.paddingRight);
+      for(const width of [1060,640,420,392,379]){
+        main.style.width=(width+padding)+'px';
+        const header=document.querySelector('.main-header'),box=header.getBoundingClientRect(),items=document.querySelector('#toolbar-quota-items'),bounds=items.getBoundingClientRect();
+        const buttons=[...items.querySelectorAll('.toolbar-quota-toggle')];
+        const controls=[...header.children].filter(node=>node.getClientRects().length&&!node.classList.contains('grow'));
+        layouts.push({width,allQuotasVisible:buttons.length===3&&buttons.every(node=>{const r=node.getBoundingClientRect();return r.left>=bounds.left-.5&&r.right<=bounds.right+.5;}),
+          noQuotaScroll:items.scrollWidth<=Math.ceil(bounds.width)+1,
+          controlsContained:controls.every(node=>{const r=node.getBoundingClientRect();return r.left>=box.left-.5&&r.right<=box.right+.5;})});
+      }
+    }finally{main.style.width=previous;for(const entry of saved)entry.account.usage=entry.usage;renderProviderCards();}
+    return layouts;
+  });
+  for(const layout of quotaLayouts)assert(layout.allQuotasVisible&&layout.noQuotaScroll&&layout.controlsContained,'all three quotas and header controls fit without scrolling: '+JSON.stringify(layout));
   assert.equal(await page.locator("#sidebar-quotas").count(),0,"sidebar quota row is removed");
   const folder=path.join(temporary,"toolbar-project");fs.mkdirSync(folder);
   const project=await api("app","add_project",{directory:folder}),sessions=[];
   for(const provider of ["codex","claude","copilot"])sessions.push(await api("app","create_session",{projectId:project.id,provider,workspaceMode:"direct",tools:false}));
+  await until(()=>page.evaluate(()=>usageInFlight.size===0),'initial account quotas settled');
+  await page.evaluate(()=>{
+    window.toolbarQuotaTest={api,reads:0,nodes:[...document.querySelectorAll('.toolbar-quota-toggle')]};
+    api=(domain,action,args)=>{if(domain==='app'&&action==='provider_usage')window.toolbarQuotaTest.reads++;return window.toolbarQuotaTest.api(domain,action,args);};
+  });
   for(const session of sessions) {
     const provider=session.provider;
+    const anchor=page.locator('.toolbar-quota-toggle[data-provider="'+provider+'"]');
+    const before=await page.evaluate(()=>window.toolbarQuotaTest.reads);
     await page.evaluate(async id=>{await window.workflow.refresh();window.workflow.selectSession(id,true);},session.id);
-    await until(async()=>await quotaRoot.isVisible() && await popup.getAttribute("data-usage-provider")===provider && await popup.getAttribute("aria-busy")==="false" && await popup.locator('[role=progressbar]').count()>0,provider+" measured quota");
-    assert(await anchor.locator('svg').evaluate(n=>getComputedStyle(n).fill==='none' && getComputedStyle(n).stroke!=='none'),"quota icon renders as a theme-aware outline");
-    assert.equal(await popup.getAttribute("data-account-id"),"default");
+    assert.equal(await page.evaluate(()=>window.toolbarQuotaTest.reads),before,'session selection does not request quotas');
+    assert(await page.evaluate(()=>window.toolbarQuotaTest.nodes.every(node=>node.isConnected)),"session selection retains the same quota buttons");
     await anchor.hover();await until(isOpen,provider+" hover opens quota without clicking");
+    assert.equal(await popup.getAttribute("data-account-id"),"default");
+    assert.equal(await popup.getAttribute("data-usage-provider"),provider);
     const expected=provider==="codex"?75:provider==="claude"?85:40;
     assert.equal(Number(await popup.locator('[role=progressbar]').first().getAttribute('aria-valuenow')),expected);
-    assert.equal(await page.locator('#toolbar-quota-summary').textContent(),'%'+expected);
-    assert.equal(await page.locator('#toolbar-quota-meter i').evaluate(n=>n.style.width),expected+'%');
+    assert.equal(await anchor.locator('.toolbar-quota-summary').textContent(),'%'+expected);
+    assert.equal(await anchor.locator('.toolbar-quota-mini-meter i').evaluate(n=>n.style.width),expected+'%');
     assert(!(await anchor.textContent()).includes('Kota'),"toolbar shows the icon, measured percentage and bar without a quota label");
     await page.mouse.move(10,10);await until(async()=>!await isOpen(),"hover closes when leaving");
     await anchor.focus();await until(isOpen,"keyboard focus opens quota");
@@ -793,20 +823,28 @@ async function testSidebarQuotas() {
     assert(await page.locator("#toolbar-quota-refresh").evaluate(n=>n===document.activeElement),"refresh retains keyboard focus");
     await page.keyboard.press("Escape");await until(async()=>!await isOpen(),"Escape closes quota");
     await anchor.click();await page.locator("#project-title").click();await until(async()=>!await isOpen(),"outside click closes quota");
-    await page.evaluate(provider=>{const account=providerAccount(provider);window.savedQuota=account.usage;account.usage={state:"unavailable",windows:[]};renderProviderCards();},provider);
+    await page.evaluate(provider=>{const account=providerAccount(provider);window.savedQuota=account.usage;account.usage={connection:'connected',state:"unavailable",windows:[]};renderProviderCards();},provider);
     await anchor.hover();await until(isOpen,"unavailable quota can still be inspected");
     assert.equal(await popup.locator('[role=progressbar]').count(),0);assert.equal(await popup.locator('.toolbar-quota-missing').textContent(),"—");
-    assert.equal(await page.locator('#toolbar-quota-summary').textContent(),'—');assert(await page.locator('#toolbar-quota-meter').isHidden());
+    assert.equal(await anchor.locator('.toolbar-quota-summary').textContent(),'—');assert(await anchor.locator('.toolbar-quota-mini-meter').isHidden());
     await page.evaluate(provider=>{providerAccount(provider).usage=window.savedQuota;delete window.savedQuota;renderProviderCards();},provider);
     await page.locator("#show-providers").click();assert(await quotaRoot.isHidden());assert(!await isOpen(),"opening full providers closes the quota");
     await page.locator("#show-providers").click();assert(await quotaRoot.isVisible());assert(!await isOpen());
   }
   // A delayed response from a previous provider cannot replace the current selection.
-  await page.evaluate(()=>{providerAccount('codex').usage={state:'ready',windows:[{label:'Generated',remainingPercent:1}]};renderProviderCards();});
+  const anchor=page.locator('.toolbar-quota-toggle[data-provider="copilot"]');
+  await anchor.click();
+  const reads=await page.evaluate(()=>window.toolbarQuotaTest.reads);
+  for(const session of [...sessions,...sessions])await page.evaluate(id=>window.workflow.selectSession(id,true),session.id);
+  assert(await isOpen(),'session changes preserve the open quota details');
+  assert.equal(await popup.getAttribute('data-usage-provider'),'copilot');
+  assert.equal(await page.evaluate(()=>window.toolbarQuotaTest.reads),reads,'repeated session switches never reload quota data');
+  await page.keyboard.press('Escape');
+  await page.evaluate(()=>{providerAccount('codex').usage={connection:'connected',state:'ready',windows:[{label:'Generated',remainingPercent:1}]};renderProviderCards();});
   assert.equal(await popup.getAttribute('data-usage-provider'),'copilot');
   assert.equal(Number(await popup.locator('[role=progressbar]').first().getAttribute('aria-valuenow')),40);
   for(const appearance of ["dark","light"]) {
-    await page.evaluate(value=>window.workflowTheme.setPreference(value),appearance);await anchor.hover();await until(isOpen,"themed quota popup");
+    await page.evaluate(value=>window.workflowTheme.setPreference(value),appearance);await page.mouse.move(10,10);await anchor.hover();await until(isOpen,"themed quota popup");
     const geometry=await popup.evaluate(n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,width:innerWidth,top:r.top,bottom:r.bottom,height:innerHeight}});
     assert(geometry.left>=0 && geometry.right<=geometry.width && geometry.top>=0 && geometry.bottom<=geometry.height);
     await page.screenshot({path:path.join(root,"target/toolbar-quota/Toolbar-"+appearance+".png")});
@@ -814,7 +852,8 @@ async function testSidebarQuotas() {
   }
   assert.deepEqual((await api("app","state")).active,[],"quota inspection never starts provider sessions");
   page.off("console",catchQuotaError);assert.equal(quotaErrors.length,0,"popover transitions do not produce UI errors");
-  await stop();console.log("PASS selected-provider toolbar icon/percentage/bar: all three measured sources, hover/focus/click/Escape/outside, refresh, failure, panel visibility, late response isolation and themes");
+  await page.evaluate(()=>{api=window.toolbarQuotaTest.api;delete window.toolbarQuotaTest;});
+  await stop();console.log("PASS stable connected-provider quota icons side by side: no session-switch reads or remounts, hover/focus/click/Escape/outside, refresh, failure, panel visibility and themes");
 }
 
 async function testAdditionalProviderChats() {
@@ -1641,10 +1680,9 @@ async function testArchiveStorage() {
   assert.equal(path.dirname(fs.realpathSync(path.dirname(slot(worktree, false)))), canonicalProfile);
   assert.equal(path.dirname(fs.realpathSync(path.dirname(slot(worktree, true)))), canonicalProfile);
   fs.renameSync(slot(worktree, false), slot(worktree, true));
-  const db = path.join(profile, "workspace.json");
-  const previous = JSON.parse(fs.readFileSync(db, "utf8"));
+  const previous = require("./profile-records.cjs").read(profile);
   previous.sessions.find(s => s.id === copy.id).archived = true;
-  fs.writeFileSync(db, JSON.stringify(previous));
+  require("./profile-records.cjs").write(profile,previous);
   await start("", profile);
   assertLocations(worktree, false);
   assert.equal(fs.existsSync(journal), false);
@@ -1776,10 +1814,9 @@ async function testTargetBranchMerge() {
   await stop();
   // Simulate an older nested-project session whose checkout was placed at the repository root.
   const component = path.join(folder, "component");fs.mkdirSync(component, { recursive: true });
-  const metadataPath = path.join(profile, "workspace.json");
-  const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+  const metadata = require("./profile-records.cjs").read(profile);
   metadata.projects.find(item => item.id === project.id).directory = component;
-  fs.writeFileSync(metadataPath, JSON.stringify(metadata));
+  require("./profile-records.cjs").write(profile,metadata);
   await start("", profile);
   const legacyHead = gitAt(folder, "rev-parse", "HEAD").trim();
   for (const action of ["merge_targets", "merge_target_preview", "merge_target_apply", "merge_target_resolve"])
@@ -2597,8 +2634,7 @@ async function testDataManagement() {
   const terminalMarker=path.join(profile,"transcripts",direct[0].id+".ansi");
   fs.mkdirSync(path.dirname(terminalMarker),{recursive:true}); fs.writeFileSync(terminalMarker,"synthetic saved output\r\n");
   await stop();
-  const file=path.join(profile,"workspace.json");
-  const saved=JSON.parse(fs.readFileSync(file,"utf8"));
+  const saved=require("./profile-records.cjs").read(profile);
   saved.verifications||={};
   for(let index=0;index<600;index++) {
     const id=require("node:crypto").randomUUID(), original=direct[index%3];
@@ -2606,7 +2642,7 @@ async function testDataManagement() {
       position:{x:40+(index%2)*780,y:50+Math.floor(index/2)*580},size:{width:720,height:500}});
     saved.verifications[id]={phase:"reported",evidence:"synthetic note ".repeat(1024)};
   }
-  fs.writeFileSync(file,JSON.stringify(saved));
+  require("./profile-records.cjs").write(profile,saved);
   await start("",profile);
   const initial=await api("app","state");
   assert.equal(initial.sessions.length,606);
@@ -2785,7 +2821,8 @@ async function testTerminalMemory() {
     window.workflow.selectSession(id, true);
     await window.workflow.openPanel("browser");
   }, { project: p.id, id: owner.id });
-  const native = await api("browser", "open", { sessionId: owner.id, url: "http://127.0.0.1:" + server.address().port });
+  for(const browserMode of ["embedded","chrome"]){
+  const native = await api("browser", "open", { sessionId: owner.id, url: "http://127.0.0.1:" + server.address().port,mode:browserMode });
   const scope = { sessionId: owner.id, pageId: native.id };
   await page.evaluate(async () => { await loadBrowser(); await scheduleViewport(); });
   const document = await until(async () => {
@@ -2805,6 +2842,8 @@ async function testTerminalMemory() {
   }, "browser smoke picker");
   assert(picked.html.includes("button"));
   await api("browser", "close", scope);
+  console.log("PASS "+browserMode+" browser reading, fill/click actions and element selection");
+  }
   await stop();
   await start("", profile);
   assert.equal((await api("app", "state")).active.length, 0, "reopen never starts providers");
@@ -2894,6 +2933,22 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_TERMINAL_LAYOUT_ONLY === "1") {
+    await require("./terminal-layout-integration.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_UPDATE_DIAGNOSTICS_ONLY === "1") {
+    await require("./update-diagnostics-integration.cjs")({start,stop,api,page:()=>page});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_CONNECTION_UI_ONLY === "1") {
+    await require("./connection-ui-integration.cjs")({start,stop,api,page:()=>page});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_DATABASE_ONLY === "1") {
+    await require("./database-integration.cjs")({start,stop,api,mcp,until,page:()=>page,temporary,data,project});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_THEME_ONLY === "1") {
     await require("./theme-integration.cjs")({start,stop,api,until,sleep,page:()=>page,pages:()=>browser.contexts().flatMap(c=>c.pages()),temporary,data});
     return;
@@ -2919,7 +2974,7 @@ async function test() {
     return;
   }
   if (process.env.WORKFLOW_TEST_APPROVALS_ONLY === "1") {
-    await require("./chat-approvals.cjs")({start,stop,api,until,sleep,page:()=>page,temporary,data});
+    await require("./chat-approvals.cjs")({start,stop,api,until,sleep,page:()=>page,temporary,data,keyboardFallback:process.env.WORKFLOW_TEST_APPROVAL_KEYBOARD==='1'});
     return;
   }
   if (process.env.WORKFLOW_TEST_VERIFICATION_DELIVERY_ONLY === "1") {
@@ -3446,7 +3501,7 @@ async function test() {
   const reopened = await api("app", "add_project", { directory: destination });
   assert.equal(reopened.id, clonedProject.id);
   assert.equal(reopened.removed, false);
-  const savedWorkspace = JSON.parse(fs.readFileSync(path.join(data, "workspace.json"), "utf8"));
+  const savedWorkspace = require("./profile-records.cjs").read(data);
   assert.equal(savedWorkspace.projects.find((item) => item.id === reopened.id).removed, false);
   assert(savedWorkspace.sessions.some((item) => item.id === retainedSession.id && item.projectId === reopened.id));
   await page.locator(`#project-switcher [data-project-id="${reopened.id}"]`).click();
@@ -3766,10 +3821,9 @@ async function test() {
   console.log("PASS native Workflow WebView and provider PTY accept unbracketed multiline paste only as a confirmed single-line draft");
   await page.evaluate(() => document.documentElement.style.setProperty("--sidebar", "250px"));
   const teamsRow = page.locator(".teams-control");
-  const teamsEdit = teamsRow.getByRole("button", { name: "Teams hedefini düzenle", exact: true });
+  assert.equal(await teamsRow.locator("#teams-edit").count(), 0);
   assert.equal(await teamsRow.locator("#teams-state").textContent(), "Giriş gerekli");
   assert(await teamsRow.getByRole("button", { name: "Teams’e bağlan" }).isVisible());
-  assert(await teamsEdit.isHidden());
   await page.evaluate(() => window.paintTeams({ state: "signing-in" }));
   assert.equal(await teamsRow.locator("#teams-state").textContent(), "Giriş bekleniyor");
   assert(await teamsRow.getByRole("button", { name: "Teams girişine devam et" }).isVisible());
@@ -3783,11 +3837,11 @@ async function test() {
   const teamsDialog = page.locator("#dialog");
   const teamsLink = teamsDialog.locator('input[type="url"]');
   const saveTeamsTarget = teamsDialog.getByRole("button", { name: "Kaydet", exact: true });
-  const openTeamsTarget = async () => {
-    await page.locator('.session-card[data-id="' + sessions[0].id + '"]')
+  const openTeamsTarget = async (id = sessions[0].id) => {
+    await page.locator('.session-card[data-id="' + id + '"]')
       .getByTitle("Oturum seçenekleri", { exact: true }).click();
     await page.locator("#workspace-action-menu").getByRole("menuitem", { name: "Teams hedefi", exact: true }).click();
-    await teamsDialog.getByRole("heading", { name: "Teams hedefi · " + sessions[0].name, exact: true }).waitFor();
+    await teamsDialog.getByRole("heading", { name: "Teams hedefi · " + sessions.find(s => s.id === id).name, exact: true }).waitFor();
   };
   const savedTeamsTarget = async (id) =>
     (await api("app", "state")).sessions.find((s) => s.id === id).teamsChatLink;
@@ -3807,7 +3861,7 @@ async function test() {
   assert.match((await mcp(sessions[1].id, "teams_send_message", teamsAttempt)).error, /Teams hedefini kaydet/);
   assert.match((await mcp(sessions[0].id, "teams_open")).error, /Önce Teams hesabına giriş yap/);
   await page.evaluate(() => { clearTimeout(teamsTimer); window.paintTeams({ state: "connected" }); });
-  await teamsEdit.click();
+  await openTeamsTarget();
   assert.equal(await teamsDialog.locator("#dialog-title").textContent(), "Teams hedefi · " + sessions[0].name);
   assert.equal(await teamsLink.inputValue(), savedLink);
   assert.equal(await teamsDialog.locator("textarea").count(), 0);
@@ -3817,7 +3871,7 @@ async function test() {
   await teamsDialog.waitFor({ state: "hidden" });
   assert.equal(new URL(await savedTeamsTarget(sessions[0].id)).pathname, new URL(newTeamsLink).pathname);
   await page.evaluate((id) => window.workflow.selectSession(id), sessions[1].id);
-  await teamsEdit.click();
+  await openTeamsTarget(sessions[1].id);
   assert.equal(await teamsDialog.locator("#dialog-title").textContent(), "Teams hedefi · " + sessions[1].name);
   assert.equal(await teamsLink.inputValue(), "");
   await teamsDialog.getByRole("button", { name: "Vazgeç", exact: true }).click();
@@ -4953,6 +5007,11 @@ async function test() {
   }, targetId);
   const targetInput = page.locator(`[data-id="${targetId}"] .xterm-helper-textarea`);
   const acceptJob = page.getByRole("button", { name: "Kabul et · taslağa ekle", exact: true });
+  await until(() => page.evaluate(id => {
+    const view = window.workflow.views.get(id);
+    return view?.ready && !view.replaying && !view.hasPendingInput();
+  }, targetId), "selected terminal view attached before typing");
+  assert.equal(await page.evaluate(id => window.workflow.views.get(id).inputDraft, targetId), "");
   await targetInput.pressSequentially("Existing draft");
   await until(() => page.evaluate((id) => {
     const view = window.workflow.views.get(id);

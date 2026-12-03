@@ -234,7 +234,6 @@ function closeModal() {
 }
 
 const teamsButton = $("#teams");
-const teamsEdit = $("#teams-edit");
 const teamsControl = teamsButton.closest(".teams-control");
 const teamsSelfLink = "https://teams.microsoft.com/l/chat/48%3Anotes/conversations";
 let teamsTimer;
@@ -254,7 +253,6 @@ function paintTeams(connection) {
   const actionLabel = tr(connected ? "Teams’i aç" : signingIn ? "Teams girişine devam et" : "Teams’e bağlan");
   teamsButton.setAttribute("aria-label", actionLabel);
   teamsButton.title = actionLabel;
-  renderTeamsEditor();
   renderSidebarTools();
 }
 
@@ -283,11 +281,6 @@ function canSetTeamsDestination(s) {
   return !!s && !s.archived && !s.login && s.tools !== false;
 }
 
-function renderTeamsEditor() {
-  teamsEdit.hidden = teamsControl.dataset.state !== "connected" ||
-    !canSetTeamsDestination(session(focusId));
-}
-
 function teamsDestination(s) {
   const link = teamsLink(s.teamsChatLink || "");
   modal(tr("Teams hedefi") + " · " + s.name, [
@@ -296,11 +289,6 @@ function teamsDestination(s) {
     el("p", "help", tr("Bu oturumun ajanı, burada kaydettiğin sohbete mesaj gönderebilir. Erişimi kaldırmak için alanı boş bırakıp kaydet.")),
   ], () => api("teams", "set_target", { sessionId: s.id, link: link.value }));
 }
-
-teamsEdit.onclick = () => {
-  const s = session(focusId);
-  if (!teamsEdit.hidden && canSetTeamsDestination(s)) teamsDestination(s);
-};
 
 teamsButton.onclick = async () => {
   if (teamsButton.disabled) return;
@@ -462,10 +450,6 @@ function selectSession(id, center = false, tab = null) {
   selectScope(s.projectId, s.folderId);
   focusId = id;
   render();
-  if($("#providers-section").hidden) {
-    const account=toolbarQuotaSelection()?.account;
-    if(account && !providerUsageValue(s.provider,account))refreshProviderUsage(s.provider,account.id).catch(()=>{});
-  }
   const failed = views.get(id);
   if (failed?.attachFailed) attach(failed,s).catch(error);
   if (tab) openPanel(tab).catch(error);
@@ -493,7 +477,6 @@ function render() {
     !sessions.some((s) => s.id === focusId)
   )
     focusId = sessions[0]?.id || null;
-  renderTeamsEditor();
   renderProjectRail();
   renderSessionList();
   renderSessionTabs();
@@ -1077,43 +1060,41 @@ async function refreshProviderUsage(id, accountId = defaultAccount, force = fals
   if (usageInFlight.has(key)) return usageInFlight.get(key);
   const executable = p.executable;
   const configuration = usageConfigurationRevision;
-  const contextSessionId=providerUsageContext(id,accountId);
   const request = scheduleUsage(() => {
     if (configuration !== usageConfigurationRevision || providerInfo(id)?.executable !== executable || !providerAccount(id, accountId)) return null;
-    return api("app", "provider_usage", { provider: id, accountId, refresh: force, sessionId:contextSessionId });
+    return api("app", "provider_usage", { provider: id, accountId, refresh: force });
   });
   usageInFlight.set(key, request);
   renderProviderCards();
   try {
     const result = await request;
     const current = providerAccount(id, accountId);
-    if (result && current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision
-      && contextSessionId===providerUsageContext(id,accountId)) {current.usage=result;current.usageScope=contextSessionId;}
+    if (result && current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision)
+      current.usage={...result,connection:result.connection??current.usage?.connection};
   } catch {
     const current = providerAccount(id, accountId);
-    if (current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision
-      && contextSessionId===providerUsageContext(id,accountId)) {
+    if (current && providerInfo(id)?.executable === executable && configuration === usageConfigurationRevision) {
       current.usage = {
+        connection:current.usage?.connection,
         state: "unavailable",
         message: tr("Kullanım alınamadı. Yeniden dene."),
       };
-      current.usageScope=contextSessionId;
     }
   } finally {
     usageInFlight.delete(key);
     renderProviderCards();
     if (
-      (providerInfo(id)?.executable !== executable || configuration !== usageConfigurationRevision
-        || contextSessionId!==providerUsageContext(id,accountId)) &&
-      (!$("#providers-section").hidden || (toolbarQuotaSelection()?.provider.id===id && toolbarQuotaSelection()?.account.id===accountId))
+      (providerInfo(id)?.executable !== executable || configuration !== usageConfigurationRevision)
+      && providerInfo(id)?.installed && providerAccount(id,accountId)
     )
       refreshProviderUsage(id, accountId);
   }
 }
 async function refreshProviderUsageAll() {
-  const expanded=!$("#providers-section").hidden,selected=toolbarQuotaSelection();
-  const entries=expanded?providers.flatMap(provider=>provider.accounts.map(account=>({provider,account})))
-    :selected?[selected]:[];
+  const expanded=!$("#providers-section").hidden;
+  const entries=providers.filter(provider=>provider.installed).flatMap(provider=>provider.accounts
+    .filter(account=>expanded||account.id===defaultAccount||account.verified||isConnected(account))
+    .map(account=>({provider,account})));
   await Promise.allSettled(entries.map(({provider,account})=>refreshProviderUsage(provider.id,account.id)));
 }
 async function scanProviders() {
@@ -1125,7 +1106,6 @@ async function scanProviders() {
       usage: providerInfo(p.id)?.executable === p.executable
         ? providerAccount(p.id, account.id)?.usage
         : undefined,
-      usageScope: providerInfo(p.id)?.executable === p.executable ? providerAccount(p.id,account.id)?.usageScope : undefined,
     })),
   }));
   renderProviderCards();
@@ -1608,6 +1588,8 @@ function createCard(s, index) {
   foot.append(path, account, newSessionUsageButton(s.id), summary);
   card.append(host, foot);
   const term = new Terminal({
+      cols: 120,
+      rows: 36,
       fontFamily: 'Consolas, "Cascadia Code", monospace',
       fontSize: 13,
       lineHeight: 1.15,
@@ -1665,11 +1647,13 @@ function createCard(s, index) {
     observedModel: null,
   };
   term.onWriteParsed(() => observeTerminal(s.id, v));
-  const sendInput = (data) => {
+  const sendInput = async (data) => {
+    const runId = v.runId;
+    await v.resizeWork;
     if (
       v.replaying ||
       !active(s.id) ||
-      !v.runId ||
+      !v.runId || v.runId !== runId || views.get(s.id) !== v ||
       /^\x1b\[[?0-9;]*[Rc]$/.test(data)
     )
       return;
@@ -1699,7 +1683,6 @@ function createCard(s, index) {
     if (e.target.closest(".card-summary")) return;
     if (focusId !== s.id) {
       focusId = s.id;
-      renderTeamsEditor();
       renderSessionList();
       renderSessionTabs();
       renderChatView();
@@ -1749,6 +1732,7 @@ function createCard(s, index) {
 const TERMINAL_QUEUE_LIMIT = 768 * 1024;
 const TERMINAL_WRITE_CHUNK = 16 * 1024;
 const terminalAttachRequests = new Map();
+const terminalResizeRequests = new Map();
 
 function terminalViewCurrent(v, generation) {
   return views.get(v.card.dataset.id) === v && v.attachGeneration === generation;
@@ -1760,6 +1744,49 @@ async function writeTerminalBytes(v, bytes, generation) {
     if (!terminalViewCurrent(v, generation)) return;
     v.outputDone = new Promise(resolve => v.term.write(bytes.subarray(offset, offset + TERMINAL_WRITE_CHUNK), resolve));
     await v.outputDone;
+  }
+}
+
+// Apply geometry at its byte boundary, including UTF-8/CSI split writes.
+// Changing xterm dimensions before an older output chunk corrupts TUI cursors.
+async function applyTerminalFrame(term, packet, bytes, write, current = () => true) {
+  const validSize = size => Number.isInteger(size.cols) && size.cols >= 20 && size.cols <= 500
+    && Number.isInteger(size.rows) && size.rows >= 5 && size.rows <= 300;
+  const hasSize = packet.cols !== undefined || packet.rows !== undefined;
+  const changes = packet.resizes || [];
+  let previous = 0;
+  if ((hasSize && !validSize(packet)) || !Array.isArray(changes) || changes.length > 1024)
+    throw Error(tr("Terminal görüntüsü yüklenemedi. Oturumu yeniden seç."));
+  for (const change of changes) {
+    if (!validSize(change) || !Number.isInteger(change.offset) || change.offset < previous || change.offset > bytes.length)
+      throw Error(tr("Terminal görüntüsü yüklenemedi. Oturumu yeniden seç."));
+    previous = change.offset;
+  }
+  const resize = size => {
+    if (term.cols !== size.cols || term.rows !== size.rows) term.resize(size.cols, size.rows);
+  };
+  if (!current()) return;
+  // Normalized screens may span several asynchronous writes. Keep the previous
+  // painted screen until the complete replacement has been parsed (DEC 2026).
+  const atomic = packet.reset === true || packet.screen === true;
+  let synchronized = false;
+  try {
+    if (atomic) {
+      synchronized = true;
+      await write(new Uint8Array([27,91,63,50,48,50,54,104]));
+      if (!current()) return;
+    }
+    if (hasSize) resize(packet);
+    let offset = 0;
+    for (const change of changes) {
+      if (change.offset > offset) await write(bytes.subarray(offset, change.offset));
+      if (!current()) return;
+      resize(change);
+      offset = change.offset;
+    }
+    if (offset < bytes.length && current()) await write(bytes.subarray(offset));
+  } finally {
+    if (synchronized && current()) await write(new Uint8Array([27,91,63,50,48,50,54,108]));
   }
 }
 
@@ -1834,11 +1861,12 @@ async function attach(v, s, screenOnly = false) {
   v.subscription = snapshot.subscription || null;
   v.frame = snapshot.frame;
   v.seq = snapshot.seq || 0;
+  v.normalizedScreen = snapshot.screen === true;
   v.term.reset();
-  if (snapshot.cols && snapshot.rows) v.term.resize(snapshot.cols, snapshot.rows);
   const bytes = decode(snapshot.data || "");
   v.hasOutput = bytes.length > 0;
-  await writeTerminalBytes(v, bytes, generation);
+  await applyTerminalFrame(v.term, snapshot, bytes,
+    part => writeTerminalBytes(v, part, generation), () => terminalViewCurrent(v, generation));
   if (!terminalViewCurrent(v, generation)) return;
   v.host.title = snapshot.truncated ? tr("Son terminal çıktısı gösteriliyor. Tam geçmiş diskte korunuyor.") : "";
   v.ready = true;
@@ -1847,6 +1875,7 @@ async function attach(v, s, screenOnly = false) {
   drainTerminalPackets(v);
   v.overlay.hidden = v.hasOutput || active(s.id);
   fitOne(v);
+  if(v.focusRequested)revealTerminalFocus(v);
 }
 function decode(b64) {
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -1896,27 +1925,32 @@ function terminalPacket(p) {
   }
   if (v.subscription && p.subscription !== v.subscription) return;
   if (v.subscription && p.frame <= v.frame) return;
-  if (p.seq < v.seq || (p.seq === v.seq && !p.reset)) return;
+  if (p.seq < v.seq || (p.seq === v.seq && !p.reset && !p.geometry)) return;
   v.seq = p.seq;
   v.frame = p.frame;
   v.hasOutput = true;
   v.overlay.hidden = true;
   if (p.reset) {
-    v.term.reset();
-    if (p.cols && p.rows) v.term.resize(p.cols,p.rows);
+    // Only the transition from raw output needs a fresh parser. Resetting the
+    // terminal on every screen update paints a blank view between each write.
+    if (!v.normalizedScreen) v.term.reset();
+    v.normalizedScreen = true;
     v.host.title = tr("Son terminal çıktısı gösteriliyor. Tam geçmiş diskte korunuyor.");
   }
   const bytes = decode(p.data || "");
   const generation = v.attachGeneration;
   v.outputBusy = true;
-  writeTerminalBytes(v, bytes, generation).then(() => {
+  applyTerminalFrame(v.term, p, bytes,
+    part => writeTerminalBytes(v, part, generation), () => terminalViewCurrent(v, generation)).then(() => {
     if (terminalViewCurrent(v,generation)) acknowledgeTerminalOutput(v,p);
   }).catch(e => {
     if (terminalViewCurrent(v,generation)) { v.attachFailed=true; v.ready=false; v.replaying=true; error(e); }
   }).finally(() => {
     if (!terminalViewCurrent(v, generation)) return;
     v.outputBusy = false;
+    if(v.focusRequested)revealTerminalFocus(v);
     drainTerminalPackets(v);
+    if (v.fitPending && !v.outputBusy) fitOne(v);
   });
   const text = new TextDecoder()
     .decode(bytes)
@@ -2010,17 +2044,56 @@ function observeTerminal(id, v) {
   const agentCount = active(id) && !session(id)?.login ? 1 + v.childAgents.size : 0;
   v.agentBadge.textContent = countLabel(agentCount, "{count} ajan");
 }
+function revealTerminalFocus(v){
+  if(!v.focusRequested)return;
+  const id=v.card.dataset.id;
+  if(views.get(id)!==v||focusId!==id||mode!=="focus"||!$('#chat-view').hidden||$('#dialog')?.open){v.focusRequested=false;return;}
+  if(!v.ready||v.replaying||v.outputBusy||v.resizeWork)return;
+  const focused=document.activeElement;
+  if(focused?.matches('input,textarea')&&!v.host.contains(focused)){v.focusRequested=false;return;}
+  v.focusRequested=false;
+  v.term.scrollToBottom();v.term.refresh(0,v.term.rows-1);v.term.focus();
+}
 function fitOne(v) {
-  if (v.card.hidden) return;
+  if (v.card.hidden || !v.card.isConnected || !v.host.clientWidth || !v.host.clientHeight) return;
+  if (!v.ready || v.replaying || v.outputBusy) { v.fitPending = true; return; }
+  v.fitPending = false;
   try {
-    v.fit.fit();
-    if (active(v.card.dataset.id) && v.runId)
-      api("terminal", "resize", {
-        id: v.card.dataset.id,
-        runId: v.runId,
-        cols: v.term.cols,
-        rows: v.term.rows,
-      }).catch(() => {});
+    const size = v.fit.proposeDimensions();
+    if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return;
+    const cols = Math.max(20, Math.min(500, Math.floor(size.cols))),
+      rows = Math.max(5, Math.min(300, Math.floor(size.rows)));
+    if (!active(v.card.dataset.id) || !v.runId) {
+      if (v.term.cols !== cols || v.term.rows !== rows) v.term.resize(cols, rows);
+      return;
+    }
+    const target = { runId: v.runId, cols, rows };
+    v.resizeTarget = target;
+    if (v.resizeWork || (v.resizeApplied?.runId === target.runId
+      && v.resizeApplied.cols === cols && v.resizeApplied.rows === rows)) return;
+    const id = v.card.dataset.id;
+    const current = run => views.get(id) === v && v.runId === run && active(id);
+    // Only one native resize is in flight. A newer target replaces a queued
+    // target, so a slow response cannot leave the provider at an older width.
+    v.resizeWork = (async () => {
+      while (v.resizeTarget && current(v.resizeTarget.runId)) {
+        const next = v.resizeTarget;
+        if (v.resizeApplied?.runId === next.runId && v.resizeApplied.cols === next.cols && v.resizeApplied.rows === next.rows) break;
+        const previous = terminalResizeRequests.get(id) || Promise.resolve();
+        const request = previous.catch(() => {}).then(() => current(next.runId)
+          ? api("terminal", "resize", { id, ...next }) : null);
+        terminalResizeRequests.set(id, request);
+        try { await request; }
+        finally { if (terminalResizeRequests.get(id) === request) terminalResizeRequests.delete(id); }
+        if (!current(next.runId)) return;
+        v.resizeApplied = next;
+      }
+    })().finally(() => {
+      v.resizeWork = null;
+      if (v.resizeTarget?.runId !== target.runId && current(v.resizeTarget?.runId)) fitOne(v);
+      if(v.focusRequested)revealTerminalFocus(v);
+    });
+    v.resizeWork.catch(() => {});
   } catch {}
 }
 function fitTerminals() {
@@ -2538,7 +2611,12 @@ function fitMap() {
   remember();
 }
 function focusCard() {
-  if (views.has(focusId)) setMode("focus");
+  if(!session(focusId))return;
+  setMode("focus");
+  const v=views.get(focusId);
+  if(!v)return;
+  v.focusRequested=true;
+  requestAnimationFrame(()=>{if(views.get(v.card.dataset.id)!==v)return;fitOne(v);revealTerminalFocus(v);});
 }
 function centerCard() {
   const c = views.get(focusId)?.card;
@@ -2772,7 +2850,7 @@ $("#fit").onclick = () => {
 };
 $("#focus-card").onclick = focusCard;
 for (const m of ["map", "grid", "focus"])
-  $("#view-" + m).onclick = () => setMode(m);
+  $("#view-" + m).onclick = () => m==="focus"?focusCard():setMode(m);
 function remember() {
   if (projectId) {
     if (focusId) projectFocus[projectId] = focusId;
@@ -2950,6 +3028,19 @@ function paintUpdate(state, panel) {
   updateNotice.hidden = false;
 }
 
+function updateDiagnostic(state) {
+  const kinds=['rate_limited','access_denied','not_published','untrusted','network','timeout','tls','server','storage','no_update'];
+  const kind=kinds.includes(state.errorKind)?state.errorKind:'unknown';
+  const version=typeof state.version==='string'&&/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(state.version)?state.version:'unknown';
+  const operation=['check','download','install'].includes(state.operation)?state.operation:'unknown';
+  const rows=[`Workflow: ${version}`,`Code: WF-UPDATE-${kind.toUpperCase()}`,`Operation: ${operation}`];
+  if(['windows','macos'].includes(state.platform))rows.push('Platform: '+state.platform);
+  if(['x86_64','aarch64'].includes(state.arch))rows.push('Architecture: '+state.arch);
+  if(Number.isInteger(state.httpStatus)&&state.httpStatus>=100&&state.httpStatus<=599)rows.push('HTTP: '+state.httpStatus);
+  if(typeof state.nativeCode==='string'&&/^(?:-?\d{1,10}|0x[0-9a-f]{8})$/i.test(state.nativeCode))rows.push('System code: '+state.nativeCode);
+  if(Number.isFinite(state.retryAt)&&!Number.isNaN(new Date(state.retryAt*1000).getTime()))rows.push('Retry after: '+new Date(state.retryAt*1000).toISOString());
+  return rows.join('\n');
+}
 function renderAbout(state, panel = $("#about-updates")) {
   if (!panel?.isConnected || !$("#dialog").open || panel.getAttribute("aria-busy") === "true") return;
   const snapshot = JSON.stringify(state);
@@ -3005,6 +3096,13 @@ function renderAbout(state, panel = $("#about-updates")) {
     panel.append(el("p", "help", tr("Yeniden başlatma açık oturumları durdurur.")));
   }
   if (state.error) panel.append(el("p", "dialog-error", tr(state.error)));
+  if(state.error){
+    const diagnostic=updateDiagnostic(state),details=el('details','update-error-details');details.open=true;
+    details.append(el('summary','',tr('Hata detayı')),el('pre','',diagnostic),button(tr('Detayları kopyala'),async()=>{
+      await api('clipboard','write',{text:diagnostic});toast(tr('Kopyalandı'));
+    },'quiet'));
+    panel.append(details);
+  }
   if (state.error && Number.isFinite(state.httpStatus)) {
     panel.append(el("p", "help", tr("Sunucu yanıtı: HTTP {status}", { status: state.httpStatus })));
   }
@@ -3318,7 +3416,10 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
   let closed = false;
   let ended = false;
   let since = 0;
+  let normalizedScreen = false;
   const term = new Terminal({
+    cols: 120,
+    rows: 36,
     cursorBlink: true,
     scrollback: 2000,
     theme: workflowTheme.terminalTheme(),
@@ -3331,7 +3432,6 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
   terminalClipboard(term, host, () => !closed && !ended ? runId : null, (data) => {
     if (!/^\x1b\[[?0-9;]*[Rc]$/.test(data)) return call("write", { data });
   });
-  fit.fit();
   const call = (action, args) =>
     api("provider_login", action, { runId, ...args });
   dialog.addEventListener(
@@ -3351,13 +3451,14 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
       if (closed) return;
       since = result.seq;
       if (result.reset) {
-        term.reset();
-        if (result.cols && result.rows) term.resize(result.cols,result.rows);
+        if (!normalizedScreen) term.reset();
+        normalizedScreen = true;
       }
       const data=result.data?decode(result.data):new Uint8Array();
-      for(let offset=0;offset<data.length && !closed;offset+=16*1024) {
-        await new Promise(resolve=>term.write(data.subarray(offset,offset+16*1024),resolve));
-      }
+      await applyTerminalFrame(term, result, data, async bytes => {
+        for (let offset=0; offset<bytes.length && !closed; offset+=16*1024)
+          await new Promise(resolve => term.write(bytes.subarray(offset,offset+16*1024),resolve));
+      }, () => !closed);
       if (closed) return;
       if (result.exited) {
         ended = true;
@@ -3388,7 +3489,9 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
       await call("close");
       return;
     }
-    await call("resize", { cols: term.cols, rows: term.rows });
+    const size = fit.proposeDimensions();
+    if (size) await call("resize", { cols: Math.max(20, Math.min(500, Math.floor(size.cols))),
+      rows: Math.max(5, Math.min(300, Math.floor(size.rows))) });
     if (closed) return;
     status.textContent = tr("Sağlayıcının giriş adımlarını takip et.");
     term.focus();

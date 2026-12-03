@@ -37,7 +37,8 @@ function request(method,params={}) {
   assert(init.result.capabilities.tools);
   child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"})+"\n");
   const catalog=(await request("tools/list")).result.tools.map(t=>t.name);
-  for(const name of ["jira_read_issue","jira_search","confluence_read_page","bitbucket_list_repositories","bitbucket_read_pull_request","teams_send_message"]) assert(catalog.includes(name),"Workflow tool missing from discovery");
+  for(const name of ["jira_read_issue","jira_search","confluence_read_page","bitbucket_list_repositories","bitbucket_read_pull_request","teams_send_message","sonarqube_list_projects","sonarqube_read_issues","sonarqube_quality_gate","fortify_list_versions","fortify_read_issues","fortify_read_issue","database_list_connections","database_schema","database_read","database_sql"]) assert(catalog.includes(name),"Workflow tool missing from discovery");
+  if(process.env.WORKFLOW_TEST_MCP_CATALOG_ONLY==="1")return;
   // Backend registration happens just after spawn. Retry only a read-only probe during startup.
   let result;
   for(let i=0;i<40;i++) {

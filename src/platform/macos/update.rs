@@ -11,7 +11,7 @@ fn archive_path(name: &str) -> Result<PathBuf> {
     }
     for part in name.split('/') {
         let lower = part.to_ascii_lowercase();
-        if lower.starts_with(".env") || [".git",".codex",".claude",".copilot","accounts","profiles","sessions","transcripts","leases","ui-profile","browser-profiles","teams-profile","cookies","login data","local state","auth.json","auth-status.json","workspace.json","ready.json"].contains(&lower.as_str())
+        if lower.starts_with(".env") || [".git",".codex",".claude",".copilot","accounts","profiles","sessions","transcripts","leases","ui-profile","browser-profiles","teams-profile","cookies","login data","local state","auth.json","auth-status.json","workspace.json","workspace-store","ready.json"].contains(&lower.as_str())
             || lower.trim_start_matches('.').starts_with("credentials") && lower.ends_with(".json")
             || ["pem","key","pfx","p12","log","jsonl","db","db-wal","db-shm"].contains(&lower.rsplit('.').next().unwrap_or(""))
             || lower.rsplit('.').next().unwrap_or("").starts_with("sqlite") {

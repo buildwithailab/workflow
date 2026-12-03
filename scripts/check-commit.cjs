@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), cp = require("node:child_process");
 const { createHash } = require("node:crypto");
 
-const blockedDirectories = /^(?:target|dist|node_modules|test-results|test-input|test-output|test-data|playwright-report|blob-report|coverage|__pycache__|accounts|profiles|sessions|transcripts|leases|secrets|\.secrets|ui-profile|browser-profiles|.+-profile|test-.+-home|\.aws|\.azure|\.kube|\.ssh|\.codex|\.claude|\.copilot|\.workflow|\.agentloom|local\.workflow\.desktop|local\.agentloom\.desktop)$/i;
+const blockedDirectories = /^(?:target|dist|node_modules|test-results|test-input|test-output|test-data|playwright-report|blob-report|coverage|__pycache__|accounts|profiles|sessions|transcripts|workspace-store|leases|secrets|\.secrets|ui-profile|browser-profiles|.+-profile|test-.+-home|\.aws|\.azure|\.kube|\.ssh|\.codex|\.claude|\.copilot|\.workflow|\.agentloom|local\.workflow\.desktop|local\.agentloom\.desktop)$/i;
 const blockedNames = /^(?:\.env.*|.*\.env|\.npmrc|\.netrc|(?:\.)?credentials(?:\..*)?\.json|auth(?:-status)?\.json|secrets(?:\..*)?\.json|workspace\.json|ready\.json|id_rsa.*|id_ed25519.*|Cookies|Login Data|Local State|Web Data|History)$/i;
 const blockedExtensions = /\.(?:exe|dll|pdb|obj|lib|zip|7z|rar|tar|gz|log|ansi|pem|key|pfx|p12|der|keystore|jks|kdbx|db(?:-wal|-shm)?|sqlite[^/]*|dmp|har|pyc)$/i;
 const assetPath = /^(?:icons\/[^/]+\.(?:png|ico)|docs\/images\/[^/]+\.(?:png|jpe?g|gif|webp))$/i;

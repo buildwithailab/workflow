@@ -625,6 +625,7 @@ fn interaction(core: &Core, session: &Value, args: &Value) -> Value {
         "conversationId":session["conversationId"],"ticket":terminal.ticket,
         "mismatch":terminal.mismatch,"liveApprovalMode":terminal.approval_mode,
         "terminalPrompt":terminal.prompt,"terminalOutput":terminal.output,"terminalRunId":terminal.run_id,
+        "terminalControl":terminal.control,
     })
 }
 
@@ -691,6 +692,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
         "interaction" => Ok(interaction(core, &session, args)),
         "send" => terminal::send_chat(core, args),
         "answer_prompt" => terminal::answer_chat_prompt(core, args),
+        "prompt_key" => terminal::chat_prompt_key(core,args),
         "image_reference" => file_reference(&session, string(args, "path")?, true),
         "file_reference" => file_reference(&session, string(args, "path")?, false),
         #[cfg(any(windows, target_os = "macos"))]

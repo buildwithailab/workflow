@@ -67,7 +67,7 @@ pub(crate) fn sensitive_name(path: &Path) -> bool {
                 | "cookies"
                 | "login data"
                 | "local state"
-                | "workspace.json"
+                | "workspace.json" | "workspace-store"
         )
         || (name.contains(".php") && (name.contains("conn") || name.contains("config")))
         || name.contains(".php_")

@@ -11,7 +11,7 @@ const fixture=path.join(root,"target/test-tools/provider-fixture"),providers=["c
 for(const folder of [data,project,...["tmp","github","usage",...providers].map(n=>path.join(temporary,n))])fs.mkdirSync(folder,{mode:0o700});
 fs.mkdirSync(path.join(data,"updates"));fs.writeFileSync(path.join(data,"updates/state.json"),JSON.stringify({automatic:false}));
 fs.writeFileSync(path.join(project,"sample.txt"),"Generated project\n");
-const environment={PATH:"/usr/bin:/bin:/usr/sbin:/sbin",SHELL:"/bin/sh",LANG:"en_US.UTF-8",LC_ALL:"en_US.UTF-8",
+const environment={PATH:path.dirname(process.execPath)+path.delimiter+"/usr/bin:/bin:/usr/sbin:/sbin",SHELL:"/bin/sh",LANG:"en_US.UTF-8",LC_ALL:"en_US.UTF-8",
   // Security.framework needs the real macOS HOME to resolve the default vault.
   // Every provider configuration, usage source and app data path stays isolated.
   HOME:os.homedir(),TMPDIR:path.join(temporary,"tmp")+path.sep,GH_CONFIG_DIR:path.join(temporary,"github"),
@@ -76,6 +76,9 @@ class Locator {
   constructor(expression="[document]",label="document"){this.expression=expression;this.label=label;}
   find(selector,condition="true",label=selector){return new Locator(`(${this.expression}).flatMap(root=>Array.from(root.querySelectorAll(${JSON.stringify(selector)}))).filter(element=>${condition})`,label);}
   locator(selector){return this.find(selector);}
+  filter({hasText}){assert.equal(typeof hasText,"string");return new Locator(`(${this.expression}).filter(element=>element.textContent.includes(${JSON.stringify(hasText)}))`,this.label);}
+  async isVisible(){return evaluate(`(${this.expression}).some(element=>!!element.getClientRects().length)`);}
+  async isHidden(){return !(await this.isVisible());}
   getByRole(role,{name,exact}={}){assert.equal(role,"button");assert.equal(exact,true);return this.find("button",`element.textContent.trim()===${JSON.stringify(name)}`,name);}
   getByLabel(name){return this.find("input",`element.getAttribute('aria-label')===${JSON.stringify(name)}`,name);}
   getByText(text,{exact}={}){assert.equal(exact,true);return this.find("*",`element.textContent.trim()===${JSON.stringify(text)}`,text);}
@@ -101,34 +104,36 @@ async function main(){
   await copilotPreferenceDiagnostic();
 }
 async function connectionsKeyboard(){
-  await start();stage="inline connections native keyboard";
+  await start();stage="six inline connections native keyboard";
   const enter=async()=>{for(const type of ["keyDown","keyUp"])await request("input",{method:"Input.dispatchKeyEvent",args:{type,key:"Enter"}});};
-  await evaluate(`(()=>{const main=document.querySelector('#teams');window.__rowKeyboard={original:main.onclick,width:document.documentElement.style.getPropertyValue('--sidebar'),minimum:document.querySelector('#layout').style.getPropertyValue('--sidebar-min'),calls:0,trusted:null};document.querySelector('#layout').style.setProperty('--sidebar-min','132px');main.onclick=event=>{window.__rowKeyboard.calls++;window.__rowKeyboard.trusted=event.isTrusted};return true})()`);
+  await evaluate(`(()=>{const main=document.querySelector('#teams');window.__rowKeyboard={original:main.onclick,paint:paintTeams,width:document.documentElement.style.getPropertyValue('--sidebar'),minimum:document.querySelector('#layout').style.getPropertyValue('--sidebar-min'),calls:0,trusted:null};paintTeams=()=>{};document.querySelector('#layout').style.setProperty('--sidebar-min','132px');main.onclick=event=>{__rowKeyboard.calls++;__rowKeyboard.trusted=event.isTrusted};return true})()`);
   try{
-    for(const width of [132,180,250,320]){
-      stage="inline connections keyboard at "+width;
-      await evaluate(`(()=>{document.documentElement.style.setProperty('--sidebar','${width}px');return true})()`);
-      const labels=await evaluate("Array.from(document.querySelectorAll('#teams,#sidebar-tools button')).map(n=>({label:n.getAttribute('aria-label'),visible:!!n.getClientRects().length}))");
-      assert.equal(labels.length,4);assert(labels.every(item=>item.visible&&item.label));
-      await request("restore");
-      const before=await evaluate("window.__rowKeyboard.calls");
-      await evaluate("(()=>{document.querySelector('#teams').focus();return true})()");assert.equal(await evaluate("document.activeElement.id"),"teams");
-      await enter();assert.equal(await evaluate("window.__rowKeyboard.calls"),before+1);assert.equal(await evaluate("window.__rowKeyboard.trusted"),true);
-      for(const kind of ["jira","confluence","bitbucket"]){
-        const selector=`#sidebar-tools [data-service="${kind}"]`;
-        assert.equal(await evaluate(`document.querySelector(${JSON.stringify(selector)}).closest('.teams-control')===null`),true);
+    for(const theme of ["dark","light"])for(const width of [132,180,250,280,320])for(const connected of [false,true]){
+      stage=theme+" six connections at "+width;
+      const layout=await evaluate(`(()=>{workflowTheme.setPreference(${JSON.stringify(theme)});document.documentElement.style.setProperty('--sidebar','${width}px');__rowKeyboard.paint({state:${connected?"'connected'":"'disconnected'"}});layoutSidebarTools();const group=document.querySelector('.sidebar-connections'),bounds=group.getBoundingClientRect(),items=[...document.querySelectorAll('#sidebar-tools [data-service]')],inline=items.filter(e=>!e.hidden),more=document.querySelector('#sidebar-tools-more'),controls=[document.querySelector('#teams'),...inline,...(more.hidden?[]:[more])],rects=controls.map(e=>e.getBoundingClientRect());return {count:items.length,inline:inline.length,overflow:items.filter(e=>e.hidden).length,more:!more.hidden,pencil:!!document.querySelector('#teams-edit'),scroll:group.scrollWidth>group.clientWidth,height:bounds.height,visible:controls.every(e=>!!e.getClientRects().length&&!!e.getAttribute('aria-label')),separate:rects.every((r,i)=>i===0||r.left>=rects[i-1].right-1),inside:rects.every(r=>r.left>=bounds.left-.5&&r.right<=bounds.right+.5&&Math.abs((r.top+r.bottom-bounds.top-bounds.bottom)/2)<2),targetable:controls.every((e,i)=>{const r=rects[i],hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return e===hit||e.contains(hit)})}})()`);
+      assert.equal(layout.count,6);assert.equal(layout.pencil,false);assert(!layout.scroll&&layout.height<=48&&layout.visible&&layout.separate&&layout.inside&&layout.targetable,"inline actions never overlap or escape their row");
+      assert.equal(layout.inline+layout.overflow,6);assert.equal(layout.more,layout.overflow>0);if(width>=250)assert.equal(layout.inline,6,"all six tools fit the normal sidebar");
+    }
+    await request("restore");
+    for(const width of [132,180,250,280,320]){
+      stage="native six-service keyboard at "+width;
+      await evaluate(`(()=>{document.documentElement.style.setProperty('--sidebar','${width}px');__rowKeyboard.paint({state:'disconnected'});layoutSidebarTools();document.querySelector('#teams').focus();return true})()`);
+      const before=await evaluate("__rowKeyboard.calls");await enter();assert.equal(await evaluate("__rowKeyboard.calls"),before+1);assert.equal(await evaluate("__rowKeyboard.trusted"),true);
+      for(const kind of ["jira","confluence","bitbucket","sonarqube","fortify","database"]){
+        const inline=`#sidebar-tools [data-service="${kind}"]`;
+        const hidden=await evaluate(`document.querySelector(${JSON.stringify(inline)}).hidden`);let selector=inline;
+        if(hidden){await evaluate("(()=>{document.querySelector('#sidebar-tools-more').focus();return true})()");await enter();await until(()=>evaluate("document.querySelector('#sidebar-tools-overflow').matches(':popover-open')"),"keyboard opens overflow");selector=`#sidebar-tools [data-tool-service="${kind}"]`;}
         await evaluate(`(()=>{document.querySelector(${JSON.stringify(selector)}).focus();return true})()`);
-        assert.equal(await evaluate(`document.activeElement===document.querySelector(${JSON.stringify(selector)})`),true);
-        await enter();await until(()=>evaluate(`document.querySelectorAll('.atlassian-connection').length===1&&!!document.querySelector('.atlassian-connection[data-kind="${kind}"]')`),"native Enter opens the exact inline service form");
-        assert.equal(await evaluate("window.__rowKeyboard.calls"),before+1,"service activation never invokes the separate Teams action");
+        assert.equal(await evaluate(`document.activeElement===document.querySelector(${JSON.stringify(selector)})`),true);await enter();
+        const form=`document.querySelectorAll('.atlassian-connection').length===1&&!!document.querySelector('.atlassian-connection[data-kind="${kind}"]')`;
+        await until(()=>evaluate(form),"native Enter opens exact selected connection form");assert.equal(await evaluate("__rowKeyboard.calls"),before+1,"service activation never invokes Teams");
         await new Locator().locator("#dialog-footer button").click();
       }
     }
     assert.deepEqual((await api("app","state")).active,[]);
-    console.log("PASS Mac inline Teams and three service keyboard controls at 132/180/250/320: accessible focus, trusted native Enter, exact forms and no bubbling; Teams action is a local callback fixture, no real sign-in");
+    console.log("PASS Mac six tools at 132/180/250/280/320, dark/light, connected/disconnected, no pencil/overlap, overflow access and trusted native Enter opens exact forms without invoking Teams; no real sign-in");
   }finally{
-    await evaluate("(()=>{const state=window.__rowKeyboard;if(state){document.querySelector('#teams').onclick=state.original;if(state.width)document.documentElement.style.setProperty('--sidebar',state.width);else document.documentElement.style.removeProperty('--sidebar');if(state.minimum)document.querySelector('#layout').style.setProperty('--sidebar-min',state.minimum);else document.querySelector('#layout').style.removeProperty('--sidebar-min');delete window.__rowKeyboard}return true})()").catch(()=>{});
-    await stop();
+    await evaluate("(()=>{const s=window.__rowKeyboard;if(s){paintTeams=s.paint;document.querySelector('#teams').onclick=s.original;if(s.width)document.documentElement.style.setProperty('--sidebar',s.width);else document.documentElement.style.removeProperty('--sidebar');if(s.minimum)document.querySelector('#layout').style.setProperty('--sidebar-min',s.minimum);else document.querySelector('#layout').style.removeProperty('--sidebar-min');delete window.__rowKeyboard;}return true})()").catch(()=>{});await stop();
   }
 }
 async function copilotPreferenceDiagnostic(){

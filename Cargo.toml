@@ -1,6 +1,6 @@
 [package]
 name = "workflow"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 description = "Local agent workbench"
 license = "MIT"
@@ -21,6 +21,7 @@ portable-pty = "0.9"
 vt100 = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 ignore = "0.4"
@@ -29,7 +30,14 @@ similar = "2"
 sha2 = "0.10"
 base64 = "0.22"
 png = "0.18"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "net", "rt"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tokio-postgres = "0.7"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+tiberius = { version = "0.12.3", default-features = false, features = ["rustls", "tds73", "sql-browser-tokio"] }
+connection-string = "0.2"
+futures-util = "0.3"
 tungstenite = "0.30"
 url = "2"
 anyhow = "1"
@@ -39,6 +47,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.12.3", default-features = false, features = ["winauth"] }
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 

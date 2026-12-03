@@ -3,19 +3,19 @@ const fs=require("node:fs"),path=require("node:path"),vm=require("node:vm");
 const source=fs.readFileSync(path.join(__dirname,"../ui/sidebar-tools.js"),"utf8");
 function fixture(extra={}) {
   const context=vm.createContext({uiLanguage:"en",uiLocale:"en-US",usageLabel:value=>value,tr:value=>value,
-    defaultAccount:"default",focusId:"selected",session:()=>null,isConnected:a=>a.usage?.connection==="connected",
+    defaultAccount:"default",focusId:"selected",providers:[],usageKey:(p,a)=>p+":"+a,session:()=>null,isConnected:a=>a.usage?.connection==="connected",
     $:()=>null,...extra});
   vm.runInContext(source,context);return context;
 }
 
-test("compact quotas follow the focused account and never combine different accounts",()=>{
+test("compact quotas keep a stable connected account across session changes",()=>{
   for(const id of ["codex","claude","copilot"]) {
     const primary={id:"default",usage:{connection:"connected"}},other={id:"other",usage:{connection:"connected"}};
     const provider={id,installed:true,accounts:[primary,other]};
     const context=fixture({provider,session:()=>({provider:id,accountId:"other"})});
-    assert.equal(vm.runInContext("sidebarQuotaAccount(provider)",context),other);
+    assert.equal(vm.runInContext("sidebarQuotaAccount(provider)",context),primary);
     provider.accounts=[primary];
-    assert.equal(vm.runInContext("sidebarQuotaAccount(provider)",context),null,"a removed focused account cannot silently fall back to someone else's quota");
+    assert.equal(vm.runInContext("sidebarQuotaAccount(provider)",context),primary);
     provider.accounts=[primary,other];
     context.session=()=>({provider:"different",accountId:"other"});
     assert.equal(vm.runInContext("sidebarQuotaAccount(provider)",context),primary);
@@ -43,15 +43,16 @@ test("only measured quota percentages become bars; unavailable data remains unkn
   assert.equal(vm.runInContext("sidebarQuotaWindow(window).left",context),null);
 });
 
-test("toolbar quota selects only the current session and exact account for all three providers",()=>{
+test("toolbar exposes connected providers without a session and selects the explicitly opened account",()=>{
   for(const id of ["codex","claude","copilot"]) {
-    const account={id:"managed"},provider={id,installed:true,accounts:[{id:"default"},account]};
+    const account={id:"managed",usage:{connection:"connected"}},provider={id,installed:true,accounts:[{id:"default"},account]};
     let selected={id:"generated-session",provider:id,accountId:"managed"};
-    const context=fixture({providerInfo:value=>value===id?provider:null,session:()=>selected});
+    const context=fixture({providers:[provider],session:()=>selected});
+    vm.runInContext(`toolbarQuotaKey='${id}:managed'`,context);
     assert.equal(vm.runInContext("toolbarQuotaSelection().account",context),account);
-    selected.login=true;assert.equal(vm.runInContext("toolbarQuotaSelection()",context),null);
-    selected.login=false;selected.accountId="removed";assert.equal(vm.runInContext("toolbarQuotaSelection()",context),null);
-    selected=null;assert.equal(vm.runInContext("toolbarQuotaSelection()",context),null);
+    selected.login=true;assert.equal(vm.runInContext("toolbarQuotaSelection().account",context),account);
+    selected=null;assert.equal(vm.runInContext("toolbarQuotaSelection().account",context),account);
+    account.usage.connection="signed-out";assert.equal(vm.runInContext("toolbarQuotaSelection()",context),null);
   }
 });
 
@@ -66,17 +67,17 @@ test("toolbar summary preserves primary measured window order without averaging 
   assert.equal(summary({state:"ready",windows:[{unlimited:true},{}]}).text,"—");
 });
 
-test("closed provider view refreshes only the selected account, including with the sidebar hidden",async()=>{
+test("closed provider view refreshes all installed known accounts independently of the selected session",async()=>{
   const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
   const method=app.slice(app.indexOf("async function refreshProviderUsageAll()"),app.indexOf("async function scanProviders()"));
-  const providers=["codex","claude","copilot"].map(id=>({id,accounts:[{id:"default"},{id:"managed"}]}));
+  const providers=["codex","claude","copilot"].map(id=>({id,installed:true,accounts:[{id:"default"},{id:"managed",verified:true}]}));
   for(const provider of providers) {
     const calls=[],selected={provider,account:provider.accounts[1]};let hidden=true;
-    const context=vm.createContext({providers,toolbarQuotaSelection:()=>selected,$:()=>({hidden}),refreshProviderUsage:(p,a)=>{calls.push([p,a]);}});
+    const context=vm.createContext({providers,defaultAccount:'default',isConnected:()=>false,$:()=>({hidden}),refreshProviderUsage:(p,a)=>{calls.push([p,a]);}});
     vm.runInContext(method,context);await vm.runInContext("refreshProviderUsageAll()",context);
-    assert.deepEqual(calls,[[provider.id,"managed"]]);
+    assert.equal(calls.length,6);
     calls.length=0;hidden=false;await vm.runInContext("refreshProviderUsageAll()",context);assert.equal(calls.length,6);
-    calls.length=0;hidden=true;context.toolbarQuotaSelection=()=>null;await vm.runInContext("refreshProviderUsageAll()",context);assert.equal(calls.length,0);
+    calls.length=0;hidden=true;context.session=()=>null;await vm.runInContext("refreshProviderUsageAll()",context);assert.equal(calls.length,6);
   }
 });
 
@@ -88,13 +89,14 @@ test("native popover focus restoration cannot recursively reopen or show the quo
     hidePopover(){hidden++;vm.runInContext("openToolbarQuota()",context);open=false;}};
   context=fixture({clearTimeout(){},innerWidth:1000,innerHeight:800,
     $:key=>key==="#toolbar-quota"?{hidden:false}:key==="#toolbar-quota-toggle"?anchor:panel});
+  context.anchor=anchor;vm.runInContext("toolbarQuotaKey='sample';toolbarQuotaButtons.set('sample',anchor)",context);
   vm.runInContext("openToolbarQuota(true)",context);assert.equal(open,true);assert.equal(attributes['aria-expanded'],"true");
   vm.runInContext("closeToolbarQuota()",context);assert.equal(open,false);assert.equal(hidden,1);assert.equal(shown,1);assert.equal(attributes['aria-expanded'],"false");
 });
 
 test("a late connection-status read cannot restore the state from before logout",async()=>{
   const pending=[];
-  const context=fixture({api:()=>new Promise(resolve=>pending.push(resolve))});
+  const context=fixture({api:domain=>domain==="database"?Promise.resolve({configured:false,items:[]}):new Promise(resolve=>pending.push(resolve))});
   const older=vm.runInContext("refreshSidebarTools()",context),newer=vm.runInContext("refreshSidebarTools()",context);
   const removed={jira:{configured:false},confluence:{configured:false},bitbucket:{configured:false}};
   pending[1](removed);await newer;
@@ -102,7 +104,7 @@ test("a late connection-status read cannot restore the state from before logout"
   assert.equal(vm.runInContext("sidebarConnections.jira.configured",context),false);
 });
 
-test("a delayed quota from another session cannot overwrite the selected session's quota",async()=>{
+test("account quota requests survive session switches and do not refetch or discard measured results",async()=>{
   const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
   const refresh=app.slice(app.indexOf("async function refreshProviderUsage(id"),app.indexOf("async function refreshProviderUsageAll()"));
   for(const id of ["codex","claude","copilot"]) {
@@ -113,12 +115,11 @@ test("a delayed quota from another session cannot overwrite the selected session
       providerInfo:()=>provider,providerAccount:()=>account,renderProviderCards(){},
       scheduleUsage:fn=>Promise.resolve().then(fn),api:(_channel,_action,args)=>new Promise(resolve=>calls.push({args,resolve})),$:()=>({hidden:true})});
     vm.runInContext(refresh,context);const first=vm.runInContext(`refreshProviderUsage('${id}')`,context);
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(calls[0].args.sessionId,"first");
-    selected={id:"second",provider:id};assert.equal(vm.runInContext(`providerUsageValue('${id}',providerAccount())`,context),null);
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(calls[0].args.sessionId,undefined);
+    selected={id:"second",provider:id};assert.equal(vm.runInContext(`providerUsageValue('${id}',providerAccount()).windows[0].remainingPercent`,context),10);
     calls[0].resolve({state:"ready",windows:[{remainingPercent:40}]});await first;
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(account.usage.windows[0].remainingPercent,10,"late previous-session result is discarded");
-    assert.equal(calls[1].args.sessionId,"second");calls[1].resolve({state:"ready",windows:[{remainingPercent:80}]});
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(account.usageScope,"second");assert.equal(account.usage.windows[0].remainingPercent,80);
+    await new Promise(resolve=>setImmediate(resolve));assert.equal(account.usage.windows[0].remainingPercent,40);
+    assert.equal(calls.length,1,'a session switch never starts a replacement quota request');
   }
 });
 
@@ -130,6 +131,12 @@ test("a failed status request shows unknown connection state without claiming lo
     assert.equal(vm.runInContext("sidebarConnections[kind].unavailable",context),true);
     assert.equal(vm.runInContext("sidebarConnections[kind].configured",context),undefined);
   }
+});
+test("Database status failure does not erase working service connections",async()=>{
+  const context=fixture({api:async domain=>{if(domain==="database")throw Error("generated failure");return {jira:{configured:true}};}});
+  await vm.runInContext("refreshSidebarTools()",context);
+  assert.equal(vm.runInContext("sidebarConnections.jira.configured",context),true);
+  assert.equal(vm.runInContext("sidebarConnections.database.unavailable",context),true);
 });
 
 test("collapsed quota requests do not block provider scanning or application initialization",async()=>{

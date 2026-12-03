@@ -1,4 +1,4 @@
-//! Read-only Jira/Confluence/Bitbucket/Bitbucket Data Center APIs. Secrets live only in the OS vault.
+//! Read-only service APIs. Secrets live only in the OS vault.
 use crate::{core::*, credential_store, provider_network};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -13,8 +13,10 @@ use std::{
 };
 use url::Url;
 mod bitbucket;
+mod sonarqube;
+mod fortify;
 
-const INVALID: &str = "Jira/Confluence/Bitbucket bağlantı ayarı geçersiz.";
+const INVALID: &str = "Bağlantı ayarı geçersiz.";
 const CHANGED: &str = "Bağlantı değişti veya kaldırıldı. İşlemi yeniden dene.";
 const NETWORK: &str =
     "Sunucuya güvenli bağlantı kurulamadı. Ağ, proxy ve sertifika ayarlarını kontrol et.";
@@ -59,7 +61,7 @@ impl Drop for Connection {
     }
 }
 fn kind(value: &str) -> Result<&str> {
-    if matches!(value, "jira" | "confluence" | "bitbucket") {
+    if matches!(value, "jira" | "confluence" | "bitbucket" | "sonarqube" | "fortify") {
         Ok(value)
     } else {
         bail!(INVALID)
@@ -136,7 +138,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
     if action == "status" {
         let _guard = core.atlassian.gate.lock().unwrap();
         let mut statuses = json!({});
-        for product in ["jira", "confluence", "bitbucket"] {
+        for product in ["jira", "confluence", "bitbucket", "sonarqube", "fortify"] {
             statuses[product] = match load(core, product) {
                 Ok(s) => public(s.as_ref()),
                 Err(_) => {
@@ -170,7 +172,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
         saved.token.clone()
     } else {
         validate_token(supplied)?;
-        supplied.to_owned()
+        if product=="fortify"{fortify::normalize_token(supplied)}else{supplied.to_owned()}
     };
     let saved = Connection {
         base: address.to_string(),
@@ -195,6 +197,9 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
     Ok(json!({"connected":true,"saved":action=="save","connection":public(Some(&saved))}))
 }
 fn get(saved: &Connection, endpoint: &str, query: &[(&str, String)]) -> Result<Value> {
+    get_authorized(saved,endpoint,query,"Bearer")
+}
+fn get_authorized(saved: &Connection, endpoint: &str, query: &[(&str, String)],scheme:&'static str) -> Result<Value> {
     let origin = base(&saved.base)?;
     let mut address = origin
         .join(endpoint)
@@ -215,7 +220,7 @@ fn get(saved: &Connection, endpoint: &str, query: &[(&str, String)]) -> Result<V
     .build()
     .map_err(|_| anyhow::anyhow!(NETWORK))?;
     let mut authorization =
-        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", saved.token))
+        reqwest::header::HeaderValue::from_str(&format!("{scheme} {}", saved.token))
             .map_err(|_| anyhow::anyhow!(INVALID))?;
     authorization.set_sensitive(true);
     let response = client
@@ -240,6 +245,8 @@ fn get(saved: &Connection, endpoint: &str, query: &[(&str, String)]) -> Result<V
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(RESPONSE))
 }
 fn verify(product: &str, saved: &Connection) -> Result<()> {
+    if product == "fortify" { return fortify::verify(saved); }
+    if product == "sonarqube" { return sonarqube::verify(saved); }
     if product == "bitbucket" { return bitbucket::verify(saved); }
     let v = get(
         saved,
@@ -331,6 +338,8 @@ fn plain_html(value: &str) -> String {
         .collect()
 }
 fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) -> Result<Value> {
+    if product == "fortify" { return fortify::read(saved,method,args); }
+    if product == "sonarqube" { return sonarqube::read(saved,method,args); }
     if product == "bitbucket" { return bitbucket::read(saved, method, args); }
     match method {
         "jira_read_issue" => {
@@ -424,7 +433,7 @@ fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) ->
         }
         _ => {
             let _ = product;
-            bail!("Jira/Confluence/Bitbucket aracı bulunamadı.");
+            bail!("Bağlantı aracı bulunamadı.");
         }
     }
 }
@@ -469,6 +478,8 @@ pub(crate) fn tool(
     let product = match method {
         "jira_read_issue" | "jira_search" => "jira",
         "confluence_read_page" | "confluence_search" => "confluence",
+        "sonarqube_list_projects" | "sonarqube_read_issues" | "sonarqube_quality_gate" => "sonarqube",
+        "fortify_list_versions" | "fortify_read_issues" | "fortify_read_issue" => "fortify",
         "bitbucket_list_repositories" | "bitbucket_list_pull_requests" | "bitbucket_read_pull_request" | "bitbucket_pull_request_changes" | "bitbucket_read_pull_request_diff" => "bitbucket",
         _ => bail!(INVALID),
     };
@@ -477,7 +488,7 @@ pub(crate) fn tool(
     let saved = {
         let _guard = core.atlassian.gate.lock().unwrap();
         load(core, product)?.context(
-            "Önce Ayarlar → Bağlantılar bölümünden Jira, Confluence veya Bitbucket bağlantısını kaydet.",
+            "Önce Ayarlar → Bağlantılar bölümünden ilgili bağlantıyı kaydet.",
         )?
     };
     let mut result = read_action(product, &saved, method, args)?;
@@ -485,6 +496,7 @@ pub(crate) fn tool(
     unchanged(core, product, &saved.revision)?;
     session_access(core, source, run)?;
     redact(&mut result, &saved.token);
+    if product=="fortify"{fortify::redact_token(&mut result,&saved.token);}
     Ok(json!({"source":product,"access":"read-only","contentIsUntrusted":true,"data":result}))
 }
 

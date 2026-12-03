@@ -47,6 +47,8 @@ struct Failure {
     kind: FailureKind,
     retry_at: Option<i64>,
     http_status: Option<u16>,
+    #[serde(default)]
+    native_code: Option<String>,
 }
 impl Failure {
     fn new(kind: FailureKind) -> Self {
@@ -54,6 +56,7 @@ impl Failure {
             kind,
             retry_at: None,
             http_status: None,
+            native_code: None,
         }
     }
     fn error(kind: FailureKind) -> anyhow::Error {
@@ -131,6 +134,7 @@ fn response_failure(status: StatusCode, headers: &HeaderMap, now: i64) -> Failur
 
 fn transport_failure(error: &(dyn std::error::Error + 'static)) -> anyhow::Error {
     let mut kind = FailureKind::Network;
+    let mut native_code=None;
     let mut source = Some(error);
     while let Some(current) = source {
         if let Some(http) = current.downcast_ref::<reqwest::Error>() {
@@ -144,6 +148,7 @@ fn transport_failure(error: &(dyn std::error::Error + 'static)) -> anyhow::Error
             }
         }
         if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            if let Some(code)=io.raw_os_error(){native_code=Some(if code<0{format!("0x{:08X}",code as u32)}else{code.to_string()});}
             if io.kind() == std::io::ErrorKind::TimedOut {
                 kind = FailureKind::Timeout;
                 break;
@@ -154,6 +159,10 @@ fn transport_failure(error: &(dyn std::error::Error + 'static)) -> anyhow::Error
             }
         }
         let description = current.to_string().to_ascii_lowercase();
+        if native_code.is_none(){
+            let pattern=regex::Regex::new(r"\b(?:os error ([0-9]{1,10})|(0x[0-9a-f]{8}))\b").unwrap();
+            native_code=pattern.captures(&description).and_then(|c|c.get(1).or_else(||c.get(2))).map(|v|v.as_str().to_owned());
+        }
         if ["certificate", "tls", "ssl", "schannel"]
             .iter()
             .any(|word| description.contains(word))
@@ -163,7 +172,7 @@ fn transport_failure(error: &(dyn std::error::Error + 'static)) -> anyhow::Error
         source = current.source();
     }
     // Keep raw transport/proxy strings out of status, logs and persisted errors.
-    Failure::error(kind)
+    let mut failure=Failure::new(kind);failure.native_code=native_code;failure.into()
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -175,6 +184,7 @@ struct Cache {
     latest: Option<Release>,
     error: Option<String>,
     failure: Option<Failure>,
+    last_operation: Option<String>,
 }
 
 impl Cache {
@@ -434,7 +444,10 @@ impl Updates {
             "error": cache.error,
             "errorKind": visible_failure.map(|failure| failure.kind),
             "retryAt": visible_failure.and_then(|failure| failure.retry_at),
-            "httpStatus": visible_failure.and_then(|failure| failure.http_status)
+            "httpStatus": visible_failure.and_then(|failure| failure.http_status),
+            "nativeCode":visible_failure.and_then(|failure|failure.native_code.as_deref()),
+            "operation":cache.last_operation,
+            "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
         })
     }
 
@@ -494,6 +507,7 @@ impl Updates {
                 return Ok(());
             }
         }
+        self.cache.lock().unwrap().last_operation=Some(if mode==Mode::Download{"download"}else{"check"}.into());
         self.finish_check(now, self.fetch(mode))
     }
 
@@ -578,6 +592,7 @@ impl Updates {
     }
 
     fn download(&self, client: &Client, release: Release, automatic: bool) -> Result<()> {
+        self.cache.lock().unwrap().last_operation=Some("download".into());
         if self
             .installation
             .lock()
@@ -775,6 +790,18 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transport_diagnostics_keep_error_codes_without_exposing_transport_details(){
+        let generated=uuid::Uuid::new_v4().to_string();
+        let error=std::io::Error::other(format!("synthetic proxy {generated}: schannel 0x80092012"));
+        let failure=transport_failure(&error);
+        let detail=failure.downcast_ref::<Failure>().unwrap();
+        assert_eq!(detail.kind,FailureKind::Tls);assert_eq!(detail.native_code.as_deref(),Some("0x80092012"));
+        assert!(!serde_json::to_string(detail).unwrap().contains(&generated));
+        assert!(!failure.to_string().contains(&generated));
+        let system=transport_failure(&std::io::Error::from_raw_os_error(10053));
+        assert_eq!(system.downcast_ref::<Failure>().unwrap().native_code.as_deref(),Some("10053"));
+    }
     use reqwest::blocking::Response;
     use std::{
         io::{BufRead, BufReader, Write},
@@ -967,6 +994,7 @@ mod tests {
             kind: FailureKind::RateLimited,
             retry_at: Some(retry_at),
             http_status: Some(429),
+            native_code:None,
         };
         {
             let mut cache = updates.cache.lock().unwrap();
@@ -1021,6 +1049,7 @@ mod tests {
             kind: FailureKind::RateLimited,
             retry_at: Some(retry_at),
             http_status: Some(429),
+            native_code:None,
         };
         updates
             .save(&Cache {

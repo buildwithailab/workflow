@@ -288,6 +288,7 @@ pub(crate) fn filesystem_identity(path: &Path) -> Option<((u64, u128), Arc<fs::F
 pub struct Core {
     pub directory: PathBuf,
     pub db: Mutex<Value>,
+    records:Mutex<crate::workspace_store::Store>,
     pub terms: Mutex<HashMap<String, Arc<LiveTerminal>>>,
     pub login_terminal: Mutex<Option<crate::terminal::LoginTerminal>>,
     pub(crate) sharing_reviews: Mutex<crate::sharing::reviews::Reviews>,
@@ -296,6 +297,7 @@ pub struct Core {
     pub(crate) model_catalog: crate::models::CatalogCache,
     pub(crate) custom_usage: crate::custom_usage::Queries,
     pub(crate) atlassian: crate::atlassian::State,
+    pub(crate) database: crate::database::State,
     pub(crate) notifications: Mutex<crate::notifications::Notifications>,
     pub browsers: Mutex<BrowserState>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -327,16 +329,8 @@ impl Core {
         instance
             .try_lock()
             .context("Workflow bu veri klasörüyle zaten açık")?;
-        let file = directory.join("workspace.json");
-        let saved = match read_optional(&file)? {
-            Some(saved) => Some(saved),
-            None => read_optional(&file.with_extension("previous"))?,
-        };
-        let mut db = if let Some(saved) = saved {
-            serde_json::from_slice(&saved).context("Çalışma alanı okunamadı; dosya korundu")?
-        } else {
-            json!({"version":1,"projects":[],"sessions":[],"links":[],"jobs":[],"preferences":{},"providers":{}})
-        };
+        let mut records=crate::workspace_store::Store::open(&directory)?;
+        let mut db=records.load_or_import(&directory)?;
         crate::verification::recover(&mut db);
         crate::workspace_archive::recover(&directory, &db);
         Ok(Arc::new(Self {
@@ -344,6 +338,7 @@ impl Core {
             updates: crate::updates::Updates::load(&directory),
             directory,
             db: Mutex::new(db),
+            records:Mutex::new(records),
             terms: Mutex::new(HashMap::new()),
             login_terminal: Mutex::new(None),
             sharing_reviews: Mutex::new(crate::sharing::reviews::Reviews::default()),
@@ -352,6 +347,7 @@ impl Core {
             model_catalog: crate::models::CatalogCache::default(),
             custom_usage: crate::custom_usage::Queries::default(),
             atlassian: crate::atlassian::State::default(),
+            database:crate::database::State::default(),
             notifications: Mutex::new(crate::notifications::Notifications::default()),
             browsers: Mutex::new(BrowserState::default()),
             #[cfg(any(windows, target_os = "macos"))]
@@ -369,7 +365,7 @@ impl Core {
         self.save_workspace(&self.db.lock().unwrap())
     }
     pub(crate) fn save_workspace(&self, db: &Value) -> Result<()> {
-        atomic_json(&self.directory.join("workspace.json"),db)
+        self.records.lock().unwrap().save(db).map(|_|())
     }
     pub fn emit(&self, event: &str, value: Value) {
         let _ = self.app.emit_to("main", event, value);
@@ -378,7 +374,7 @@ impl Core {
         // Verification plans/results are fetched for the selected session only.
         // Do not resend every archived session's detailed report on each update.
         let mut v = Value::Object(self.db.lock().unwrap().as_object().unwrap().iter()
-            .filter(|(key, _)| key.as_str() != "verifications")
+            .filter(|(key, _)| !matches!(key.as_str(),"verifications"|"databaseConnections"))
             .map(|(key, value)| (key.clone(), value.clone())).collect());
         let mut links = v["links"].take();
         if let (Some(sessions), Some(links)) = (v["sessions"].as_array(), links.as_array_mut()) {
@@ -476,7 +472,7 @@ impl Core {
                 s[k] = v.clone();
             }
             out = s.clone();
-            if let Err(error) = self.save_workspace(&db) {
+            if let Err(error) = self.records.lock().unwrap().save_session(id,index,&out) {
                 db["sessions"][index] = previous;
                 return Err(error);
             }

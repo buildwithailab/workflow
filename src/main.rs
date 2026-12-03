@@ -11,8 +11,10 @@ mod clipboard;
 #[path = "platform/macos/clipboard.rs"]
 mod clipboard;
 mod core;
+mod workspace_store;
 mod credential_store;
 mod atlassian;
+mod database;
 mod custom_usage;
 mod data_management;
 mod files;
@@ -102,7 +104,9 @@ async fn dispatch(
     if domain == "preview" && action == "open" {
         return preview::open(&core, &args).await.map_err(|e| e.to_string());
     }
-    let result = if domain == "browser" {
+    let result = if domain == "database" {
+        database::dispatch(&core,&action,&args).await
+    } else if domain == "browser" {
         browser::dispatch(&core, &action, &args).await
     } else {
         tauri::async_runtime::spawn_blocking(move || route(&core, &domain, &action, &args))
@@ -881,7 +885,7 @@ fn main() {
         } else {
             let default = app.path().app_local_data_dir()?;
             let legacy = default.with_file_name("local.agentloom.desktop");
-            let directory = if !default.join("workspace.json").exists() && legacy.join("workspace.json").is_file() {
+            let directory = if !default.join("workspace.json").exists() && !workspace_store::Store::exists(&default) && legacy.join("workspace.json").is_file() {
                 legacy
             } else {
                 default
