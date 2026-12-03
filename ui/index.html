@@ -238,7 +238,8 @@
                   <button id="chat-show-terminal-output" type="button" class="quiet chat-output-toggle" title="Canlı Terminal çıktısını göster" aria-label="Canlı Terminal çıktısını göster" aria-expanded="false" aria-controls="chat-terminal-output" hidden><span class="session-terminal-icon" aria-hidden="true">&gt;_</span></button>
                 </div>
                 <button id="chat-bind" type="button" hidden>Konuşmayı seç</button>
-                <button id="chat-start" type="button" hidden>Terminali başlat</button>
+                <button id="chat-start" type="button" class="icon chat-lifecycle-button" title="Başlat" aria-label="Başlat" hidden><span aria-hidden="true">▶</span></button>
+                <button id="chat-stop" type="button" class="icon chat-lifecycle-button" title="Durdur" aria-label="Durdur" hidden><span aria-hidden="true">■</span></button>
                 <button id="chat-send" type="submit" class="primary">Gönder</button>
               </div>
               <span id="chat-status" role="status"></span>
@@ -354,6 +355,7 @@
                 <button id="browser-reload">↻ Yenile</button
                 ><button id="browser-pick">✧ Öğe seç</button
                 ><button id="browser-chrome">Chrome’da aç ↗</button
+                ><button id="browser-safari" hidden>Safari’de aç ↗</button
                 ><button id="browser-trace">Test adımları</button>
               </div>
             </div>

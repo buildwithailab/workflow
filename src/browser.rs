@@ -700,15 +700,21 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
             Ok(p) => p,
             Err(_) => {
                 let _ = fs::remove_file(&active);
-                std::process::Command::new(chrome_exe().context("Google Chrome kurulu değil")?)
-                    .args([
+                let mut command=std::process::Command::new(chrome_exe().context("Google Chrome kurulu değil")?);
+                command.args([
                         "--remote-debugging-address=127.0.0.1",
                         "--remote-debugging-port=0",
                         "--no-first-run",
                         "--no-default-browser-check",
                         &format!("--user-data-dir={}", dir.display()),
-                        "about:blank",
-                    ])
+                    ]);
+                // Let CDP create the requested page. A native startup window
+                // otherwise leaves an unrelated blank tab on macOS.
+                #[cfg(target_os = "macos")]
+                command.arg("--no-startup-window");
+                #[cfg(not(target_os = "macos"))]
+                command.arg("about:blank");
+                command
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -740,6 +746,8 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
         };
         let target = browser.call("Target.createTarget", json!({"url":address}))?;
         let tid = string(&target, "targetId")?;
+        #[cfg(target_os = "macos")]
+        browser.call("Target.activateTarget", json!({"targetId":tid}))?;
         let targets = http_json(port, "/json/list")?;
         let target = targets
             .as_array()
@@ -802,7 +810,34 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
         queue_popup(core.clone(), parent.id, address, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         return Ok(json!(true));
     }
-    if let Some(sid)=args["sessionId"].as_str() { core.session(sid)?; }
+    if let Some(sid)=args["sessionId"].as_str() {
+        let session=core.session(sid)?;
+        if matches!(action,"open"|"external") && session["workspaceCleanupPending"]==true {
+            bail!("Oturum silme işlemi tamamlanmadı. Önce silme işlemini tamamla.");
+        }
+    }
+    if action == "external" {
+        core.session(string(args,"sessionId")?)?;
+        if args["browser"] != "safari" { bail!("Geçersiz dış tarayıcı"); }
+        let address=url(string(args,"url")?)?;
+        #[cfg(target_os = "macos")]
+        {
+            let destination=address.to_string();
+            tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+                let status=std::process::Command::new("/usr/bin/open")
+                    .args(["-b","com.apple.Safari",destination.as_str()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()?;
+                if !status.success() {bail!("Safari açılamadı. Safari kurulumunu kontrol et.");}
+                Ok(())
+            }).await??;
+            return Ok(json!({"external":true,"browser":"safari","url":address.as_str(),"automationSupported":false}));
+        }
+        #[cfg(not(target_os = "macos"))]
+        { let _=address; bail!("Safari yalnızca macOS’ta kullanılabilir"); }
+    }
     if matches!(
         action,
         "trace" | "trace_summary" | "trace_image" | "trace_clear"
@@ -843,6 +878,7 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
         core.session(sid)?;
         let address = url(string(args, "url")?)?;
         let mode = args["mode"].as_str().unwrap_or("embedded");
+        if !["embedded","chrome"].contains(&mode) {bail!("Geçersiz tarayıcı türü");}
         let p = if args["newTab"] == false {
             match get(core, args) {
                 Ok(mut p) if p.mode == mode => {

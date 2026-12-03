@@ -1,4 +1,4 @@
-//! Read-only service APIs. Secrets live only in the OS vault.
+//! Saved service APIs. Secrets live only in the OS vault.
 use crate::{core::*, credential_store, provider_network};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,8 @@ use url::Url;
 mod bitbucket;
 mod sonarqube;
 mod fortify;
+mod request;
+pub(crate) use request::tool as request_tool;
 
 const INVALID: &str = "Bağlantı ayarı geçersiz.";
 const CHANGED: &str = "Bağlantı değişti veya kaldırıldı. İşlemi yeniden dene.";
@@ -124,8 +126,8 @@ fn load(core: &Core, product: &str) -> Result<Option<Connection>> {
 }
 fn public(saved: Option<&Connection>) -> Value {
     match saved {
-        Some(s) => json!({"configured":true,"baseUrl":s.base,"access":"read-only"}),
-        None => json!({"configured":false,"baseUrl":"","access":"read-only"}),
+        Some(s) => json!({"configured":true,"baseUrl":s.base,"access":"token-permissions"}),
+        None => json!({"configured":false,"baseUrl":"","access":"token-permissions"}),
     }
 }
 fn unchanged(core: &Core, product: &str, revision: &str) -> Result<()> {
@@ -133,6 +135,34 @@ fn unchanged(core: &Core, product: &str, revision: &str) -> Result<()> {
         bail!(CHANGED);
     }
     Ok(())
+}
+
+// Only the native, process-bound Git broker can use this credential. No token
+// getter, JSON representation, environment export or standalone vault CLI.
+pub(crate) struct GitConnection(Connection);
+impl GitConnection {
+    pub(crate) fn base(&self) -> &str { &self.0.base }
+    pub(crate) fn revision(&self) -> &str { &self.0.revision }
+    pub(crate) fn write_credential(&self, core: &Core, out: &mut impl std::io::Write) -> Result<()> {
+        // Removal/rotation and final delivery are ordered by the same gate.
+        // The broker stream has a short write deadline; no network request is
+        // made while holding this gate.
+        let _guard = core.atlassian.gate.lock().unwrap();
+        unchanged(core, "bitbucket", &self.0.revision)?;
+        write!(out, "capability[]=authtype\nauthtype=Bearer\ncredential={}\nephemeral=true\n\n", self.0.token)?;
+        Ok(())
+    }
+}
+pub(crate) fn git_connection(core: &Core) -> Result<GitConnection> {
+    let _guard=core.atlassian.gate.lock().unwrap();
+    Ok(GitConnection(load(core,"bitbucket")?.context("Önce Bitbucket bağlantısını Workflow'a kaydet.")?))
+}
+pub(crate) fn check_git_connection(core:&Core, revision:&str)->Result<()> {
+    let _guard=core.atlassian.gate.lock().unwrap();
+    unchanged(core,"bitbucket",revision)
+}
+pub(crate) fn check_session_access(core:&Core,source:&str,run:&str)->Result<()> {
+    session_access(core,source,run)
 }
 pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     if action == "status" {

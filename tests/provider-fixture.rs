@@ -330,6 +330,7 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
                 if native {show(body,footer);} else {print!("\x1b[?2004h\x1b[2J\x1b[H› {body}");}
                 io::stdout().flush()?;delayed_draft=true;continue;
             }
+            if draft_mode=="delayed" && paste_count==1 {std::thread::sleep(std::time::Duration::from_secs(9));}
             if native {
                 let pasted=lines.collect::<Vec<_>>();
                 if provider=="claude" && !draft_mode.is_empty() && draft_mode!="normal" && draft_mode!="delayed" && paste_count==1 {
@@ -342,7 +343,6 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
                     while held.is_file(){std::thread::sleep(std::time::Duration::from_millis(10));}
                     if draft_mode=="interrupted" {show(&marker,&format!("{footer} · paste again to expand"));}
                 } else {
-                    if draft_mode=="delayed" {std::thread::sleep(std::time::Duration::from_secs(9));}
                     let content=if draft_mode=="duplicate" {pasted.join("\r\n")} else {pasted.last().unwrap_or(&"").to_string()};
                     show(&content.replace('\r',"\r\n"),footer);
                 }

@@ -298,6 +298,7 @@ pub struct Core {
     pub(crate) custom_usage: crate::custom_usage::Queries,
     pub(crate) atlassian: crate::atlassian::State,
     pub(crate) database: crate::database::State,
+    pub(crate) git_push: crate::git_push::State,
     pub(crate) notifications: Mutex<crate::notifications::Notifications>,
     pub browsers: Mutex<BrowserState>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -348,6 +349,7 @@ impl Core {
             custom_usage: crate::custom_usage::Queries::default(),
             atlassian: crate::atlassian::State::default(),
             database:crate::database::State::default(),
+            git_push:crate::git_push::State::default(),
             notifications: Mutex::new(crate::notifications::Notifications::default()),
             browsers: Mutex::new(BrowserState::default()),
             #[cfg(any(windows, target_os = "macos"))]
@@ -481,6 +483,7 @@ impl Core {
         Ok(out)
     }
     pub fn shutdown(&self) {
+        self.git_push.shutdown();
         self.custom_usage.shutdown();
         crate::notification_popup::shutdown(self);
         #[cfg(any(windows, target_os = "macos"))]

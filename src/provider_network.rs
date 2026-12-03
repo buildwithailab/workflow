@@ -17,6 +17,17 @@ impl Plan {
     }
 }
 
+// Native Git uses the saved server's OS route, never another provider account's settings.
+pub(crate) fn git_plan(address:&str)->Result<Plan>{
+    #[cfg(windows)]{
+        let url=clean_endpoint(address)?;
+        if explicit_proxy(){return Ok(Plan::default())}
+        let routes=windows::cached(&[url.clone()])?;
+        return plan(&[url],&routes,std::env::var("NO_PROXY").unwrap_or_default());
+    }
+    #[cfg(not(windows))]{let _=address;Ok(Plan::default())}
+}
+
 pub(crate) fn prepare(provider: &str, profile: &crate::accounts::Profile) -> Result<Plan> {
     #[cfg(windows)]
     {

@@ -167,6 +167,7 @@ function syncChatBinding(selected, view) {
   view.promptRevision = (view.promptRevision || 0) + 1;
   view.questionReply = null;
   view.answeredQuestionKey = null;
+  view.sendError = null;
   return true;
 }
 
@@ -234,17 +235,21 @@ function paintChatComposer(selected, chat) {
   const running = active(id);
   const runId = db.active.find(item => item.id === id)?.runId;
   const currentRun = running && runId && chat.terminalRunId === runId;
+  const stopping = !!chat.stopping;
   const prompt = currentRun ? chat.terminalPrompt : null;
-  const ready = currentRun && !prompt && chat.ticket?.runId === runId;
+  const ready = currentRun && !stopping && !prompt && chat.ticket?.runId === runId;
   const terminalInputPending = terminal?.hasPendingInput();
   const needsLink = selected.provider === "codex" && selected.workspaceKind === "direct" && !chat.conversation;
   $("#chat-bind").hidden = running || !needsLink;
-  $("#chat-start").hidden = running || needsLink;
-  $("#chat-start").disabled = starting.has(id) || chat.applyingModel || chat.applyingApproval;
+  $("#chat-start").hidden = running;
+  $("#chat-start").disabled = stopping || starting.has(id) || chat.sending || chat.applyingModel || chat.applyingApproval;
   setButtonLoading($("#chat-start"), starting.has(id));
+  $("#chat-stop").hidden = !running && !stopping;
+  $("#chat-stop").disabled = stopping || !runId;
+  setButtonLoading($("#chat-stop"), stopping);
   setButtonLoading($("#chat-send"), !!chat.sending);
   $("#chat-send").disabled = !ready || terminalInputPending || !!chat.attaching || chat.sending || chat.applyingModel || chat.applyingApproval || (!chat.draft.trim() && !chat.images.length);
-  const message = tr(chat.applyingModel ? "Model ayarı uygulanıyor…"
+  const message = tr(stopping ? "Oturum durduruluyor…" : chat.sendError || (chat.applyingModel ? "Model ayarı uygulanıyor…"
     : chat.sending ? "Gönderiliyor…"
     : chat.attaching ? "Dosya ekleniyor…"
     : prompt ? ""
@@ -252,8 +257,9 @@ function paintChatComposer(selected, chat) {
     : !running ? "Mesaj göndermek için terminali başlat."
     : terminalInputPending ? "Terminal girdisi işleniyor…"
     : !ready ? "Sağlayıcı henüz yeni mesaj almaya hazır değil."
-    : "");
+    : ""));
   const status = $("#chat-status");
+  status.classList.toggle("chat-status-error", !!chat.sendError && !stopping);
   if (status.textContent !== message) status.textContent = message;
   const title = $("#chat-terminal-prompt-title");
   const promptText = $("#chat-terminal-prompt-text");
@@ -304,7 +310,7 @@ function paintChatComposer(selected, chat) {
   promptText.hidden = !!questionCard||!!control;
   paintChatPromptPreview(id,control);
   choiceArea.hidden = !menu&&!control;
-  updateQuestionControls(choiceArea, !!chat.answeringPrompt || !!terminalInputPending);
+  updateQuestionControls(choiceArea, stopping || !!chat.answeringPrompt || !!terminalInputPending);
   for (const card of $("#chat-turns").querySelectorAll(".chat-question-card")) {
     updateQuestionControls(card, !ready || terminalInputPending || chat.sending || !!chat.pending || !!chat.loadError
       || !!chat.applyingModel || !!chat.applyingApproval || !!chat.attaching);
@@ -539,7 +545,7 @@ function paintChatApproval(selected, chat) {
   control.value = selected.provider === "copilot" && active(selected.id)
     ? chat.liveApproval || "default"
     : selected.approvalMode || "default";
-  control.disabled = !!chat.applyingApproval || !!chat.sending || !!chat.applyingModel
+  control.disabled = !!chat.stopping || !!chat.applyingApproval || !!chat.sending || !!chat.applyingModel
     || (selected.provider === "copilot" && (!active(selected.id) || !chat.ticket));
   control.title = tr(selected.provider === "copilot" ? "Copilot girişe döndüğünde onay seviyesi değiştirilebilir."
     : "Onay seviyesi terminalin bir sonraki başlangıcında uygulanır.");
@@ -709,7 +715,7 @@ function paintChatModelControls(selected, chat) {
     const accessible = value ? `${tr(label)} · ${value}` : tr(label);
     control.setAttribute("aria-label", accessible);
     control.title = accessible;
-    control.disabled = !!chat.applyingModel || !!chat.applyingApproval || !!chat.sending || starting.has(selected.id);
+    control.disabled = !!chat.stopping || !!chat.applyingModel || !!chat.applyingApproval || !!chat.sending || starting.has(selected.id);
   }
   const menu = $("#chat-model-menu");
   const notice = menu.querySelector(".chat-model-blocked");
@@ -722,6 +728,7 @@ function paintChatModelControls(selected, chat) {
 }
 
 function chatModelBlocked(id, chat) {
+  if (chat.stopping) return tr("Oturum durduruluyor…");
   if (!active(id)) return "";
   const terminal = views.get(id);
   if (terminal?.hasPendingInput()) return tr("Terminal girdisi işleniyor…");
@@ -939,8 +946,29 @@ function renderChatText(text) {
       else parent.append(part);
     }
   };
-  let paragraph = null, list = null, code = null;
-  for (const line of lines) {
+  const cells = line => {
+    const result=[];let value="",ticks=0;
+    for(let i=0;i<line.length;i++){
+      const ch=line[i];
+      if(ch==="\\"&&i+1<line.length){const next=line[++i];value+=(next==="|"?"|":"\\"+next);continue;}
+      if(ch==="`"){
+        let end=i+1;while(line[end]==="`")end++;
+        const size=end-i;if(!ticks)ticks=size;else if(ticks===size)ticks=0;
+        value+=line.slice(i,end);i=end-1;continue;
+      }
+      if(ch==="|"&&!ticks){result.push(value.trim());value="";}else value+=ch;
+    }
+    result.push(value.trim());
+    if(line.trimStart().startsWith("|")&&result[0]==="")result.shift();
+    if(line.trimEnd().endsWith("|")&&result.at(-1)==="")result.pop();
+    return result;
+  };
+  const pipeRow=line=>line?.includes("|")?cells(line):null;
+  const alignedRow=line=>!!line && !/^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(line)
+    && /\S(?:[^\n]*?)(?: {2,}|\t+)\S/.test(line.trim());
+  let paragraph = null, list = null, code = null, tableCells = 0;
+  for (let lineIndex=0;lineIndex<lines.length;lineIndex++) {
+    const line=lines[lineIndex];
     if (/^\s*\x60{3}/.test(line)) {
       if (code) code = null;
       else {
@@ -951,6 +979,44 @@ function renderChatText(text) {
       }
       paragraph = list = null;
     } else if (code) code.append(line + "\n");
+    else if (/^\s*[┌╭╔+][─━═-]{2,}.*[┐╮╗+]\s*$/.test(line)) {
+      const block=[line];
+      while(lineIndex+1<lines.length&&/^\s*[│║|├┼┤└┘╰╯╚╝╠╬╣╩╦+]/.test(lines[lineIndex+1]))block.push(lines[++lineIndex]);
+      output.append(el("pre","chat-table-source",block.join("\n")));
+      paragraph=list=null;
+    }
+    else if (pipeRow(line)&&pipeRow(lines[lineIndex+1])?.length===pipeRow(line).length
+      && pipeRow(lines[lineIndex+1]).every(cell=>/^:?-{3,}:?$/.test(cell))) {
+      let end=lineIndex+2;
+      while(end<lines.length&&lines[end].trim()&&pipeRow(lines[end]))end++;
+      const size=(end-lineIndex-1)*pipeRow(line).length;
+      if(tableCells+size>1000){
+        // Preserve every row without multiplying a long response into tens
+        // of thousands of DOM cells. Ordinary tables retain semantic markup.
+        output.append(el("pre","chat-table-source",lines.slice(lineIndex,end).join("\n")));
+        lineIndex=end-1;paragraph=list=null;continue;
+      }
+      tableCells+=size;
+      const header=pipeRow(line),alignment=pipeRow(lines[++lineIndex]).map(cell=>cell.startsWith(":")&&cell.endsWith(":")?"center":cell.endsWith(":")?"right":"left");
+      const wrapper=el("div","chat-table-scroll"),table=el("table"),head=el("thead"),row=el("tr"),body=el("tbody");
+      wrapper.tabIndex=0;wrapper.setAttribute("role","region");wrapper.setAttribute("aria-label",tr("Tablo"));
+      for(const [index,value] of header.entries()){
+        const cell=el("th");cell.setAttribute("scope","col");cell.style.textAlign=alignment[index];appendInline(cell,value);row.append(cell);
+      }
+      head.append(row);table.append(head,body);
+      while(lineIndex+1<end){
+        const values=pipeRow(lines[++lineIndex]),row=el("tr");
+        for(let index=0;index<header.length;index++){
+          const cell=el("td");cell.style.textAlign=alignment[index];appendInline(cell,values[index]||"");row.append(cell);
+        }
+        body.append(row);
+      }
+      wrapper.append(table);output.append(wrapper);paragraph=list=null;
+    }
+    else if (alignedRow(line)&&alignedRow(lines[lineIndex+1])) {
+      const block=[line];while(alignedRow(lines[lineIndex+1]))block.push(lines[++lineIndex]);
+      output.append(el("pre","chat-table-source",block.join("\n")));paragraph=list=null;
+    }
     else if (!line.trim()) paragraph = list = null;
     else {
       const item = line.match(/^\s*([-*]|\d+[.)])\s+(.+)/);
@@ -1004,6 +1070,7 @@ async function sendChat(selected, view, text, composer) {
     && chatReplyQuestion(latestQuestion.answer)
     ? `${id}:${view.conversation}:${latestQuestion.position}:${latestQuestion.answer}` : null;
   view.sending = true;
+  view.sendError = null;
   paintChatComposer(selected, view);
   try {
     await api("chat", "send", { id, ...view.ticket, text });
@@ -1021,6 +1088,10 @@ async function sendChat(selected, view, text, composer) {
     }
     if (shownChatId === id) paintChatTurns(view);
     return true;
+  } catch (err) {
+    if (view.bindingRevision===bindingRevision && chatViews.get(id)===view)
+      view.sendError=typeof err==="string"?err:err?.message||String(err);
+    throw err;
   } finally {
     view.ticket = null;
     view.sending = false;
@@ -1028,6 +1099,33 @@ async function sendChat(selected, view, text, composer) {
       paintChatComposer(session(id), view);
       scheduleChatRead();
     }
+  }
+}
+
+async function stopChatSession() {
+  const id=shownChatId,runId=db.active.find(item=>item.id===id)?.runId;
+  if(!id||!runId)return;
+  const view=chatView(id);if(view.stopping)return;
+  const bindingRevision=view.bindingRevision;
+  view.stopping=runId;paintChatComposer(session(id),view);
+  try {
+    await api("terminal","stop",{id,runId});
+    const deadline=Date.now()+7000;
+    let state=await api("app","state");
+    while(state.active.some(run=>run.id===id&&run.runId===runId)){
+      if(Date.now()>=deadline)throw Error(tr("Terminal henüz durmadı. Durduktan sonra tekrar dene."));
+      await new Promise(resolve=>setTimeout(resolve,100));
+      state=await api("app","state");
+    }
+    if(view.bindingRevision===bindingRevision && chatViews.get(id)===view
+      && !state.active.some(run=>run.id===id&&run.runId!==runId)) {
+      view.ticket=null;view.sendError=null;view.terminalPrompt=null;view.terminalControl=null;
+      view.terminalRunId=null;view.promptRevision=(view.promptRevision||0)+1;
+    }
+    await sync();
+  } finally {
+    view.stopping=null;
+    if(shownChatId===id&&chatViews.get(id)===view){paintChatComposer(session(id),view);scheduleChatRead();scheduleChatInteraction();}
   }
 }
 
@@ -1072,6 +1170,7 @@ function initChatControls() {
   $("#chat-start").onclick = () => {
     if (shownChatId && !active(shownChatId)) toggleTerminal(shownChatId).catch(error);
   };
+  $("#chat-stop").onclick = () => stopChatSession().catch(error);
   $("#chat-composer").onsubmit = event => sendChatMessage(event).catch(error);
   initAttachmentDrop();
   $("#chat-input").addEventListener("paste", (event) => {

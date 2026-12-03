@@ -6,7 +6,7 @@ module.exports=async function testChatDraftVerification({start,stop,api,until,sl
   try {
     const window=page(),inputDirectory=path.join(data,"test-input");fs.mkdirSync(inputDirectory,{recursive:true});
     const skip=window.locator("#dialog").getByRole("button",{name:"Skip",exact:true});if(await skip.isVisible())await skip.click();
-    for(const [provider,mode]of [["codex","normal"],["claude","expand"],["copilot","normal"],["claude","delayed"],["claude","no-hint"],["claude","duplicate"],["claude","interrupted"],["codex","no-echo"],["claude","no-echo"],["copilot","no-echo"]]) {
+    for(const [provider,mode]of [["codex","normal"],["claude","expand"],["copilot","normal"],["codex","delayed"],["claude","delayed"],["copilot","delayed"],["claude","no-hint"],["claude","duplicate"],["claude","interrupted"],["codex","no-echo"],["claude","no-echo"],["copilot","no-echo"]]) {
       const folder=path.join(temporary,"draft-"+provider+"-"+mode);fs.mkdirSync(folder);
       fs.writeFileSync(path.join(folder,"chat-terminal-fixture"),"");fs.writeFileSync(path.join(folder,"chat-draft-mode.txt"),mode);
       if(mode==="interrupted"||mode==="no-echo")fs.writeFileSync(path.join(folder,"chat-draft-hold-fixture"),"");

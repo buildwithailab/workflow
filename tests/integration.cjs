@@ -1625,8 +1625,11 @@ async function testArchiveStorage() {
     window.workflow.selectSession(id);
   }, copy.id);
   await selectCopy();
-  const generalArchive = sidebar.getByRole("button", { name: "Move folder to archive", exact: true });
-  await generalArchive.click();
+  const generalArchive = async () => {
+    await sidebar.locator('[data-folder-menu=""]').click();
+    await page.getByRole("menuitem", {name:"Move folder to archive",exact:true}).click();
+  };
+  await generalArchive();
   await dialog.getByRole("button", { name: "Move folder to archive", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   assert((await api("terminal", "attach", { id: additional.id })).exited);
@@ -1637,7 +1640,7 @@ async function testArchiveStorage() {
   await sidebar.locator('[data-folder-id=""]').waitFor();
   assertLocations(copy, false);
   assertLocations(additional, false);
-  await generalArchive.click();
+  await generalArchive();
   await sidebar.locator('[data-folder-id=""]').waitFor({ state: "hidden" });
   assert(await dialog.isHidden(), "a closed General folder archives directly");
   assertLocations(copy, true);
@@ -1654,7 +1657,7 @@ async function testArchiveStorage() {
   await folderTrigger.click();
   assert.equal(await folderTrigger.getAttribute("aria-expanded"), "true");
   await page.keyboard.press("End");
-  assert.equal(await page.locator(":focus").textContent(), "Remove folder");
+  assert.equal(await page.locator(":focus").textContent(), "Delete folder and sessions");
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "hidden" });
   assert(await dialog.isHidden());
@@ -2937,6 +2940,14 @@ async function test() {
     await require("./terminal-layout-integration.cjs")({start,stop,api,until,page:()=>page,temporary});
     return;
   }
+  if (process.env.WORKFLOW_TEST_GIT_PUSH_ONLY === "1") {
+    await require("./git-push-integration.cjs")({start,stop,api,mcp,until,temporary,project,data,exe});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_RECORD_DELETE_ONLY === "1") {
+    await require("./record-delete.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_UPDATE_DIAGNOSTICS_ONLY === "1") {
     await require("./update-diagnostics-integration.cjs")({start,stop,api,page:()=>page});
     return;
@@ -2991,6 +3002,10 @@ async function test() {
   }
   if (process.env.WORKFLOW_TEST_CHAT_DRAFT_ONLY === "1") {
     await require("./chat-draft-verification.cjs")({start,stop,api,until,sleep,page:()=>page,temporary,data});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_CHAT_PRESENTATION_ONLY === "1") {
+    await require("./chat-presentation-integration.cjs")({start,stop,api,until,page:()=>page,temporary,data});
     return;
   }
   if (process.env.WORKFLOW_TEST_MODEL_CONTEXT_ONLY === "1") {

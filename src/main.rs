@@ -13,12 +13,14 @@ mod clipboard;
 mod core;
 mod workspace_store;
 mod credential_store;
+mod connections;
 mod atlassian;
 mod database;
 mod custom_usage;
 mod data_management;
 mod files;
 mod git;
+mod git_push;
 mod history;
 mod instructions;
 mod mcp;
@@ -31,6 +33,7 @@ mod preview;
 mod provider_setup;
 mod provider_network;
 mod repository_operations;
+mod record_delete;
 mod session_folders;
 mod session_usage;
 mod sharing;
@@ -121,6 +124,7 @@ fn route(core: &Arc<Core>, domain: &str, action: &str, args: &Value) -> Result<V
         "app" => app_action(core, action, args),
         "atlassian" => atlassian::dispatch(core, action, args),
         "data_management" => data_management::dispatch(core, action, args),
+        "record_delete" => record_delete::dispatch(core, action, args),
         "session_usage" if action == "read" => session_usage::snapshot(core,string(args,"id")?),
         "terminal" => terminal::dispatch(core, action, args),
         "provider_login" => terminal::login(core, action, args),
@@ -178,7 +182,7 @@ mod usage_preference_tests {
 fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     match action {
         "state" => Ok(core.snapshot()),
-        "folder_create" | "folder_rename" | "folder_remove" | "folder_move_session" => {
+        "folder_create" | "folder_rename" | "folder_remove" | "folder_move_session" | "folder_hide" => {
             session_folders::dispatch(core, action, args)
         }
         "project_instructions_read" | "project_instructions_save" => {
@@ -818,6 +822,9 @@ fn account_fixture_directory(provider: &str) -> Option<PathBuf> {
 
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|s| s == "--git-credential") {
+        std::process::exit(if git_push::credential_helper(&args).is_ok() { 0 } else { 1 });
+    }
     #[cfg(target_os = "macos")]
     if let Some(status) = crate::platform::macos::update_helper(&args) {
         std::process::exit(status);

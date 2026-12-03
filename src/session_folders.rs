@@ -30,6 +30,16 @@ pub fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value> {
         .context("Proje yok")?;
 
     let result = match action {
+        "folder_hide" => {
+            let key=folder_id(project,args.get("folderId").context("Oturum klasörü seç.")?)?;
+            if updated["sessions"].as_array().unwrap().iter().any(|s|s["projectId"]==project_id && s["folderId"]==key && s["archived"]!=true) {
+                bail!("Önce klasördeki oturumları arşive taşı.");
+            }
+            let project=updated["projects"].as_array_mut().unwrap().iter_mut().find(|p|p["id"]==project_id).unwrap();
+            if key.is_null(){project["generalFolderHidden"]=json!(true);}
+            else if let Some(folder)=project["sessionFolders"].as_array_mut().and_then(|folders|folders.iter_mut().find(|f|f["id"]==key)){folder["hidden"]=json!(true);}
+            json!(true)
+        }
         "folder_create" | "folder_rename" => {
             let name = string(args, "name")?.trim();
             if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {

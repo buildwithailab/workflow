@@ -419,11 +419,22 @@ fn account_locations(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
     paths.iter().map(|path| account_location(path)).collect()
 }
 
+#[cfg(test)]
 fn inventory(
     data: &Path,
     projects: &BTreeMap<String, PathBuf>,
     sessions: &BTreeMap<String, Session>,
     account_paths: &[PathBuf],
+) -> Result<Plan> {
+    inventory_selected(data, projects, sessions, account_paths, None)
+}
+
+fn inventory_selected(
+    data: &Path,
+    projects: &BTreeMap<String, PathBuf>,
+    sessions: &BTreeMap<String, Session>,
+    account_paths: &[PathBuf],
+    selected: Option<&BTreeSet<String>>,
 ) -> Result<Plan> {
     if is_link(&fs::symlink_metadata(data)?) {
         bail!("Workflow veri klasörü bir dosya sistemi bağlantısı.");
@@ -449,7 +460,8 @@ fn inventory(
     }
     let mut budget = Budget::new();
     let mut seen = BTreeSet::new();
-    for project in projects.values() {
+    for (project_id, project) in projects {
+        if selected.is_some_and(|ids| !sessions.values().any(|s| ids.contains(&s.id) && &s.project==project_id)) {continue;}
         match protect_project(&data, project) {
             Ok(Some(root)) => {
                 plan.roots.insert(root);
@@ -462,7 +474,7 @@ fn inventory(
     }
     for bucket in ["workspaces", "archive"] {
         let folder = safe_path(&data, bucket)?;
-        plan.roots.insert(folder.clone());
+        if selected.is_none() {plan.roots.insert(folder.clone());}
         if !folder.try_exists()? {
             continue;
         }
@@ -476,6 +488,8 @@ fn inventory(
         }
         for slot in children(&folder, &mut budget)? {
             let label = slot.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if selected.is_some_and(|ids| !ids.contains(label)) { continue; }
+            if selected.is_some() {plan.roots.insert(slot.clone());}
             let inspected = (|| -> Result<()> {
                 let identifier = uuid::Uuid::parse_str(label)
                     .context("Klasör adı geçerli bir oturum kimliği değil.")?;
@@ -532,6 +546,14 @@ fn github_config_directory(environment: impl Fn(&str) -> Option<std::ffi::OsStri
 }
 
 pub(crate) fn plan(core: &Core) -> Result<Plan> {
+    plan_scoped(core, None)
+}
+
+pub(crate) fn plan_selected(core: &Core, ids: &BTreeSet<String>) -> Result<Plan> {
+    plan_scoped(core, Some(ids))
+}
+
+fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan> {
     let mut projects = BTreeMap::new();
     let mut sessions = BTreeMap::new();
     let mut named_accounts = Vec::new();
@@ -590,7 +612,45 @@ pub(crate) fn plan(core: &Core) -> Result<Plan> {
         if provider=="copilot" { accounts.push(directory.join("github-cli")); }
         accounts.push(directory);
     }
-    inventory(&core.directory, &projects, &sessions, &accounts)
+    inventory_selected(&core.directory, &projects, &sessions, &accounts, selected)
+}
+
+// Only caller-generated, fixed paths in the app profile are accepted. Reuse
+// workspace traversal and account protections for transcripts and attachments.
+pub(crate) struct Artifacts(Vec<(String, String)>);
+pub(crate) fn artifacts(core: &Core, plan: &Plan, paths: &[String]) -> Result<Artifacts> {
+    if !plan.blocked.is_empty() { bail!("Silinecek çalışma alanı doğrulanamadı. Dosyalar korundu."); }
+    let mut checked = Vec::new();
+    let mut budget = Budget::new();
+    let metadata = fs::metadata(&core.directory)?;
+    for relative in paths {
+        let path = safe_path(&core.directory, relative)?;
+        if !path.try_exists()? { continue; }
+        outside_accounts(&path, &plan.account_locations)?;
+        let mut tree = Tree::default();
+        walk(&path, &path, false, 0, &mut budget, &mut tree, &metadata)?;
+        checked.push((relative.clone(), format!("{:x}", tree.digest.finalize())));
+    }
+    Ok(Artifacts(checked))
+}
+
+pub(crate) fn remove_artifacts(core: &Core, plan: &Plan, artifacts: &Artifacts) -> Result<()> {
+    for (relative, expected) in &artifacts.0 {
+        let path = safe_path(&core.directory, relative)?;
+        outside_accounts(&path, &account_locations(&plan.account_paths)?)?;
+        let mut tree = Tree::default();
+        walk(&path, &path, false, 0, &mut Budget::new(), &mut tree, &fs::metadata(&core.directory)?)?;
+        if format!("{:x}", tree.digest.finalize()) != *expected {
+            bail!("Oturum dosyaları değişti. Silme işlemini yeniden onayla.");
+        }
+        if path.is_dir() { fs::remove_dir_all(path)?; } else { fs::remove_file(path)?; }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_selected(core: &Core, expected: &Plan, ids: &BTreeSet<String>) -> Result<()> {
+    let current = plan_selected(core, ids)?;
+    remove_verified(&core.directory, expected, &current).map(|_|()).map_err(anyhow::Error::new)
 }
 
 #[derive(Debug)]
@@ -689,6 +749,19 @@ fn remove_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_cleanup_ignores_other_slots_and_keeps_repository_locks_scoped() {
+        let mut f=Fixture::new();
+        let selected=f.add("copy",false);
+        let other=f.add("copy",false);
+        fs::create_dir_all(f.data.join("workspaces/unrelated-unregistered" )).unwrap();
+        let id=selected.file_name().unwrap().to_string_lossy().to_string();
+        let plan=inventory_selected(&f.data,&f.projects,&f.sessions,&[f.data.join("accounts")],Some(&BTreeSet::from([id]))).unwrap();
+        assert!(plan.blocked.is_empty());assert_eq!(plan.targets.len(),1);
+        assert!(!plan.roots.contains(&other));assert!(!plan.roots.contains(&f.data.join("workspaces")));
+        remove_verified(&f.data,&plan,&plan).unwrap();assert!(!selected.exists());assert!(other.exists());
+    }
+
     #[test]
     fn github_cli_configuration_precedence_keeps_default_and_future_accounts_protected() {
         let home = PathBuf::from("synthetic-home");

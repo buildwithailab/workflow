@@ -6,8 +6,9 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
   const selected=services.find(([kind])=>kind===selectedKind);
   if(selectedKind && !selected)return;
   const box = el("div", "atlassian-connections");
-  box.append(el("p", "help", tr("Bağlantılar yalnızca okuma ve arama içindir.")),
+  box.append(el("p", "help", tr("Bağlantılar, token’ın sunucudaki yetkileriyle okuma ve yazma işlemlerini destekler.")),
     el("p", "help", tr("MCP açık oturumlar bu bağlantıları kullanabilir. Okunan içerik oturumda seçtiğin modele iletilir; token iletilmez. Token güvenli sistem deposunda saklanır.")));
+  box.append(el("p","help",tr("Kayıtlı kimlik bilgileri terminal komutlarına aktarılmaz. Modeller desteklenen işlemler için Workflow araçlarını kullanır; desteklenmeyen işlemler token paylaşmayı gerektirmez.")));
   modal(selected?selected[1]+" · "+tr("Bağlantılar"):tr("Bağlantılar"), box,undefined,undefined,back);
   onDialogLeave(() => {
     for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
@@ -64,7 +65,8 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
     const test = button(tr("Test et"), () => act("test")), save = button(tr("Kaydet"), () => act("save"), "primary"), remove = button(tr("Bağlantıyı kaldır"), () => act("remove"));
     actions.append(test, save, remove);
     card.append(title, field(tr("Sunucu adresi"), address), field(tr("Kişisel erişim token’ı"), token), status, actions);
-    if(kind==="fortify")card.append(el("p","help",tr("Fortify SSC REST token’ı kullanılır. UUID biçimindeki token otomatik olarak encoded biçime çevrilir. Tarama başlatma ve bulgu değiştirme araçları açılmaz.")));
+    if(kind==="fortify")card.append(el("p","help",tr("Fortify SSC REST token’ı kullanılır. UUID biçimindeki token otomatik olarak encoded biçime çevrilir. İşlemler token’ın sunucudaki yetkilerine göre uygulanır.")));
+    if(kind==="bitbucket")card.append(el("p","help",tr("Git gönderimi, Workflow aracıyla yalnız kayıtlı HTTPS sunucusuna ve mevcut dala yapılabilir. Git 2.46 veya üstü gerekir. Token modele verilmez; force-push, dal silme ve etiket gönderimi desteklenmez.")));
     box.append(card); paint();
   }
 }

@@ -1383,7 +1383,11 @@ pub fn get(core: &Core, args: &Value) -> Result<Arc<LiveTerminal>> {
     Ok(t)
 }
 fn resize_terminal(t: &LiveTerminal, args: &Value) -> Result<Value> {
+    resize_terminal_if(t,args,None)
+}
+fn resize_terminal_if(t: &LiveTerminal, args: &Value, expected: Option<(u16,u16)>) -> Result<Value> {
     let seq = t.seq.lock().unwrap();
+    if expected.is_some_and(|size|t.screen.lock().unwrap().screen().size()!=size) {return Ok(json!(false));}
     let cols = args["cols"].as_u64().unwrap_or(120).clamp(20, 500) as u16;
     let rows = args["rows"].as_u64().unwrap_or(36).clamp(5, 300) as u16;
     if t.screen.lock().unwrap().screen().size() == (rows,cols) { return Ok(json!(true)); }
@@ -1512,14 +1516,14 @@ fn question_overlay(text: &str) -> bool {
         .iter().any(|hint| text.contains(hint))
 }
 
-fn dim_composer_hint(screen: &vt100::Screen, start: usize, end: usize, width: u16, text: &str) -> bool {
+fn dim_composer_hint(screen: &vt100::Screen, start: usize, end: usize, left: u16, width: u16, text: &str) -> bool {
     // A plain or merely gray draft is never inferred to be empty. Only a known
     // suggested-input prefix with every rendered text cell explicitly dim counts.
     // Readiness still requires a framed composer, a provider footer and no overlay.
     if !text.starts_with("Try ") || text.len() > 512 { return false; }
     let mut count = 0;
     for row in start..end {
-        for col in 0..width {
+        for col in left..left.saturating_add(width).min(screen.size().1) {
             let Some(cell) = screen.cell(row as u16, col) else {continue;};
             let contents = cell.contents();
             if contents.trim().is_empty() || (row == start && contents == "❯") {continue;}
@@ -1567,14 +1571,15 @@ fn provider_composer_frame(screen: &vt100::Screen) -> Option<(String, String, us
             return None;
         }
         // Cells beyond the drawn frame can still hold an earlier, wider render.
-        let frame_width = lines[start - 1].chars().take_while(|&ch| ch == '─').count();
+        let frame_start = lines[start - 1].chars().take_while(|ch| ch.is_whitespace()).count() as u16;
+        let frame_width = lines[start - 1].trim_start().chars().take_while(|&ch| ch == '─').count();
         let width = if frame_width >= 20 {
             frame_width as u16
         } else {
-            screen.size().1
+            screen.size().1.saturating_sub(frame_start)
         };
         let mut text = screen
-            .rows(0, width)
+            .rows(frame_start, width)
             .skip(start)
             .take(end - start)
             .enumerate()
@@ -1588,7 +1593,7 @@ fn provider_composer_frame(screen: &vt100::Screen) -> Option<(String, String, us
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if dim_composer_hint(screen,start,end,width,&text) {text.clear();}
+        if dim_composer_hint(screen,start,end,frame_start,width,&text) {text.clear();}
         Some((text, footer, end))
     })
 }
@@ -3135,6 +3140,7 @@ fn submit_chat_input(
     if !chat_thread_matches(&terminal, &s) || !chat_is_bound(&s) {
         bail!("Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat.");
     }
+    let _geometry = ChatDraftGeometry::prepare(&terminal,text)?;
     let pasted_sequence = *terminal.seq.lock().unwrap();
     let screen = terminal.screen.lock().unwrap();
     let mut input = terminal.input.lock().unwrap();
@@ -3183,6 +3189,42 @@ fn submit_chat_input(
     result.map_err(|error|if operation.is_some() {error.context(VerificationDeliveryUnconfirmed)} else {error})
 }
 
+// A chat draft must be visible to the existing verifier. A small hidden card's
+// PTY can crop it even though the provider received every byte. Reserve a bounded
+// surface for this send, then restore only geometry still owned by this request.
+struct ChatDraftGeometry {
+    terminal: Arc<LiveTerminal>,
+    original: (u16,u16),
+    expanded: (u16,u16),
+}
+fn chat_draft_geometry(original:(u16,u16),text:&str)->Result<Option<(u16,u16)>> {
+    let rows=|columns:u16|text.split('\n').map(|line| {
+        // Conservatively allow two cells per scalar without adding a new
+        // Unicode dependency. Hard line breaks still consume their own row.
+        (line.chars().count().saturating_mul(2)+4).div_ceil(usize::from(columns)).max(1)
+    }).sum::<usize>().saturating_add(12);
+    if rows(original.1)<=usize::from(original.0) {return Ok(None);}
+    let columns=original.1.max(240);
+    let needed=rows(columns);
+    if needed>300 {bail!("Mesaj sağlayıcı girişinde bütünüyle doğrulanamayacak kadar uzun. Metni kısalt veya dosya olarak ekle.");}
+    Ok(Some((needed.saturating_mul(2).max(usize::from(original.0)).min(300) as u16,columns)))
+}
+impl ChatDraftGeometry {
+    fn prepare(terminal:&Arc<LiveTerminal>,text:&str)->Result<Option<Self>> {
+        let original=terminal.screen.lock().unwrap().screen().size();
+        let Some(expanded)=chat_draft_geometry(original,text)? else {return Ok(None);};
+        if resize_terminal_if(terminal,&json!({"rows":expanded.0,"cols":expanded.1}),Some(original))?==false {return Ok(None);}
+        Ok(Some(Self {terminal:terminal.clone(),original,expanded}))
+    }
+}
+impl Drop for ChatDraftGeometry {
+    fn drop(&mut self) {
+        if !self.terminal.exited.load(Ordering::SeqCst) {
+            let _=resize_terminal_if(&self.terminal,&json!({"rows":self.original.0,"cols":self.original.1}),Some(self.expanded));
+        }
+    }
+}
+
 fn submit_chat_draft(
     core: &Core,
     args: &Value,
@@ -3195,8 +3237,10 @@ fn submit_chat_draft(
     operation: Option<&str>,
 ) -> Result<u64> {
     // Codex may treat Enter as part of the paste burst until the draft is rendered.
-    let timeout = match get(core,args)?.provider.as_str() {"codex"=>2,"claude"=>15,_=>8};
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    // Loaded desktop sessions can echo a complete draft later than two seconds.
+    // Every provider gets the same bounded render budget, with the same exact
+    // text/input ownership checks. Silence never authorizes submission.
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut expansion_attempted = false;
     std::thread::sleep(Duration::from_millis(150));
     loop {
@@ -3436,6 +3480,24 @@ mod tests {
             approval.process(format!("\x1b[?2004hPermission request\r\n$ echo generated\r\n> 1. Yes\r\n{descriptions}  2. No\r\nEnter to select · Esc to cancel").as_bytes());
             assert_ne!(terminal_prompt(approval.screen(),provider).unwrap().kind,"question","a long approval must not become a generic question");
         }
+    }
+
+    #[test]
+    fn chat_geometry_expands_only_long_drafts_and_is_bounded() {
+        assert_eq!(chat_draft_geometry((36,120),"Generated short input").unwrap(),None);
+        let text=(0..27).map(|n|format!("Generated row {n} | value | result")).collect::<Vec<_>>().join("\n");
+        let expanded=chat_draft_geometry((24,80),&text).unwrap().unwrap();
+        assert!(expanded.0>27 && expanded.0<=300);assert_eq!(expanded.1,240);
+        assert!(chat_draft_geometry((24,80),&"Generated\n".repeat(301)).is_err());
+    }
+
+    #[test]
+    fn composer_clips_at_the_indented_frame_not_an_older_wider_render() {
+        let text="x".repeat(44);
+        let border="─".repeat(46);
+        let mut parser=vt100::Parser::new(12,100,0);
+        parser.process(format!("\x1b[?2004h  {border}old\r\n  ❯ {text}old\r\n  {border}old\r\n? for shortcuts").as_bytes());
+        assert_eq!(provider_composer(parser.screen()).unwrap().0,text);
     }
 
     #[test]

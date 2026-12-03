@@ -12,6 +12,16 @@ async function openDatabaseConnections(back=null,selected=null) {
   if(!root.isConnected)return;loading.remove();
   const catalog=el("div","database-catalog"),editor=el("div","database-editor");root.append(catalog,editor);
   const items=status.items||[];
+  const remove=saved=>{
+    modal(tr("Bağlantıyı kaldır")+" · "+saved.name,
+      el("p","help",tr("Bu kayıt ve kasadaki bağlantı dizesi Workflow’dan kaldırılır. Veritabanındaki veriler korunur.")),async()=>{
+        await api("database","remove",{id:saved.id,revision:saved.revision});
+        await refreshSidebarTools().catch(()=>{});
+        await openDatabaseConnections(back);
+        toast(tr("Bağlantı kaldırıldı."));
+      },tr("Kaldır"),()=>openDatabaseConnections(back,saved.id));
+    $("#dialog-footer .primary").classList.replace("primary","danger");
+  };
   const edit=saved=>{
     editor.replaceChildren();catalog.querySelectorAll("button[data-id]").forEach(b=>b.classList.toggle("selected",b.dataset.id===saved?.id));
     const form=el("section","atlassian-connection");form.dataset.kind="database";
@@ -51,7 +61,7 @@ async function openDatabaseConnections(back=null,selected=null) {
       finally{connection.value="";args.connectionString="";controls.forEach(n=>{if(n.isConnected)n.disabled=false;});}
     };
     actions.append(button(tr("Test et"),()=>act("test")),button(tr("Kaydet"),()=>act("save"),"primary"));
-    if(saved)actions.append(button(tr("Bağlantıyı kaldır"),()=>act("remove"),"danger"));
+    if(saved)actions.append(button(tr("Bağlantıyı kaldır"),()=>remove(saved),"danger"));
     form.append(field(tr("Bağlantı adı"),name),field(tr("Veritabanı türü"),engine),field(tr("Bağlantı dizesi"),connection),
       el("p","help",tr("SQL Server: ADO.NET bağlantı dizesi. PostgreSQL: URI veya anahtar=değer biçimi. TLS sertifikası doğrulanır.")),permissions,projects,
       el("p","help",tr("Yeni izinler yeni isteklere uygulanır. Başlamış bir SQL işlemi sunucuda tamamlanmış olabilir; sonucu belirsiz işlem otomatik tekrarlanmaz.")),message,actions);
@@ -60,8 +70,12 @@ async function openDatabaseConnections(back=null,selected=null) {
   const paintCatalog=()=>{
     catalog.replaceChildren();
     for(const saved of items){
+      const entry=el("div","database-entry-group");
       const row=button("",()=>edit(saved),"database-entry");row.dataset.id=saved.id;
-      row.append(el("strong","",saved.name),el("small","",saved.engine==="sqlserver"?"SQL Server":"PostgreSQL"));catalog.append(row);
+      row.append(el("strong","",saved.name),el("small","",saved.engine==="sqlserver"?"SQL Server":"PostgreSQL"));
+      const discard=button("×",()=>remove(saved),"icon quiet database-entry-remove",tr("Bağlantıyı kaldır"));
+      discard.setAttribute("aria-label",tr("Bağlantıyı kaldır")+" · "+saved.name);discard.dataset.removeConnection=saved.id;
+      entry.append(row,discard);catalog.append(entry);
     }
     catalog.append(button("+ "+tr("Yeni bağlantı"),()=>edit(null),"quiet"));
   };

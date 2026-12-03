@@ -171,6 +171,14 @@ pub(crate) fn reset_history(core: &Core) {
     core.emit("notifications-updated",state.snapshot());
 }
 
+pub(crate) fn forget_sessions(core: &Core, ids: &std::collections::BTreeSet<String>) {
+    let mut state=core.notifications.lock().unwrap();
+    state.entries.retain(|entry|!ids.contains(&entry.session_id));
+    state.revision+=1;
+    state.desktop_current=None;
+    core.emit("notifications-updated",state.snapshot());
+}
+
 pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value> {
     let is_foreground = foreground(core);
     let mut state = core.notifications.lock().unwrap();

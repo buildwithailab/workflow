@@ -3,13 +3,17 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
   const assert = require("assert/strict"), http = require("http"), fs = require("fs"), path = require("path"), {randomBytes} = require("crypto");
   const credential = () => randomBytes(24).toString("hex");
   let secret = credential(), previous = secret, mode = "ok", requests = [], pending;
+  const scopedSecrets=new Map();
   const key = "SAMPLE-" + (1 + require("crypto").randomInt(100000)), pageId = String(1 + require("crypto").randomInt(100000));
   let foreignCalls = 0;
   const foreign = http.createServer((req,res) => {foreignCalls++; res.end("{}");});
   await new Promise(resolve => foreign.listen(0,"127.0.0.1",resolve));
-  const server = http.createServer((req,res) => {
+  const serviceState=new Map();
+  const server = http.createServer(async(req,res) => {
     const url = new URL(req.url,"http://127.0.0.1");
-    requests.push({method:req.method,path:url.pathname,query:url.searchParams,authorized:req.headers.authorization === (url.pathname.startsWith("/fortify/")?"FortifyToken ":"Bearer ") + secret});
+    const selectedSecret=scopedSecrets.get(url.pathname.split('/')[1])||secret;
+    requests.push({method:req.method,path:url.pathname,query:url.searchParams,authorized:req.headers.authorization === (url.pathname.startsWith("/fortify/")?"FortifyToken ":"Bearer ") + selectedSecret});
+    if(await require('./service-request-integration.cjs').fixture(req,res,url,selectedSecret,requests[requests.length-1].authorized,serviceState))return;
     if (mode === "hold" && url.pathname.endsWith("/search")) { pending = () => {res.setHeader("Content-Type","application/json");res.end(JSON.stringify({issues:[],total:0}));};return; }
     if (mode === "redirect") {res.writeHead(302,{Location:"http://127.0.0.1:"+foreign.address().port});res.end();return;}
     if (mode === "html") {res.end("<html>Sign in</html>");return;}
@@ -43,7 +47,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     else if(url.pathname.endsWith("/pull-requests/1")) value={id:1,version:2,title:"Generated review",description:"Generated description",fromRef:{displayId:"feature",repository:{slug:"sample",project:{key:"SAMPLE"}}},toRef:{displayId:"main",repository:{slug:"sample",project:{key:"SAMPLE"}}},author:{user:{displayName:"Generated author",emailAddress:"not-returned@localhost"}}};
     else {res.writeHead(404);res.end();return;}
     if (mode === "reflect" && value.fields) value.fields.description = secret;
-    res.end(JSON.stringify(value));
+    res.end(mode==='scope-reflect'?JSON.stringify(value).replaceAll('Generated',selectedSecret):JSON.stringify(value));
   });
   await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
   const address = kind => "http://127.0.0.1:"+server.address().port+"/"+kind;
@@ -201,6 +205,23 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     mode="ok";
     for (const session of sessions) assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).error,"all providers lose revoked access");
     previous=secret;secret=credential();await save("jira");await save("confluence");await save("sonarqube");await save("fortify");await save("bitbucket");
+    const scopedCalls=[['jira','jira_read_issue',{key}],['confluence','confluence_read_page',{pageId}],['bitbucket','bitbucket_list_repositories',{}],['sonarqube','sonarqube_read_issues',{project:'generated'}],['fortify','fortify_read_issue',{issueId:23}]];
+    for(const [kind] of scopedCalls){const token=credential();scopedSecrets.set(kind,token);await api('atlassian','save',{kind,baseUrl:address(kind),token});}
+    mode='scope-reflect';const scopedStart=requests.length;
+    for(const session of sessions){
+      const capabilities=await mcp(session.id,'connection_capabilities',{});assert(!capabilities.error);
+      assert.equal(capabilities.result.services.length,6);assert.equal(capabilities.result.credentialsExportSupported,false);
+      for(const [kind,method,args] of scopedCalls){const response=await mcp(session.id,method,args);assert(!response.error,'saved service routing must work for every provider');for(const token of scopedSecrets.values())assert(!JSON.stringify(response).includes(token),'no saved token may appear in model-visible service content');assert(capabilities.result.services.find(s=>s.service===kind).configured);}
+    }
+    assert(requests.slice(scopedStart).every(r=>r.authorized),'each service must use its own saved token, never another connection credential');
+    mode='ok';
+    for(const [kind,method,args] of scopedCalls){
+      await api('atlassian','remove',{kind});
+      for(const session of sessions){assert((await mcp(session.id,method,args)).error,'all three providers must lose removed service access');const capabilities=await mcp(session.id,'connection_capabilities',{});assert.equal(capabilities.result.services.find(s=>s.service===kind).configured,false);for(const [other] of scopedCalls.filter(([k])=>k!==kind))assert.equal(capabilities.result.services.find(s=>s.service===other).configured,true);}
+      await api('atlassian','save',{kind,baseUrl:address(kind),token:scopedSecrets.get(kind)});
+    }
+    console.log('PASS all three providers: five distinct saved service tokens, shared capability discovery, reflected credential redaction and per-service removal without cross-service credential fallback');
+    await require('./service-request-integration.cjs').test({api,mcp,sessions,project,address,scopedSecrets,requests});
     fs.unlinkSync(path.join(project,"provider-mcp-client-fixture"));
     for (const session of sessions) {
       assert((await mcp(session.id,"jira_search",{jql:"text ~ generated"})).result);
@@ -225,7 +246,7 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
         if(entry.isDirectory()) audit(file);
         else if(entry.isFile()) {
           let bytes;try {bytes=fs.readFileSync(file);} catch(e) {if(e.code==="ENOENT")continue;throw e;}
-          assert(!bytes.includes(Buffer.from(secret))&&!bytes.includes(Buffer.from(previous)),"integration credentials must not be saved in profile files");
+          assert([secret,previous,...scopedSecrets.values()].every(token=>!bytes.includes(Buffer.from(token))),"integration credentials must not be saved in profile files");
         }
       }
     }

@@ -4,6 +4,25 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+test("Safari external open is Mac-only and leaves the automated browser unchanged",async()=>{
+  const source=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
+  const handler=source.slice(source.indexOf('$("#browser-safari").hidden'),source.indexOf('$("#browser-session").onchange'));
+  for(const platform of ["Win32","MacIntel"]){
+    const nodes={"#browser-safari":{},"#address":{value:"https://example.invalid/generated"},"#browser-notice":{}};
+    const calls=[];const original={id:require("node:crypto").randomUUID(),mode:"embedded",picking:true,url:"https://example.invalid/old"};
+    const context=vm.createContext({navigator:{platform},$:(selector)=>nodes[selector],busy:(_button,fn)=>fn,
+      tr:text=>text,toast:()=>{},focusId:require("node:crypto").randomUUID(),browserPage:original,
+      api:async(...args)=>{calls.push(args);return {external:true,browser:"safari",automationSupported:false};}});
+    vm.runInContext(handler,context);
+    assert.equal(nodes["#browser-safari"].hidden,platform==="Win32");
+    if(platform==="MacIntel"){
+      await nodes["#browser-safari"].onclick();assert.equal(calls[0][1],"external");assert.equal(calls[0][2].browser,"safari");
+      assert.equal(context.browserPage,original);assert.equal(original.picking,true);
+      context.focusId=null;await assert.rejects(nodes["#browser-safari"].onclick(),/oturum seç/);assert.equal(calls.length,1);
+    }
+  }
+});
+
 test("native navigation errors replace old JSON and recover through a subsequent successful poll", async () => {
   const source = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
   const pick = source.slice(source.indexOf("function paintPick()"), source.indexOf('$("#clear-pick").onclick'));

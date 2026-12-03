@@ -64,6 +64,7 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
       const run=await api("terminal","start",{id:session.id});
       await until(async()=>(await api("terminal","mcp_status",{id:session.id})).catalogRequested,provider+" discovers Database and Fortify tools");
       const catalog=await mcp(session.id,"database_list_connections",{});assert.equal(catalog.result.items.length,2);
+      const capabilities=await mcp(session.id,"connection_capabilities",{});assert(!capabilities.error);assert.equal(capabilities.result.services.find(s=>s.service==="database").configured,true);assert.equal(capabilities.result.credentialsExportSupported,false);assert(!JSON.stringify(capabilities).includes(opaque)&&!JSON.stringify(capabilities).includes(pgPassword));
       assert(!JSON.stringify(catalog).includes(opaque)&&!JSON.stringify(catalog).includes(pgPassword));
       for(const connection of [sql,pgConnection]){
         const schema=connection.engine==="sqlserver"?"dbo":"public";
@@ -80,6 +81,7 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
       const blocked=await api("app","create_session",{projectId:other.id,provider,workspaceMode:"direct",tools:true});
       await api("terminal","start",{id:blocked.id});await until(()=>fs.existsSync(path.join(data,"leases",blocked.id+".json")),provider+" blocked project lease");
       assert.equal((await mcp(blocked.id,"database_list_connections",{})).result.items.length,0);
+      const blockedCapabilities=await mcp(blocked.id,"connection_capabilities",{});assert.equal(blockedCapabilities.result.services.find(s=>s.service==="database").configured,false);
       const count=requests.length;assert((await mcp(blocked.id,"database_read",{connectionId:sql.id,object:"generated_sample"})).error);assert.equal(requests.length,count);
       await api("terminal","stop",{id:blocked.id});
       assert.equal((await api("terminal","attach",{id:session.id})).runId,run.runId,"database calls never replace the provider conversation");
@@ -115,9 +117,19 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
     const revision=sql.revision;sql=(await patch(sql,{schema:true,read:true,sql:false})).connection;
     await assert.rejects(api("database","remove",{id:sql.id,revision}));
     mode="hold";const held=mcp(owner,"database_read",{connectionId:sql.id,object:"generated_sample"});await until(()=>pending!==null,"held database read");
-    await api("database","remove",{id:sql.id,revision:sql.revision});const release=pending;pending=null;mode="ok";release();assert((await held).error,"revocation rejects an in-flight result");
+    await page().evaluate(id=>openDatabaseConnections(null,id),sql.id);
+    await page().locator('[data-remove-connection="'+sql.id+'"]').click();
+    await page().locator("#dialog").getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal((await api("database","status")).items.length,2,"cancel leaves both saved connections intact");
+    await page().evaluate(()=>openDatabaseConnections());
+    await page().locator('[data-remove-connection="'+sql.id+'"]').click();
+    await page().locator("#dialog").getByRole("button",{name:"Remove",exact:true}).click();
+    await until(async()=>(await api("database","status")).items.length===1,"catalog removal deletes only the selected connection");
+    const release=pending;pending=null;mode="ok";release();assert((await held).error,"revocation rejects an in-flight result");
+    assert.equal((await api("database","status")).items[0].id,pgConnection.id);
     assert((await mcp(owner,"database_read",{connectionId:sql.id,object:"generated_sample"})).error);
     for(const session of sessions)assert((await mcp(session.id,"database_read",{connectionId:sql.id,object:"generated_sample"})).error);
+    await page().locator("#dialog-close").click();
     await stop();await start("",data,{WORKFLOW_TEST_MCP_CATALOG_ONLY:"1"});
     const persisted=(await api("database","status")).items;assert.equal(persisted.length,1);assert.equal(persisted[0].id,pgConnection.id);
     for(const item of persisted)await api("database","remove",{id:item.id,revision:item.revision});

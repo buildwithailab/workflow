@@ -390,7 +390,8 @@ function sidebarFolders(pid) {
   for (const s of db.sessions) {
     if (s.projectId === pid) (s.archived ? archived : visible).add(s.folderId || "");
   }
-  return folderOptions(pid).filter((folder) => visible.has(folder.id) || !archived.has(folder.id));
+  return folderOptions(pid).filter((folder) => visible.has(folder.id) ||
+    (!archived.has(folder.id) && (folder.id ? !foldersFor(pid).find(f=>f.id===folder.id)?.hidden : !db.projects.find(p=>p.id===pid)?.generalFolderHidden)));
 }
 function folderLayoutKey(project = projectId, folder = folderId) {
   return JSON.stringify([project, folder]);
@@ -598,17 +599,15 @@ function renderSessionList() {
       el("span", "folder-count", count),
     );
     row.append(choose);
-    if (selected && (count || key)) {
+    if (selected) {
       if (key) {
         const menu = workspaceMenuButton(tr("Klasör ayarları"), () => folderMenu(key, folder.label), "icon quiet");
         menu.dataset.folderMenu = folder.id;
         row.append(menu);
       } else {
-        const label = tr("Klasörü arşive taşı");
-        const archive = button("", () => {}, "icon quiet folder-archive-button", label);
-        archive.setAttribute("aria-label", label);
-        archive.onclick = busy(archive, () => archiveFolder(folder.label, folderMembers(null)));
-        row.append(archive);
+        const menu = workspaceMenuButton(tr("Klasör ayarları"), () => folderMenu(null, folder.label), "icon quiet");
+        menu.dataset.folderMenu = "";
+        row.append(menu);
       }
     }
     children.hidden = !expanded;
@@ -696,20 +695,25 @@ function folderMenu(key, name) {
   const pid = projectId;
   const members = folderMembers(key);
   return [
-    button(tr("Klasörü yeniden adlandır"), () => folderNameDialog(key, name)),
-    ...(members.length ? [button(tr("Klasörü arşive taşı"), () => archiveFolder(name, members))] : []),
-    button(tr("Klasörü kaldır"), () => modal(tr("Klasörü kaldır"),
+    ...(key ? [button(tr("Klasörü yeniden adlandır"), () => folderNameDialog(key, name))] : []),
+    button(tr("Klasörü arşive taşı"), () => archiveFolder(name, members, key)),
+    ...(key ? [button(tr("Klasörü kaldır"), () => modal(tr("Klasörü kaldır"),
       el("p", "help", tr("Oturumlar Genel klasörüne taşınacak.")), async () => {
         await api("app", "folder_remove", { projectId: pid, folderId: key });
         collapsedSessionFolders.delete(folderLayoutKey(pid, key));
         await sync();
         if (pid === projectId) selectFolder(null);
-      }, tr("Kaldır"))),
+      }, tr("Kaldır")))] : []),
+    button(tr("Klasörü ve oturumları sil"), () => deleteRecords({scope:"folder",projectId:pid,folderId:key},name), "danger"),
   ];
 }
 
-async function archiveFolder(name, members) {
-  if (!members.length) return;
+async function archiveFolder(name, members, key = folderId) {
+  if (!members.length) {
+    await api("app","folder_hide",{projectId,folderId:key});
+    await sync();
+    return;
+  }
   const state = await api("app", "state");
   const runs = await Promise.all(members.map((member) => archiveProcesses(member, state)));
   if (runs.some(({ terminal, preview }) => terminal || preview)) {
@@ -778,6 +782,13 @@ $("#project-rules").onclick = () => {
 $("#remove-project").onclick = () => {
   const p = project();
   if (!p) return;
+  modal(tr("Proje seçenekleri") + " · " + p.name, [
+    button(tr("Projeyi listeden kaldır"),()=>removeProject(p)),
+    button(tr("Projeyi ve oturumlarını sil"),()=>deleteRecords({scope:"project",projectId:p.id},p.name),"danger"),
+    el("p","help",tr("Ana proje klasörü ve Git dalları korunur.")),
+  ]);
+};
+function removeProject(p) {
   modal(
     tr("Projeyi listeden kaldır"),
     el("p", "help", p.name + tr(" listeden kaldırılacak. Proje dosyaları korunur. Açık oturumlarını önce durdur.")),
@@ -788,7 +799,46 @@ $("#remove-project").onclick = () => {
     },
     tr("Kaldır"),
   );
-};
+}
+
+async function deleteRecords(scope, name, fromHistory=false) {
+  const preview=await api("record_delete","preview",scope);
+  const box=el("div","delete-records");
+  box.append(el("p","",tr("{count} oturumun Workflow geçmişi, ekleri ve oluşturulmuş ayrı çalışma alanları kalıcı olarak silinecek.",{count:preview.sessions.length})),
+    el("p","help",tr("Ana proje klasörü ve Git dalları korunur.")),
+    el("p","help",tr("Çalışan seçili terminaller ve önizlemeler durdurulur; tarayıcı sekmeleri kapatılır. Bu işlem geri alınamaz.")),
+    el("p","help",tr("Sağlayıcının kendi hesabındaki konuşma geçmişi bu işlemden etkilenmez.")));
+  const title=tr(scope.scope==="project"?"Projeyi ve oturumlarını sil":scope.scope==="folder"?"Klasörü ve oturumları sil":"Oturumu kalıcı sil");
+  modal(title + " · " + name,box,async()=>{
+    const state=await api("app","state");
+    for(const member of preview.sessions) {
+      const current=state.sessions.find(s=>s.id===member.id);
+      if(!current)continue;
+      const {terminal,preview:runningPreview}=await archiveProcesses(current,state);
+      await stopArchiveProcesses(member.id,terminal,runningPreview);
+      const pages=(await api("browser","tabs",{sessionId:member.id})).tabs || [];
+      for(const page of pages)await api("browser","close",{sessionId:member.id,pageId:page.id});
+    }
+    // Let final PTY output drain before the backend removes transcript files.
+    if(preview.running)await new Promise(resolve=>setTimeout(resolve,300));
+    await api("record_delete","delete",{...scope,revision:preview.revision,confirmation:"DELETE"});
+    const removed=new Set(preview.sessions.map(s=>s.id));
+    for(const [pid,id] of Object.entries(projectFocus))if(removed.has(id)||scope.scope==="project"&&pid===scope.projectId)delete projectFocus[pid];
+    for(const key of Object.keys(folderLayout)) {
+      const [pid,fid]=JSON.parse(key);
+      if(pid===scope.projectId&&(scope.scope==="project"||scope.scope==="folder"&&fid===(scope.folderId||null))){delete folderLayout[key];collapsedSessionFolders.delete(key);}
+      else if(removed.has(folderLayout[key].focusId))folderLayout[key].focusId=null;
+    }
+    if(scope.scope==="project")delete projectFolders[scope.projectId];
+    else if(scope.scope==="folder"&&projectFolders[scope.projectId]===(scope.folderId||null))projectFolders[scope.projectId]=null;
+    for(const id of removed){activity.delete(id);delete previews[id];}
+    await sync();refreshPanel().catch(error);await refreshSidebarTools().catch(()=>{});
+    remember();
+    toast(tr("Seçili kayıtlar kalıcı olarak silindi."));
+    if(fromHistory)archiveList();
+  },tr("Kalıcı olarak sil"));
+  $("#dialog-footer .primary").classList.replace("primary","danger");
+}
 async function editProjectInstructions(project) {
   const saved = await api("app", "project_instructions_read", { projectId: project.id });
   const editor = el("textarea");
@@ -2285,6 +2335,7 @@ function sessionMenu(id) {
     ...(!s.login ? [button(tr("Çalışma alanını yeniden tara"), () => rescanSessionFiles(id))] : []),
     ...(!s.login ? [button(tr("Workflow araç bağlantısı"), () => showWorkflowTools(s))] : []),
     button(tr("Arşive taşı"), () => archiveSession(id)),
+    button(tr("Oturumu kalıcı sil"), () => deleteRecords({scope:"session",projectId:s.projectId,id},s.name), "danger"),
   ];
 }
 async function showWorkflowTools(s) {
@@ -3818,7 +3869,8 @@ function archiveList() {
       await sync();
       selectSession(s.id);
     });
-    row.append(title, button(tr("Geçmiş"), () => showTranscript(s.id, true)), action);
+    row.append(title, button(tr("Geçmiş"), () => showTranscript(s.id, true)), action,
+      button(tr("Sil"),()=>deleteRecords({scope:"session",projectId:s.projectId,id:s.id},s.name,true),"danger"));
     if (hasUnmovedArchive(s)) {
       const move = button(tr("Klasörü arşive taşı"), () => {}, "legacy-archive-move");
       move.onclick = busy(move, () => archiveSession(s.id, true));
@@ -5683,6 +5735,13 @@ $("#address").addEventListener("keydown", (e) => {
 $("#browser-chrome").onclick = busy($("#browser-chrome"), () =>
   openAddress("chrome"),
 );
+$("#browser-safari").hidden = !/Mac/.test(navigator.platform);
+$("#browser-safari").onclick = busy($("#browser-safari"), async () => {
+  if (!focusId) throw Error(tr("Önce bir oturum seç"));
+  await api("browser","external",{sessionId:focusId,browser:"safari",url:$("#address").value || browserPage?.url || ""});
+  const notice=tr("Sayfa Safari’de açıldı. Öğe seçme ve otomasyon için dahili tarayıcıyı veya Chrome’u kullan.");
+  $("#browser-notice").textContent=notice;toast(notice);
+});
 $("#browser-session").onchange = (e) => selectSession(e.target.value);
 $("#browser-mode").onchange = () => {
   if (browserPage && $("#address").value) openAddress().catch(error);
