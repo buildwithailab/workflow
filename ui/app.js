@@ -2154,17 +2154,10 @@ async function conversationFromLogin(id) {
   await sync();
   await toggleTerminal(id);
 }
-function confirmSharingWarnings(scan, force = false) {
-  if (scan.remembered) return Promise.resolve({ proceed:true, remember:true });
+function showSharingWarnings(scan) {
   const { files, truncated } = scan;
-  if (!force && !files.length && !truncated) return Promise.resolve({ proceed:true, remember:scan.rememberAvailable && scan.rememberDefault });
-  const dialog = el("dialog");
-  const title = el("h2", "", tr(files.length ? "Hassas olabilecek proje dosyaları" : truncated ? "Dosya taraması eksik kaldı" : "Çalışma alanı taraması"));
-  title.id = "sharing-warning-title";
-  dialog.setAttribute("aria-labelledby", title.id);
-  const header = el("header", "dialog-header");
-  header.append(title);
-  const body = el("div", "dialog-body");
+  const title = tr(files.length ? "Hassas olabilecek proje dosyaları" : truncated ? "Dosya taraması eksik kaldı" : "Çalışma alanı taraması");
+  const body = el("div");
   if (files.length) {
     body.append(el("p", "help", tr("Bu dosyalar kimlik bilgileri içerebilir. Sağlayıcı kendi araçlarıyla çalışma alanındaki dosyalara erişebilir.")));
     const list = el("ul");
@@ -2174,42 +2167,14 @@ function confirmSharingWarnings(scan, force = false) {
     body.append(el("p", "help", tr("Taranan kısımda hassas olabilecek dosya bulunmadı.")));
   }
   if (truncated) body.append(el("p", "help", tr("Bazı dosyalar tam olarak taranamadı.")));
-  const remember = el("input");
-  remember.type = "checkbox";
-  remember.id = "sharing-remember";
-  remember.checked = !!scan.rememberAvailable && !!scan.rememberDefault;
-  remember.disabled = !scan.rememberAvailable;
-  const label = el("label", "help");
-  label.append(remember, document.createTextNode(" " + tr("Bu oturum yeniden açılırken taramayı tekrarlama")));
-  body.append(label, el("p", "help", tr("Bu seçim yalnız Workflow açıkken hatırlanır. Sonradan eklenen veya değiştirilen dosyalar için otomatik uyarı verilmez. Oturum menüsünden yeniden tarayabilirsin. Geri alma doğrulaması korunur.")));
-  if (!scan.rememberAvailable) body.append(el("p", "help", tr("Bu oturumda taramayı atlama kullanılamıyor; her başlangıçta yeniden taranır.")));
-  const footer = el("footer", "dialog-footer");
-  const cancel = button(tr("Vazgeç"), () => dialog.close());
-  cancel.autofocus = true;
-  footer.append(cancel, button(tr("Devam et"), () => dialog.close("continue"), "primary"));
-  dialog.append(header, body, footer);
-  document.body.append(dialog);
-  hideBrowser();
-  return new Promise((resolve) => {
-    dialog.addEventListener("close", () => {
-      dialog.remove();
-      scheduleViewport();
-      resolve({ proceed:dialog.returnValue === "continue", remember:remember.checked && !remember.disabled });
-    }, { once: true });
-    dialog.showModal();
-  });
+  modal(title,body);
+  $("#dialog-footer button").textContent=tr("Kapat");
 }
 async function rescanSessionFiles(id) {
-  let scan;
   try {
-    scan = await api("app", "sharing_warnings", { sessionId:id, forLaunch:true, force:true });
-    const decision = await confirmSharingWarnings(scan, true);
-    if (decision.proceed) {
-      await api("app", "sharing_review_accept", { sessionId:id, ticket:scan.reviewTicket, remember:decision.remember });
-      toast(tr("Dosya taraması tamamlandı"));
-    } else await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket });
+    const scan = await api("app", "sharing_warnings", { sessionId:id });
+    showSharingWarnings(scan);
   } catch (e) {
-    if (scan) await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket }).catch(()=>{});
     error(e);
   }
 }
@@ -2223,24 +2188,13 @@ async function toggleTerminal(id) {
   starting.add(id);
   renderCards();
   if (shownChatId === id) paintChatComposer(session(id), chatView(id));
-  let scan, launched = false;
   try {
-    const args = { id };
-    if (!session(id)?.login) {
-      scan = await api("app", "sharing_warnings", { sessionId:id, forLaunch:true });
-      const decision = await confirmSharingWarnings(scan);
-      if (!decision.proceed) return;
-      args.sharingReview = scan.reviewTicket;
-      args.rememberReview = decision.remember;
-    }
-    const snapshot = await api("terminal", "start", args);
-    launched = true;
+    const snapshot = await api("terminal", "start", { id });
     await sync();
     const v = views.get(id);
     if (v) await attach(v, session(id));
     return snapshot;
   } finally {
-    if (scan && !launched) await api("app", "sharing_review_cancel", { sessionId:id, ticket:scan.reviewTicket }).catch(()=>{});
     starting.delete(id);
     renderCards();
     if (shownChatId === id) paintChatComposer(session(id), chatView(id));
@@ -2921,7 +2875,6 @@ function remember() {
       folderLayout,
       collapsedSessionFolders: [...collapsedSessionFolders],
       panel,
-      changesPreference,
       noLeft: document.body.classList.contains("no-left"),
       noRight: document.body.classList.contains("no-right"),
       showProviders: !$("#providers-section").hidden,
@@ -4145,9 +4098,9 @@ $("#show-providers").onclick = () => {
   fitTerminals();
 };
 
-async function openPanel(tab, reveal = true) {
-  if (tab === "git") {
-    changesPreference = "git";
+async function openPanel(tab, reveal = true, changesView = "git") {
+  if (tab === "git" || tab === "changes") {
+    changesPreference = changesView === "session" ? "session" : "git";
     changesHistory = false;
     tab = "changes";
   }
@@ -4284,7 +4237,7 @@ async function showSummaryDiff(sid, path, row, token) {
         changesPreference = "session";
         changesHistory = false;
         changeSelection = { kind: "session", path, scope: sid };
-        await openPanel("changes");
+        await openPanel("changes", true, "session");
       }, "quiet"));
   } catch (e) {
     if (current())
@@ -6072,9 +6025,6 @@ async function initialize() {
       folderId = typeof saved.folderId === "string" ? saved.folderId : null;
       if (projectId && focusId) projectFocus[projectId] = focusId;
       panel = saved.panel || "browser";
-      if (["git", "session"].includes(saved.changesPreference))
-        changesPreference = saved.changesPreference;
-      else if (saved.panel === "changes") changesPreference = "session";
       document.body.classList.toggle("no-left", !!saved.noLeft);
       document.body.classList.toggle("no-right", !!saved.noRight);
       $("#providers-section").hidden = !saved.showProviders;

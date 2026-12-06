@@ -6,7 +6,7 @@ module.exports=async function testChatDraftVerification({start,stop,api,until,sl
   try {
     const window=page(),inputDirectory=path.join(data,"test-input");fs.mkdirSync(inputDirectory,{recursive:true});
     const skip=window.locator("#dialog").getByRole("button",{name:"Skip",exact:true});if(await skip.isVisible())await skip.click();
-    for(const [provider,mode]of [["codex","normal"],["claude","expand"],["copilot","normal"],["codex","delayed"],["claude","delayed"],["copilot","delayed"],["claude","no-hint"],["claude","duplicate"],["claude","interrupted"],["codex","no-echo"],["claude","no-echo"],["copilot","no-echo"]]) {
+    for(const [provider,mode]of [["codex","history"],["claude","history"],["copilot","history"],["codex","history-multiline"],["claude","history-multiline"],["copilot","history-multiline"],["codex","normal"],["claude","expand"],["copilot","normal"],["codex","delayed"],["claude","delayed"],["copilot","delayed"],["claude","no-hint"],["claude","duplicate"],["claude","interrupted"],["codex","no-echo"],["claude","no-echo"],["copilot","no-echo"]]) {
       const folder=path.join(temporary,"draft-"+provider+"-"+mode);fs.mkdirSync(folder);
       fs.writeFileSync(path.join(folder,"chat-terminal-fixture"),"");fs.writeFileSync(path.join(folder,"chat-draft-mode.txt"),mode);
       if(mode==="interrupted"||mode==="no-echo")fs.writeFileSync(path.join(folder,"chat-draft-hold-fixture"),"");
@@ -17,7 +17,7 @@ module.exports=async function testChatDraftVerification({start,stop,api,until,sl
       await window.evaluate(async id=>{await window.workflow.refresh();window.workflow.selectSession(id,true);},session.id);
       await window.locator("#session-chat-view").click();await window.locator("#chat-start").click();
       const ticket=await until(async()=>(await api("chat","interaction",{id:session.id})).ticket,provider+" ready before generated draft");
-      const text=Array.from({length:mode==="no-echo"?1:5},(_,i)=>"Generated request line "+i+" with Türkçe and emoji 🌱").join("\n");
+      const text=Array.from({length:mode==="no-echo"||mode==="history"?1:mode==="history-multiline"?2:5},(_,i)=>(mode==="history"?"1. ":"")+"Generated request line "+i+" with Türkçe and emoji 🌱").join("\n");
       await window.locator("#chat-input").fill(text);
       const send=()=>api("chat","send",{id:session.id,...ticket,text});
       const wire=()=>fs.existsSync(wirePath)?fs.readFileSync(wirePath,"utf8"):"";
@@ -53,8 +53,9 @@ module.exports=async function testChatDraftVerification({start,stop,api,until,sl
           // ConPTY emits CR for Codex Shift+Enter records; POSIX keeps the
           // multiline body inside one bracketed paste. Both submit only once.
           const windowsCodex=provider==="codex"&&process.platform==="win32";
-          await until(()=>submissions()===(windowsCodex?5:1)&&fs.existsSync(path.join(inputDirectory,provider+"-chat.bin")),provider+" exact verified draft was submitted once");
-          assert.equal(pastes(),mode==="expand"?2:windowsCodex?5:1);
+          const packets=windowsCodex?text.split("\n").length:1;
+          await until(()=>submissions()===packets&&fs.existsSync(path.join(inputDirectory,provider+"-chat.bin")),provider+" exact verified draft was submitted once");
+          assert.equal(pastes(),mode==="expand"?2:packets);
           const live=await api("terminal","attach",{id:session.id});assert.equal(live.runId,ticket.runId);
           if(mode==="expand")assert(wire().startsWith("\x1b[200~"+text.replaceAll("\n","\r")+"\x1b[201~"));
         }

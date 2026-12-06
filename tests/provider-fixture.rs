@@ -235,14 +235,16 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
     }
     let native = provider != "codex";
     let dim_hint=provider=="claude" && env::current_dir()?.join("chat-hint-fixture").is_file();
-    let ready = "\x1b[?2004h\x1b[2J\x1b[H› Ask Codex to do anything\x1b[1;3H";
+    let draft_mode=fs::read_to_string(env::current_dir()?.join("chat-draft-mode.txt")).unwrap_or_default();
+    let history=if draft_mode.starts_with("history") {"Would you like to run the following command?\r\n$ printf generated\r\n❯ 1. Yes, proceed\r\n  2. No\r\nEnter to confirm - Esc to cancel\r\n"}else{""};
+    let ready = format!("\x1b[?2004h\x1b[2J\x1b[H{history}› Ask Codex to do anything\x1b[{};3H",history.lines().count()+1);
     let footer = if provider == "claude" {
         if dim_hint {"shift+tab to cycle"} else {"? for shortcuts"}
     } else {
         "Interactive · Manual Approval"
     };
     let show = |draft: &str, footer: &str| {
-        print!("\x1b[?2004h\x1b[2J\x1b[H─────────\r\n❯ {draft}\r\n─────────\r\n{footer}");
+        print!("\x1b[?2004h\x1b[2J\x1b[H{history}─────────\r\n❯ {draft}\r\n─────────\r\n{footer}");
     };
     if native {
         show(if dim_hint {"\x1b[2mTry a small change\x1b[22m"} else {""}, footer);
@@ -253,7 +255,6 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut bytes = Vec::new();
     let mut delayed_draft = false;
-    let draft_mode=fs::read_to_string(env::current_dir()?.join("chat-draft-mode.txt")).unwrap_or_default();
     let draft_directory=PathBuf::from(env::var_os("WORKFLOW_TEST_INPUT_DIR").unwrap());
     let mut paste_count=0;
     let mut packet = [0; 1024];
@@ -333,7 +334,7 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
             if draft_mode=="delayed" && paste_count==1 {std::thread::sleep(std::time::Duration::from_secs(9));}
             if native {
                 let pasted=lines.collect::<Vec<_>>();
-                if provider=="claude" && !draft_mode.is_empty() && draft_mode!="normal" && draft_mode!="delayed" && paste_count==1 {
+                if provider=="claude" && !draft_mode.is_empty() && draft_mode!="normal" && draft_mode!="delayed" && !draft_mode.starts_with("history") && paste_count==1 {
                     let line_count=pasted[0].split('\r').count();
                     let marker=format!("[Pasted text #1 +{line_count} lines]");
                     let held=env::current_dir()?.join("chat-draft-hold-fixture");
@@ -349,7 +350,7 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
                 io::stdout().flush()?;
             } else if let Some(first) = lines.next() {
                 let mut first_lines = first.lines();
-                print!("\x1b[2J\x1b[H› {}", first_lines.next().unwrap_or(""));
+                print!("\x1b[2J\x1b[H{history}› {}", first_lines.next().unwrap_or(""));
                 for line in first_lines.chain(lines) {
                     print!("\r\n  {line}");
                 }

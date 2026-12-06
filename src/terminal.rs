@@ -1432,6 +1432,38 @@ fn codex_prompt_ready(screen: &vt100::Screen) -> bool {
     empty_codex_prompt(screen) && codex_composer_unblocked(screen)
 }
 
+fn menu_block(screen:&vt100::Screen,rows:&[String],at:usize)->Option<(usize,usize)> {
+    let part=|row:usize|menu_line(&rows[row]).is_some() || (!rows[row].trim().is_empty()
+        && (rows[row].starts_with("  ") || (row>0 && screen.row_wrapped((row-1) as u16))));
+    if at>=rows.len() || !part(at) {return None;}
+    let mut first=at;
+    while first>0 && part(first-1) {first-=1;}
+    let mut end=at+1;
+    while end<rows.len() && part(end) {end+=1;}
+    Some((first,end))
+}
+
+fn codex_editable_composer(screen: &vt100::Screen) -> bool {
+    if !screen.bracketed_paste() || !codex_composer_unblocked(screen) {return false;}
+    let rows=screen.rows(0,screen.size().1).collect::<Vec<_>>();
+    let mut first=usize::from(screen.cursor_position().0);
+    // Codex indents hard line breaks; soft wraps are recorded by the VT parser.
+    // Follow only those continuations back to the editable prompt at the caret.
+    while first>0 && (screen.row_wrapped((first-1) as u16)
+        || (!rows[first].trim_start().starts_with(['›','❯','>']) && rows[first].starts_with("  "))) {
+        first-=1;
+    }
+    let Some(draft)=rows[first].trim_start().strip_prefix(['›','❯','>']) else {return false;};
+    if menu_line(draft.trim()).is_some() {
+        // An incomplete approval can have both choices before its footer arrives.
+        let (start,end)=menu_block(screen,&rows,first).unwrap_or((first,first+1));
+        let choices=rows[start..end].iter().filter_map(|row|menu_line(row).map(|(_,text,_)|text.to_ascii_lowercase())).collect::<Vec<_>>();
+        if choices.iter().any(|text|text.starts_with("yes")||text.starts_with("allow"))
+            && choices.iter().any(|text|text.starts_with("no")||text.starts_with("deny")) {return false;}
+    }
+    true
+}
+
 // Status observes the same current-screen prompts as Chat, without reading
 // transcripts or granting permission to send input.
 fn terminal_activity(screen: &vt100::Screen, provider: &str) -> (Option<&'static str>, bool) {
@@ -1621,6 +1653,10 @@ fn codex_composer_unblocked(screen: &vt100::Screen) -> bool {
         return false;
     }
     ![
+        "enter to confirm",
+        "esc to cancel",
+        "cancel with esc",
+        "esc to reject",
         "esc to interrupt",
         "ctrl+c to interrupt",
         "ctrl-c to interrupt",
@@ -1982,7 +2018,7 @@ fn codex_mcp_prompt(screen: &vt100::Screen, rows: &[String], start: usize, end: 
     // The screen may contain a completed dialog above the current composer.
     if let Some(first) = first {
         let cursor = screen.cursor_position().0 as usize;
-        if cursor > first && terminal_composer_draft(screen,"codex").is_some()
+        if cursor > first && codex_editable_composer(screen)
             && rows[first..cursor].iter().any(|line| line.to_ascii_lowercase().contains("enter to submit"))
         { return None; }
     }
@@ -2192,11 +2228,39 @@ fn copilot_path_permission(screen:&vt100::Screen,rows:&[String],start:usize,end:
 fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPrompt> {
     let rows = screen.rows(0, screen.size().1).collect::<Vec<_>>();
     let end = rows.iter().rposition(|line| !line.trim().is_empty())? + 1;
+    // A clipped MCP form can leave the caret on an indented option before its
+    // footer arrives. Attribute that caret to the form only inside its actual
+    // option block; historical MCP wording must not override an ordinary draft.
+    if provider == "codex" {
+        if let Some(prompt)=codex_mcp_prompt(screen,&rows,0,end) {
+            let cursor=usize::from(screen.cursor_position().0);
+            let form_cursor=menu_block(screen,&rows,cursor).is_some_and(|(first,last)| {
+                let options=rows[first..last].iter().filter_map(|row|menu_line(row)).collect::<Vec<_>>();
+                let field=rows[..prompt.first_row].iter().rfind(|row|!row.trim().is_empty())
+                    .and_then(|row|row.trim().strip_prefix("Field "))
+                    .and_then(|text|text.split_whitespace().next()).and_then(|text|text.split_once('/'))
+                    .is_some_and(|(current,total)|current.parse::<usize>().is_ok_and(|n|n>0)
+                        && total.parse::<usize>().is_ok_and(|n|n>0));
+                let known=!options.is_empty() && options.iter().all(|(_,text,_)| {
+                    ["Allow for this session","Always allow","Allow","Cancel"].iter().any(|label|
+                        text.strip_prefix(label).is_some_and(|rest|rest.is_empty()||rest.starts_with("  ")||rest.starts_with('\t')))
+                });
+                first>prompt.first_row && !options.is_empty() && (field||known)
+                    && options.windows(2).all(|pair|pair[1].0==pair[0].0+1)
+                    && options.iter().any(|(_,_,selected)|*selected)
+                    && !rows[prompt.first_row+1..first].iter().any(|row|
+                        row.trim_start().starts_with(['›','❯','>']) && menu_line(row).is_none())
+            });
+            if form_cursor || !codex_editable_composer(screen) {return Some(prompt);}
+        }
+    }
     let mut display_start = 0;
-    // An already answered dialog can remain visible above the normal Codex input.
-    if provider == "codex" && empty_codex_prompt(screen) {
+    // A completed dialog stays historical after a paste too. Readiness requires
+    // an empty composer; prompt scoping requires a positively identified editable
+    // composer, whether empty or filled. Otherwise pasting reactivates old menus.
+    if provider == "codex" && codex_editable_composer(screen) {
         display_start = usize::from(screen.cursor_position().0) + 1;
-    } else if provider != "codex" && native_prompt_ready(screen, provider) {
+    } else if provider != "codex" && terminal_composer_draft(screen, provider).is_some() {
         // Ignore old dialogs above the input while still checking for overlays
         // drawn below an otherwise recognizable native composer.
         if let Some((_,_,frame_end)) = provider_composer_frame(screen) {
@@ -3953,6 +4017,26 @@ mod tests {
         assert!(prompt.menu.is_none());
     }
     #[test]
+    fn historical_mcp_wording_does_not_override_a_current_codex_composer() {
+        let heading="Allow the workflow MCP server to run tool \"verification_request\"?";
+        for draft in [CODEX_EMPTY_PROMPT,"Generated next request","1. Generated numbered request","Generated first line\r\n  Quoted MCP wording:","Generated first line\r\n  Allow the workflow MCP server to run tool \"verification_request\"?","1. Generated request\r\n  2. Generated continuation"] {
+            let mut parser=vt100::Parser::new(24,120,0);
+            parser.process(format!("\x1b[?2004h\x1b[2J\x1b[H{heading}\r\nPrevious response finished.\r\n› {draft}").as_bytes());
+            assert!(terminal_prompt(parser.screen(),"codex").is_none(),"historical or quoted MCP text must not become a live form");
+            if draft==CODEX_EMPTY_PROMPT {
+                parser.process(b"\x1b[3;3H");
+                assert!(provider_prompt_ready(parser.screen(),"codex"));
+            }
+        }
+        for last_choice in ["Allow for this session","Allow for this project"] {
+            let mut parser=vt100::Parser::new(12,100,0);
+            parser.process(format!("\x1b[?2004hField 1/1\r\n{heading}\r\noperation: generated\r\n  1. Allow\r\n› 2. {last_choice}").as_bytes());
+            let prompt=terminal_prompt(parser.screen(),"codex").unwrap();
+            assert_eq!(prompt.kind,"approval");
+            assert!(prompt.menu.is_none(),"clipped or unfamiliar current MCP forms remain read-only");
+        }
+    }
+    #[test]
     fn unknown_tool_approval_enter_is_not_a_new_development_message_for_any_provider() {
         for provider in ["codex","claude","copilot"] {
             let mut parser = vt100::Parser::new(24,80,0);
@@ -4177,6 +4261,54 @@ mod tests {
             for blocked in ["Esc to cancel","esc to interrupt","Question 1/1 · Enter to select"] {
                 parser.process(show("\x1b[2mTry a small change\x1b[22m",&format!("{footer} · {blocked}")).as_bytes());
                 assert!(!native_prompt_ready(parser.screen(),provider),"{provider} blocked prompt");
+            }
+        }
+    }
+
+    #[test]
+    fn answered_permission_history_does_not_become_live_again_while_pasting() {
+        for provider in ["codex", "claude", "copilot"] {
+            let history = "Would you like to run the following command?\r\n$ printf generated\r\n❯ 1. Yes, proceed\r\n  2. No\r\nEnter to confirm - Esc to cancel\r\n";
+            for draft in ["Generated follow-up with Türkçe text", "1. Generated Türkçe note", "Generated first line\r\n  Türkçe second line"] {
+                let composer = if provider == "codex" {
+                    format!("› {draft}")
+                } else {
+                    format!("─────────\r\n❯ {draft}\r\n─────────\r\n{}", if provider == "claude" {"? for shortcuts"} else {"Interactive · Manual Approval"})
+                };
+                let mut parser = vt100::Parser::new(24, 120, 0);
+                parser.process(format!("\x1b[?2004h\x1b[2J\x1b[H{history}{composer}").as_bytes());
+                assert!(terminal_prompt(parser.screen(), provider).is_none(), "{provider}: answered history must stay historical after the composer receives a draft");
+                parser.process("\r\nApproval required\r\n❯ 1. Yes\r\n  2. No\r\nEnter to confirm - Esc to cancel".as_bytes());
+                assert!(terminal_prompt(parser.screen(), provider).is_some(), "{provider}: a new approval below the filled composer must still block submission");
+            }
+        }
+    }
+
+    #[test]
+    fn live_permission_selection_is_not_a_numbered_composer() {
+        for provider in ["codex","claude","copilot"] {
+            for footer in ["", "Enter to confirm - Esc to cancel"] {
+                for selected in [1,2] {
+                    for row in [3,4] {
+                        let mut parser=vt100::Parser::new(24,120,0);
+                        let choices=if selected==1 {"› 1. Yes, proceed\r\n  2. No"} else {"  1. Yes, proceed\r\n› 2. No"};
+                        parser.process(format!("\x1b[?2004h\x1b[2J\x1b[HWould you like to run the following command?\r\n$ printf generated\r\n{choices}\r\n{footer}\x1b[{row};18H").as_bytes());
+                        assert!(terminal_prompt(parser.screen(),provider).is_some(),"{provider}: a caret on either selected approval option must not hide its question");
+                        assert!(!provider_prompt_ready(parser.screen(),provider));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn footerless_permission_descriptions_and_wraps_keep_the_last_choice_visible() {
+        for provider in ["codex","claude","copilot"] {
+            for width in [44,120] {
+                let mut parser=vt100::Parser::new(30,width,0);
+                parser.process("\x1b[?2004h\x1b[2J\x1b[HWould you like to run the following command?\r\n$ printf generated\r\n  1. Yes, proceed\r\n     Run the generated command once.\r\n  2. Yes, and remember this generated command for the current session\r\n     Keep the selection limited to this session.\r\n› 3. No".as_bytes());
+                assert!(terminal_prompt(parser.screen(),provider).is_some(),"{provider}: descriptions and VT wraps must not hide a selected No");
+                assert!(!provider_prompt_ready(parser.screen(),provider));
             }
         }
     }

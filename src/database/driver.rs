@@ -96,10 +96,14 @@ fn local_pg_fixture(config: &tokio_postgres::Config) -> bool {
         && config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable
         && matches!(config.get_hosts(),[tokio_postgres::config::Host::Tcp(host)] if host=="127.0.0.1")
 }
-pub(super) fn validate(engine: &str, value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 1600 || value.contains('\0') {
+pub(super) fn validate_saved(engine: &str, value: &str) -> Result<()> {
+    if !matches!(engine,"sqlserver"|"postgresql") || value.trim().is_empty() || value.len() > 1600 || value.contains('\0') {
         bail!("Database bağlantı dizesi boş, geçersiz veya çok uzun.");
     }
+    Ok(())
+}
+pub(super) fn validate(engine: &str, value: &str) -> Result<()> {
+    validate_saved(engine,value)?;
     if test_endpoint(value).is_some() {
         return Ok(());
     }
@@ -539,6 +543,19 @@ pub(super) fn redact(value: &mut Value, engine: &str, connection: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_storage_does_not_require_driver_or_tls_acceptance() {
+        for (engine,value) in [
+            ("sqlserver","Server=server.example.invalid;Integrated Security=true;TrustServerCertificate=true"),
+            ("postgresql","host=server.example.invalid dbname=generated sslmode=disable"),
+        ] {
+            assert!(validate_saved(engine,value).is_ok());
+            assert!(validate(engine,value).is_err(),"runtime connection checks remain enforced");
+        }
+        for value in ["","  ","generated\0connection"] {assert!(validate_saved("sqlserver",value).is_err());}
+        assert!(validate_saved("sqlserver",&"x".repeat(1601)).is_err());
+        assert!(validate_saved("unknown","generated").is_err());
+    }
     #[test]
     fn credentials_never_disable_tls_or_appear_in_validation_errors() {
         let generated = crate::core::id();

@@ -43,12 +43,19 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
     await form.getByRole("button",{name:"Test connection",exact:true}).click();
     await form.getByText("Connection test succeeded.",{exact:true}).waitFor();
     assert.equal((await api("database","status")).items.length,0);
-    await form.getByLabel("Connection string",{exact:true}).fill(sqlDsn);
+    assert.equal(await form.getByLabel("Connection string",{exact:true}).inputValue(),sqlDsn,"successful optional test keeps the draft");
+    mode="error";await form.getByRole("button",{name:"Test connection",exact:true}).click();
+    await until(()=>form.locator('.dialog-error').textContent().then(text=>text.includes('WF-DB-QUERY')),"failed optional test displayed");
+    assert.equal(await form.getByLabel("Connection string",{exact:true}).inputValue(),sqlDsn,"failed optional test keeps the draft saveable");mode="ok";
     await form.locator('[data-permission="schema"]').check();await form.locator('[data-permission="read"]').check();
     await form.getByRole("button",{name:"Save",exact:true}).click();
     await until(async()=>(await api("database","status")).items.length===1,"saved SQL Server capability");
     let sql=(await api("database","status")).items[0];saved.push(sql.id);
-    await until(async()=>await form.getByLabel("Connection string",{exact:true}).inputValue()==="","secret never refilled after save");
+    await until(async()=>await form.getByLabel("Connection string",{exact:true}).inputValue()===sqlDsn,"saved connection string can be edited");
+    assert.equal(await form.getByLabel("Connection string",{exact:true}).getAttribute("type"),"password");
+    await form.getByRole("button",{name:"Show",exact:true}).click();assert.equal(await form.getByLabel("Connection string",{exact:true}).getAttribute("type"),"text");
+    await form.getByRole("button",{name:"Hide",exact:true}).click();assert.equal(await form.getByLabel("Connection string",{exact:true}).getAttribute("type"),"password");
+    assert(!JSON.stringify(await api("database","status")).includes(sqlDsn));
     if(process.env.WORKFLOW_TEST_DB_SCREENSHOTS==="1"){
       const folder=path.join(__dirname,"../target/database-tools-review/screenshots");fs.mkdirSync(folder,{recursive:true});
       for(const theme of ["dark","light"]){await page().evaluate(theme=>window.workflowTheme.setPreference(theme),theme);await page().locator("#dialog").screenshot({path:path.join(folder,"database-"+theme+".png")});}
@@ -56,14 +63,49 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
     let pgConnection=(await api("database","save",{name:"Generated PostgreSQL",engine:"postgresql",connectionString:pgDsn,permissions:{schema:true,read:true,sql:false},projectIds:[p.id]})).connection;saved.push(pgConnection.id);
     await api("database","test",{id:pgConnection.id,revision:pgConnection.revision,name:pgConnection.name,engine:pgConnection.engine,permissions:pgConnection.permissions,projectIds:pgConnection.projectIds});
     assert.equal((await api("app","state")).databaseConnections,undefined);
+    await form.getByRole("button",{name:"Show",exact:true}).click();
+    await page().evaluate(()=>{window.__databaseClosedInput=document.querySelector('.database-connection-string');return true;});
     await page().locator("#dialog-footer button").click();
+    assert.equal(await page().evaluate(()=>window.__databaseClosedInput.value),"","closing clears the visible string too");
+    await page().evaluate(()=>{
+      window.__databaseOriginalApi=api;window.__databaseEditReplies=[];
+      window.api=async(...args)=>{const result=await window.__databaseOriginalApi(...args);if(args[0]==="database"&&args[1]==="edit")await new Promise(resolve=>window.__databaseEditReplies.push(resolve));return result;};return true;
+    });
+    try{
+      await page().evaluate(id=>openDatabaseConnections(null,id),sql.id);
+      await until(()=>page().evaluate(()=>window.__databaseEditReplies.length===1),"held editor response");
+      await page().evaluate(()=>{window.__databaseStaleInput=document.querySelector('.database-connection-string');document.querySelector('.database-catalog>button').click();window.__databaseEditReplies.shift()();return true;});
+      await until(()=>page().evaluate(()=>!document.querySelector('.database-editor button.primary').disabled),"new editor remains usable after stale response");
+      assert.equal(await page().evaluate(()=>window.__databaseStaleInput.value),"");
+      assert.equal(await page().locator('.database-connection-string').inputValue(),"","old reveal never fills a new connection");
+      await page().evaluate(id=>document.querySelector('[data-id="'+id+'"]').click(),pgConnection.id);
+      await until(()=>page().evaluate(()=>window.__databaseEditReplies.length===1),"held response before dialog close");
+      await page().evaluate(()=>{window.__databaseStaleInput=document.querySelector('.database-connection-string');return true;});
+      await page().locator("#dialog-close").click();
+      await page().evaluate(()=>{window.__databaseEditReplies.shift()();return true;});
+      assert.equal(await page().evaluate(()=>window.__databaseStaleInput.value),"","late reveal cannot repopulate a closed dialog");
+    }finally{await page().evaluate(()=>{window.api=window.__databaseOriginalApi;for(const resolve of window.__databaseEditReplies)resolve();delete window.__databaseOriginalApi;delete window.__databaseEditReplies;delete window.__databaseStaleInput;delete window.__databaseClosedInput;return true;});}
+    const offline=[];
+    for(const [engine,connectionString]of [["sqlserver","Server=server.example.invalid;Integrated Security=true;TrustServerCertificate=true"],["postgresql","host=server.example.invalid sslmode=disable"]]){
+      const args={name:"Generated offline "+engine,engine,connectionString,permissions:{schema:true,read:true,sql:false},projectIds:[p.id]};
+      await assert.rejects(api("database","test",args));
+      const count=requests.length;const item=(await api("database","save",args)).connection;offline.push(item);saved.push(item.id);
+      assert.equal(requests.length,count,"offline save never runs a connectivity test");
+      assert.equal((await api("database","edit",{id:item.id,revision:item.revision})).connectionString,connectionString);
+      await assert.rejects(api("database","edit",{id:item.id,revision:crypto.randomUUID()}));
+    }
     fs.writeFileSync(path.join(project,"provider-mcp-client-fixture"),path.join(__dirname,"mcp-provider-client.cjs"));
     const sessions=[];
     for(const provider of ["codex","claude","copilot"]){
       const session=await api("app","create_session",{projectId:p.id,provider,workspaceMode:"direct",tools:true});sessions.push(session);
       const run=await api("terminal","start",{id:session.id});
       await until(async()=>(await api("terminal","mcp_status",{id:session.id})).catalogRequested,provider+" discovers Database and Fortify tools");
-      const catalog=await mcp(session.id,"database_list_connections",{});assert.equal(catalog.result.items.length,2);
+      const catalog=await mcp(session.id,"database_list_connections",{});assert.equal(catalog.result.items.length,4);
+      for(const item of offline){
+        const failed=await mcp(session.id,"database_schema",{connectionId:item.id});assert(failed.error,"saved untested connection reaches runtime validation");
+        assert(!JSON.stringify(failed).includes("server.example.invalid"));
+      }
+      assert((await mcp(session.id,"database_edit",{id:sql.id,revision:sql.revision})).error,"UI edit access is never an MCP tool");
       const capabilities=await mcp(session.id,"connection_capabilities",{});assert(!capabilities.error);assert.equal(capabilities.result.services.find(s=>s.service==="database").configured,true);assert.equal(capabilities.result.credentialsExportSupported,false);assert(!JSON.stringify(capabilities).includes(opaque)&&!JSON.stringify(capabilities).includes(pgPassword));
       assert(!JSON.stringify(catalog).includes(opaque)&&!JSON.stringify(catalog).includes(pgPassword));
       for(const connection of [sql,pgConnection]){
@@ -87,6 +129,7 @@ module.exports=async function({start,stop,api,mcp,until,page,temporary,data,proj
       assert.equal((await api("terminal","attach",{id:session.id})).runId,run.runId,"database calls never replace the provider conversation");
       console.log("PASS "+provider+" discovers tools, reads both engines, rejects SQL/project access, handles driver failure and preserves its run");
     }
+    for(const item of offline)await api("database","remove",{id:item.id,revision:item.revision});
     await until(()=>pgServer.getStats().activeConnections===0,"database connections close after each request");
     const owner=sessions[0].id;
     const definitionMarker="Generated definition ".repeat(350);await pg.exec("CREATE FUNCTION generated_definition() RETURNS integer LANGUAGE SQL AS $$ SELECT 1 /* "+definitionMarker+" */ $$;");

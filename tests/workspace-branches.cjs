@@ -110,10 +110,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
     await window.locator("#dialog").getByRole("button",{name:"Start session",exact:true}).click();
     await until(async()=>{const state=await api("app","state");return state.sessions.some(row=>row.branch==="ui-choice"&&row.provider==="claude");},"UI chosen branch created");
     const uiSession=(await api("app","state")).sessions.find(row=>row.branch==="ui-choice");
-    // Worktree .git pointer files currently mark the bounded warning scan incomplete.
-    // Exercise the real consent UI instead of bypassing the launch review in this test.
-    const review=window.locator("dialog").filter({has:window.locator("#sharing-remember")});
-    await review.waitFor();await review.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await window.locator("#sharing-remember").count(),0,"chosen worktree launches without a scan confirmation");
     await until(async()=>(await api("app","state")).active.some(row=>row.id===uiSession.id),"UI chosen branch started");
     assert.equal(fs.readFileSync(path.join(uiSession.directory,"sample.txt"),"utf8"),"main\n");
     await api("terminal","stop",{id:uiSession.id});await until(async()=>!(await api("app","state")).active.length,"UI session stopped");

@@ -262,6 +262,9 @@ pre {
 .sidebar-tool-option .sidebar-tool-state { right:7px; bottom:12px; }
 .sidebar-tool-option[data-state="connected"] .sidebar-tool-state { background:var(--accent); }
 .database-catalog { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; }
+.database-secret-field { display:flex; align-items:center; gap:8px; }
+.database-secret-field input { flex:1; min-width:0; }
+.database-secret-field button { flex-shrink:0; }
 .database-entry { display:flex; flex-direction:column; align-items:flex-start; gap:3px; padding:7px 10px; }
 .database-entry small { color:var(--muted); font-size:10px; }
 .database-entry.selected { border-color:var(--accent); background:var(--accent-surface); }

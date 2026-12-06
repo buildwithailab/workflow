@@ -176,6 +176,14 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
             json!({"configured":!items.is_empty(),"items":items.iter().map(public).collect::<Vec<_>>()}),
         );
     }
+    if action == "edit" {
+        // Explicit settings-editor access only; status and MCP keep public metadata.
+        let _guard=core.database.gate.lock().unwrap();
+        let all=items(core)?;
+        let saved=all.iter().find(|s|s.id==args["id"] && s.revision==args["revision"]).context(REVOKED)?;
+        let secret=secret(core,saved)?;
+        return Ok(json!({"connection":public(saved),"connectionString":&secret.connection_string}));
+    }
     if action == "remove" {
         let _guard = core.database.gate.lock().unwrap();
         let mut all = items(core)?;
@@ -216,7 +224,8 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
                 connection_string: supplied.into(),
             }
         };
-        driver::validate(&saved.engine, &secret.connection_string)?;
+        // Saving is offline. Driver/TLS checks belong to Test and actual queries.
+        driver::validate_saved(&saved.engine, &secret.connection_string)?;
         (saved, secret, previous.map(|s| s.revision.clone()))
     };
     if action == "test" {

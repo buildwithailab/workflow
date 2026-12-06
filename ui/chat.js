@@ -67,8 +67,6 @@ function chatView(id) {
 }
 
 function openChatChanges() {
-  changesPreference = "session";
-  changesHistory = false;
   return openPanel("changes");
 }
 
