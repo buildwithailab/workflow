@@ -594,7 +594,8 @@ fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan>
             }
         }
     }
-    for directory in projects.values() {
+    for (project_id,directory) in &projects {
+        if selected.is_some_and(|ids|!sessions.values().any(|s|ids.contains(&s.id) && &s.project==project_id)) {continue;}
         if let Ok(path) = dunce::canonicalize(directory) {
             core.check_project_directory(&path)?;
         }

@@ -259,12 +259,192 @@ pub fn configured(provider: &str, profile: &Profile) -> Option<String> {
             .all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c)))
     .then_some(value)
 }
+trait RpcHelperStop: Send + Sync {
+    fn stop(&self);
+}
+#[derive(Default)]
+struct RpcHelperState {
+    closed: bool,
+    shutting_down: bool,
+    shutdown_complete: bool,
+    next: u64,
+    owners: HashMap<u64, std::sync::Weak<dyn RpcHelperStop>>,
+}
+#[derive(Default)]
+pub(crate) struct RpcHelpers {
+    state: Arc<Mutex<RpcHelperState>>,
+    starting: std::sync::RwLock<()>,
+    stopped: std::sync::Condvar,
+}
+struct RpcHelperRegistration {
+    state: Arc<Mutex<RpcHelperState>>,
+    id: u64,
+}
+impl Drop for RpcHelperRegistration {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().owners.remove(&self.id);
+    }
+}
+impl RpcHelpers {
+    fn admit(&self) -> Result<()> {
+        let state=self.state.lock().unwrap();
+        if state.closed || state.owners.len()>=32 {bail!("Sağlayıcı işlemi şu anda başlatılamıyor.");}
+        Ok(())
+    }
+    fn register(&self, owner:Arc<dyn RpcHelperStop>) -> Result<RpcHelperRegistration> {
+        let mut state=self.state.lock().unwrap();
+        state.owners.retain(|_,owner|owner.strong_count()>0);
+        if state.closed || state.owners.len()>=32 {bail!("Sağlayıcı işlemi şu anda başlatılamıyor.");}
+        state.next=state.next.checked_add(1).context("Sağlayıcı işlem sınırı aşıldı.")?;
+        let id=state.next;
+        state.owners.insert(id,Arc::downgrade(&owner));
+        Ok(RpcHelperRegistration{state:self.state.clone(),id})
+    }
+    pub(crate) fn shutdown(&self) {
+        {
+            let mut state=self.state.lock().unwrap();
+            while state.shutting_down && !state.shutdown_complete {
+                state=self.stopped.wait(state).unwrap();
+            }
+            if state.shutdown_complete {return;}
+            state.closed=true;
+            state.shutting_down=true;
+        }
+        // Close admission before waiting for an in-flight OS spawn to attach
+        // its process owner or finish cancellation. No registry mutex is held.
+        let creation=self.starting.write().unwrap();
+        let owners={
+            let mut state=self.state.lock().unwrap();
+            std::mem::take(&mut state.owners).into_values().filter_map(|owner|owner.upgrade()).collect::<Vec<_>>()
+        };
+        drop(creation);
+        for owner in owners {owner.stop();}
+        let mut state=self.state.lock().unwrap();
+        state.shutdown_complete=true;
+        self.stopped.notify_all();
+    }
+}
+#[derive(Default)]
+struct RpcStopState { running:bool, complete:bool }
+struct RpcProcessOwner {
+    #[cfg(windows)]
+    job:Mutex<Option<terminal::Job>>,
+    #[cfg(target_os="macos")]
+    group:crate::platform::macos::process::Group,
+    state:Mutex<RpcStopState>,
+    stopped:std::sync::Condvar,
+}
+impl RpcHelperStop for RpcProcessOwner {
+    fn stop(&self) {
+        {
+            let mut state=self.state.lock().unwrap();
+            while state.running && !state.complete {state=self.stopped.wait(state).unwrap();}
+            if state.complete {return;}
+            state.running=true;
+        }
+        // A competing Rpc::drop must wait for termination to finish; merely
+        // observing that stop has begun would let Quit race the final SIGKILL.
+        #[cfg(target_os="macos")]
+        self.group.stop();
+        #[cfg(windows)]
+        {
+            let job=self.job.lock().unwrap().take();
+            drop(job);
+        }
+        let mut state=self.state.lock().unwrap();
+        state.complete=true;
+        self.stopped.notify_all();
+    }
+}
+impl Drop for RpcProcessOwner {
+    fn drop(&mut self) {self.stop();}
+}
+
+#[cfg(test)]
+mod rpc_helper_lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    struct StopCounter(AtomicUsize);
+    impl RpcHelperStop for StopCounter {
+        fn stop(&self) {self.0.fetch_add(1,Ordering::SeqCst);}
+    }
+    #[test]
+    fn shutdown_stops_registered_helper_once_and_closes_admission() {
+        let registry=RpcHelpers::default();
+        let owner=Arc::new(StopCounter(AtomicUsize::new(0)));
+        let registration=registry.register(owner.clone()).unwrap();
+        registry.shutdown();registry.shutdown();
+        assert_eq!(owner.0.load(Ordering::SeqCst),1);
+        assert!(registry.admit().is_err());
+        assert!(registry.register(owner.clone()).is_err());
+        drop(registration);assert!(registry.state.lock().unwrap().owners.is_empty());
+    }
+    #[test]
+    fn registry_is_weak_and_completed_registration_does_not_retain_a_process() {
+        let registry=RpcHelpers::default();
+        let owner=Arc::new(StopCounter(AtomicUsize::new(0)));
+        let registration=registry.register(owner.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&owner),1);
+        drop(registration);registry.shutdown();assert_eq!(owner.0.load(Ordering::SeqCst),0);
+    }
+    #[test]
+    fn shutdown_waits_for_racing_spawn_to_cancel_before_returning() {
+        let registry=Arc::new(RpcHelpers::default());let worker_registry=registry.clone();
+        let owner=Arc::new(StopCounter(AtomicUsize::new(0)));let worker_owner=owner.clone();
+        let (started,ready)=mpsc::channel();let (finish,finished)=mpsc::channel();
+        let worker=std::thread::spawn(move||{
+            let creation=worker_registry.starting.read().unwrap();worker_registry.admit().unwrap();started.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(worker_registry.register(worker_owner.clone()).is_err());
+            worker_owner.stop();drop(creation);
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopped=Arc::new(std::sync::atomic::AtomicBool::new(false));let stopped_clone=stopped.clone();let closing=registry.clone();
+        let shutdown=std::thread::spawn(move||{closing.shutdown();stopped_clone.store(true,Ordering::SeqCst);});
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !registry.state.lock().unwrap().closed && Instant::now()<deadline {std::thread::yield_now();}
+        assert!(registry.state.lock().unwrap().closed);
+        assert!(!stopped.load(Ordering::SeqCst));finish.send(()).unwrap();
+        worker.join().unwrap();shutdown.join().unwrap();
+        assert!(stopped.load(Ordering::SeqCst));assert_eq!(owner.0.load(Ordering::SeqCst),1);
+    }
+    #[test]
+    fn simultaneous_shutdown_calls_wait_for_helper_stop_completion_without_state_lock() {
+        struct HeldStop { entered:mpsc::SyncSender<()>, release:Mutex<mpsc::Receiver<()>> }
+        impl RpcHelperStop for HeldStop {
+            fn stop(&self) {self.entered.send(()).unwrap();self.release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();}
+        }
+        let registry=Arc::new(RpcHelpers::default());let (entered,ready)=mpsc::sync_channel(1);let (release,held)=mpsc::channel();
+        let owner=Arc::new(HeldStop{entered,release:Mutex::new(held)});let _registration=registry.register(owner.clone()).unwrap();
+        let first=registry.clone();let a=std::thread::spawn(move||first.shutdown());ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Registry access remains available while stop performs blocking work.
+        assert!(registry.admit().is_err());
+        let second=registry.clone();let (done,wait)=mpsc::channel();
+        let b=std::thread::spawn(move||{second.shutdown();done.send(()).unwrap();});
+        assert!(wait.recv_timeout(Duration::from_millis(40)).is_err());release.send(()).unwrap();
+        a.join().unwrap();b.join().unwrap();wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    #[cfg(target_os="macos")]
+    #[test]
+    fn racing_process_owner_stops_wait_for_sigkill_and_preserve_another_process() {
+        let mut unrelated=Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut command=Command::new("/bin/sh");command.args(["-c","trap '' TERM; sleep 30 & wait"]);
+        crate::platform::macos::process::configure(&mut command);
+        let mut child=command.spawn().unwrap();
+        let owner=Arc::new(RpcProcessOwner{group:crate::platform::macos::process::Group::new(child.id(),false).unwrap(),
+            state:Mutex::new(RpcStopState::default()),stopped:std::sync::Condvar::new()});
+        std::thread::sleep(Duration::from_millis(40));
+        let first=owner.clone();let a=std::thread::spawn(move||first.stop());
+        std::thread::sleep(Duration::from_millis(40));owner.stop();a.join().unwrap();
+        let _=child.wait().unwrap();assert!(owner.state.lock().unwrap().complete);
+        assert!(unrelated.try_wait().unwrap().is_none());unrelated.kill().unwrap();unrelated.wait().unwrap();
+    }
+}
+
 pub(crate) struct Rpc {
     child: Child,
-    #[cfg(windows)]
-    job: Option<terminal::Job>,
-    #[cfg(target_os = "macos")]
-    group: crate::platform::macos::process::Group,
+    owner: Arc<RpcProcessOwner>,
+    tracking: Option<RpcHelperRegistration>,
     input: ChildStdin,
     rx: mpsc::Receiver<Value>,
     next: u64,
@@ -272,12 +452,8 @@ pub(crate) struct Rpc {
 }
 impl Drop for Rpc {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.group.stop();
-        #[cfg(windows)]
-        {
-            self.job.take();
-        }
+        self.owner.stop();
+        self.tracking.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -288,6 +464,24 @@ impl Rpc {
         exe: &std::path::Path,
         directory: &std::path::Path,
         profile: &Profile,
+    ) -> Result<Self> {
+        Self::new_inner(provider,exe,directory,profile,None)
+    }
+    pub(crate) fn new_tracked(
+        core: &Core,
+        provider: &str,
+        exe: &std::path::Path,
+        directory: &std::path::Path,
+        profile: &Profile,
+    ) -> Result<Self> {
+        Self::new_inner(provider,exe,directory,profile,Some(&core.rpc_helpers))
+    }
+    fn new_inner(
+        provider: &str,
+        exe: &std::path::Path,
+        directory: &std::path::Path,
+        profile: &Profile,
+        helpers: Option<&RpcHelpers>,
     ) -> Result<Self> {
         let network = crate::provider_network::prepare(provider, profile)?;
         let mut args: Vec<String> = match provider {
@@ -353,6 +547,8 @@ impl Rpc {
         }
         #[cfg(target_os = "macos")]
         crate::platform::macos::process::configure(&mut c);
+        let creation=helpers.map(|helpers|helpers.starting.read().unwrap());
+        if let Some(helpers)=helpers {helpers.admit()?;}
         let mut child = c.spawn()?;
         #[cfg(windows)]
         let job=match terminal::Job::new(child.id()){Ok(job)=>job,Err(error)=>{let _=child.kill();let _=child.wait();return Err(error);}};
@@ -361,6 +557,21 @@ impl Rpc {
             Ok(group) => group,
             Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
         };
+        let owner=Arc::new(RpcProcessOwner {
+            #[cfg(windows)]
+            job:Mutex::new(Some(job)),
+            #[cfg(target_os="macos")]
+            group,
+            state:Mutex::new(RpcStopState::default()),
+            stopped:std::sync::Condvar::new(),
+        });
+        let tracking=if let Some(helpers)=helpers {
+            match helpers.register(owner.clone()) {
+                Ok(registration)=>Some(registration),
+                Err(error)=>{owner.stop();let _=child.kill();let _=child.wait();return Err(error);}
+            }
+        } else {None};
+        drop(creation);
         let input = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let framing = if provider == "copilot" {
@@ -414,10 +625,8 @@ impl Rpc {
         });
         Ok(Self {
             child,
-            #[cfg(windows)]
-            job:Some(job),
-            #[cfg(target_os = "macos")]
-            group,
+            owner,
+            tracking,
             input,
             rx,
             next: 0,
@@ -437,6 +646,7 @@ impl Rpc {
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
+        let thread = params["threadId"].as_str().map(str::to_owned);
         let msg = if self.framing == "claude" {
             let mut request = params;
             request["subtype"] = json!(method);
@@ -454,12 +664,35 @@ impl Rpc {
                 .context("CLI yanıtı alınamadı; girişini ve sürümünü kontrol et")?;
             if v["id"] == id {
                 if !v["error"].is_null() {
-                    bail!("Sağlayıcı model listesini döndürmedi")
+                    return Err(provider_response_error(method, thread.as_deref(), &v["error"]));
                 }
                 return Ok(v["result"].clone());
             }
         }
     }
+}
+// Discard provider text at the protocol boundary. Only these exact, request-bound
+// Codex replies carry information for a deletion retry. Neither variant stores an ID.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ThreadLookupError { NotLoaded, NotFound }
+impl std::fmt::Display for ThreadLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sağlayıcı konuşmayı döndürmedi")
+    }
+}
+impl std::error::Error for ThreadLookupError {}
+pub(crate) fn provider_response_error(method: &str, thread: Option<&str>, error: &Value) -> anyhow::Error {
+    if error["code"].as_i64() == Some(-32600) {
+        if let (Some(id), Some(message)) = (thread, error["message"].as_str()) {
+            if method == "thread/read" && message.strip_prefix("thread not loaded: ") == Some(id) {
+                return ThreadLookupError::NotLoaded.into();
+            }
+            if method == "thread/goal/get" && message.strip_prefix("thread not found: ") == Some(id) {
+                return ThreadLookupError::NotFound.into();
+            }
+        }
+    }
+    anyhow::anyhow!("Sağlayıcı model listesini döndürmedi")
 }
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     let sid = string(args, "id")?;

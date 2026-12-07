@@ -2944,6 +2944,10 @@ async function test() {
     await require("./git-push-integration.cjs")({start,stop,api,mcp,until,temporary,project,data,exe});
     return;
   }
+  if (process.env.WORKFLOW_TEST_PROVIDER_HISTORY_DELETE_ONLY === "1") {
+    await require("./provider-history-delete.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_RECORD_DELETE_ONLY === "1") {
     await require("./record-delete.cjs")({start,stop,api,until,page:()=>page,temporary});
     return;

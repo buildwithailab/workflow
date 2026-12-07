@@ -363,9 +363,31 @@ async function chooseFolder() {
     options: { directory: true, multiple: false },
   });
 }
-async function sync() {
-  db = await api("app", "state");
+// Ignore late snapshots for records whose deletion was already confirmed.
+// IDs are never reused. These tombstones last only for this UI process.
+let workspaceStateRequest = 0, latestWorkspaceRevision = -1;
+const deletedWorkspaceSessions = new Set(), deletedWorkspaceProjects = new Set();
+function applyWorkspaceState(state) {
+  const revision=Number.isSafeInteger(state.workspaceRevision)?state.workspaceRevision:null;
+  if(revision!==null && revision<latestWorkspaceRevision)return false;
+  if(revision!==null)latestWorkspaceRevision=revision;
+  db = {...state,
+    sessions:state.sessions.filter(s=>!deletedWorkspaceSessions.has(s.id)),
+    projects:state.projects.filter(p=>!deletedWorkspaceProjects.has(p.id)),
+    active:(state.active||[]).filter(s=>!deletedWorkspaceSessions.has(s.id))};
   render();
+  return true;
+}
+function acceptDeletedWorkspace(scope,preview,state) {
+  ++workspaceStateRequest;
+  for(const item of preview.sessions)deletedWorkspaceSessions.add(item.id);
+  if(scope.scope==="project")deletedWorkspaceProjects.add(scope.projectId);
+  applyWorkspaceState(state);
+}
+async function sync() {
+  const request=++workspaceStateRequest;
+  const state=await api("app", "state");
+  if(request===workspaceStateRequest)applyWorkspaceState(state);
   return db;
 }
 function visibleSessions() {
@@ -807,9 +829,11 @@ async function deleteRecords(scope, name, fromHistory=false) {
   box.append(el("p","",tr("{count} oturumun Workflow geçmişi, ekleri ve oluşturulmuş ayrı çalışma alanları kalıcı olarak silinecek.",{count:preview.sessions.length})),
     el("p","help",tr("Ana proje klasörü ve Git dalları korunur.")),
     el("p","help",tr("Çalışan seçili terminaller ve önizlemeler durdurulur; tarayıcı sekmeleri kapatılır. Bu işlem geri alınamaz.")),
-    el("p","help",tr("Sağlayıcının kendi hesabındaki konuşma geçmişi bu işlemden etkilenmez.")));
+    el("p","help",tr("Bağlı konuşmanın sağlayıcıdaki yerel CLI geçmişi de silinir. Sağlayıcının sunucuda tuttuğu kopyalar bu işlemin kapsamı dışındadır.")));
+  const progress=el("p","help delete-progress");progress.setAttribute("role","status");progress.setAttribute("aria-live","polite");box.append(progress);
   const title=tr(scope.scope==="project"?"Projeyi ve oturumlarını sil":scope.scope==="folder"?"Klasörü ve oturumları sil":"Oturumu kalıcı sil");
   modal(title + " · " + name,box,async()=>{
+    progress.textContent=tr("Seçili oturumlar durduruluyor…");
     const state=await api("app","state");
     for(const member of preview.sessions) {
       const current=state.sessions.find(s=>s.id===member.id);
@@ -821,7 +845,12 @@ async function deleteRecords(scope, name, fromHistory=false) {
     }
     // Let final PTY output drain before the backend removes transcript files.
     if(preview.running)await new Promise(resolve=>setTimeout(resolve,300));
-    await api("record_delete","delete",{...scope,revision:preview.revision,confirmation:"DELETE"});
+    const unlisten=await listen("record-delete",({payload})=>{
+      if(payload.revision===preview.revision)progress.textContent=tr(payload.stage);
+    });
+    let result;
+    try {result=await api("record_delete","delete",{...scope,revision:preview.revision,confirmation:"DELETE"});}
+    finally {unlisten();}
     const removed=new Set(preview.sessions.map(s=>s.id));
     for(const [pid,id] of Object.entries(projectFocus))if(removed.has(id)||scope.scope==="project"&&pid===scope.projectId)delete projectFocus[pid];
     for(const key of Object.keys(folderLayout)) {
@@ -832,7 +861,10 @@ async function deleteRecords(scope, name, fromHistory=false) {
     if(scope.scope==="project")delete projectFolders[scope.projectId];
     else if(scope.scope==="folder"&&projectFolders[scope.projectId]===(scope.folderId||null))projectFolders[scope.projectId]=null;
     for(const id of removed){activity.delete(id);delete previews[id];}
-    await sync();refreshPanel().catch(error);await refreshSidebarTools().catch(()=>{});
+    acceptDeletedWorkspace(scope,preview,result.state);
+    // Deletion is durable now. Unrelated connection probes must not keep this
+    // dialog spinning, and an older state request must not resurrect the row.
+    refreshPanel().catch(error);refreshSidebarTools().catch(()=>{});
     remember();
     toast(tr("Seçili kayıtlar kalıcı olarak silindi."));
     if(fromHistory)archiveList();
@@ -6072,8 +6104,8 @@ async function initialize() {
   });
   await listen("workspace", ({ payload }) => {
     const previous = session(focusId);
-    db = payload;
-    render();
+    if(!applyWorkspaceState(payload))return;
+    ++workspaceStateRequest;
     if (panel === "summary") {
       const current = session(focusId);
       if (previous?.id !== current?.id || previous?.login !== current?.login)

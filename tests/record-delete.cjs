@@ -3,7 +3,11 @@
 const fs=require("node:fs"),path=require("node:path"),cp=require("node:child_process"),assert=require("node:assert/strict"),crypto=require("node:crypto");
 module.exports=async function({start,stop,api,until,page,temporary}){
   const profile=path.join(temporary,"record-deletion-profile"),source=path.join(temporary,"record-deletion-source");
+  const {shim}=require("./provider-history-delete.cjs").rpcFixture(temporary);
   const gitRoot=path.join(temporary,"record-deletion-repository");
+  // Empty CLI homes still reserve conversation IDs when a terminal starts.
+  // Their existence must not turn an unpersisted conversation into a delete error.
+  for(const provider of ["codex","claude","copilot"])fs.mkdirSync(path.join(profile,"test-"+provider+"-home"),{recursive:true});
   fs.mkdirSync(source);fs.mkdirSync(gitRoot);fs.writeFileSync(path.join(source,"preserved.txt"),"Generated source\n");fs.writeFileSync(path.join(gitRoot,"preserved.txt"),"Generated Git source\n");
   const git=(...args)=>cp.execFileSync("git",args,{cwd:gitRoot,encoding:"utf8",windowsHide:true,env:{...process.env,GIT_CONFIG_GLOBAL:process.platform==="win32"?"NUL":"/dev/null",GIT_CONFIG_NOSYSTEM:"1"}}).trim();
   git("init");git("add",".");git("-c","user.name=Fixture","-c","user.email=fixture@localhost","commit","-m","Generated initial state");
@@ -12,6 +16,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
   const remove=async scope=>{const review=await preview(scope);return api("record_delete","delete",{...scope,revision:review.revision,confirmation:"DELETE"});};
   try{
     await start("",profile);
+    await api("app","provider_path",{provider:"copilot",path:shim});
     project=await api("app","add_project",{directory:source});other=await api("app","add_project",{directory:gitRoot});
     survivor=await api("app","create_session",{projectId:project.id,provider:"codex",workspaceMode:"direct",name:"Generated survivor"});
     const survivorRun=await api("terminal","start",{id:survivor.id});
@@ -33,7 +38,25 @@ module.exports=async function({start,stop,api,until,page,temporary}){
         const folder=path.join(__dirname,"../target/record-delete-review/screenshots");fs.mkdirSync(folder,{recursive:true});
         for(const theme of ["dark","light"]){await page().evaluate(theme=>window.workflowTheme.setPreference(theme),theme);await dialog.screenshot({path:path.join(folder,"delete-"+theme+".png")});}
       }
+      // Hold an older app-state response and an unrelated connection probe.
+      // Neither may resurrect a durable delete or leave its modal spinning.
+      await page().evaluate(()=>{
+        const original=api,old=structuredClone(db),sidebar=refreshSidebarTools;
+        let held=false,release;
+        api=(domain,action,args)=>{
+          if(!held && domain==="app" && action==="state") {held=true;return new Promise(resolve=>{release=()=>resolve(old);});}
+          return original(domain,action,args);
+        };
+        const pending=sync();
+        refreshSidebarTools=()=>new Promise(()=>{});
+        window.finishDeletionRace=async()=>{release();await pending;api=original;refreshSidebarTools=sidebar;applyWorkspaceState(old);};
+      });
       await dialog.getByRole("button",{name:"Delete permanently",exact:true}).click();await dialog.waitFor({state:"hidden"});
+      await page().evaluate(async()=>{await window.finishDeletionRace();delete window.finishDeletionRace;});
+      assert.equal(await page().locator('[data-session-id="'+session.id+'"]').count(),0);
+      await page().locator("#archive").click();
+      assert.equal(await page().locator('.archive-row[data-session-id="'+session.id+'"]').count(),0);
+      await page().locator("#dialog-close").click();
       assert(!(await state()).sessions.some(s=>s.id===session.id));
       assert(!fs.existsSync(path.join(profile,"workspaces",session.id)));assert(!fs.existsSync(path.join(profile,"attachments",session.id)));assert(!fs.existsSync(path.join(profile,"transcripts",session.id+".ansi")));
       await assert.rejects(api("terminal","attach",{id:session.id}),/bulunamadı/);
@@ -57,6 +80,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
     await row.getByRole("button",{name:"Delete",exact:true}).click();
     await page().locator("#dialog").getByRole("button",{name:"Delete permanently",exact:true}).click();
     await until(async()=>!(await state()).sessions.some(s=>s.id===general.id),"archived session deleted in UI");
+    await until(async()=>await page().locator('.archive-row[data-session-id="'+general.id+'"]').count()===0,"archived row removed from history and archive");
     await page().locator("#dialog-close").click();
     await remove({scope:"folder",projectId:other.id,folderId:null});
     assert.equal((await state()).projects.find(p=>p.id===other.id).generalFolderHidden,true);

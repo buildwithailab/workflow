@@ -173,6 +173,10 @@ pub(crate) fn matches_bound_log(path: &Path, session: &Value, thread: &str) -> b
     let provider = session["provider"].as_str().unwrap_or_default();
     metadata(path, provider).is_some_and(|entry| matches_binding(&entry, session, thread))
 }
+// Spawned Codex threads may use a different working directory from the parent.
+pub(crate) fn matches_codex_rollout_id(path:&Path,thread:&str)->bool {
+    metadata(path,"codex").is_some_and(|entry|entry["id"]==thread)
+}
 
 pub(crate) fn matches_open_bound_log(file:&fs::File,path:&Path,session:&Value,thread:&str)->bool {
     let mut handle=file;
@@ -186,11 +190,38 @@ pub(crate) fn matches_open_bound_log(file:&fs::File,path:&Path,session:&Value,th
 fn matches_binding(entry: &Value, session: &Value, thread: &str) -> bool {
     entry["id"] == thread
         && entry["cwd"].as_str().is_some_and(|cwd| {
-            let current = session["directory"]
-                .as_str()
-                .and_then(|dir| Path::new(dir).canonicalize().ok());
-            matches_session_directory(cwd, current.as_deref(), session)
+            ["directory", "previousDirectory", "archivedFromDirectory"].iter().any(|key| {
+                session[*key].as_str().is_some_and(|stored| matches_bound_directory(cwd, stored))
+            })
         })
+}
+
+fn matches_bound_directory(cwd: &str, stored: &str) -> bool {
+    use std::{io::ErrorKind::NotFound, path::Component};
+    let cwd = external_path(Path::new(cwd));
+    let stored = external_path(Path::new(stored));
+    if [cwd, stored].iter().any(|p| !p.is_absolute() || p.components().any(|c| c == Component::ParentDir)) {
+        return false;
+    }
+    match (cwd.canonicalize(), stored.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b && a.is_dir(),
+        (Err(a), Err(b)) if a.kind() == NotFound && b.kind() == NotFound => {
+            // Only an exact recorded directory can match after it disappears. A
+            // dangling link, inaccessible ancestor or non-directory is not absence.
+            let absent = |p: &Path| {
+                for part in p.ancestors() {
+                    match fs::symlink_metadata(part) {
+                        Err(e) if e.kind() == NotFound => continue,
+                        Ok(m) if part != p => return m.is_dir() && !is_link(&m),
+                        _ => return false,
+                    }
+                }
+                false
+            };
+            matches_directory(cwd.to_str().unwrap_or(""), None, stored.to_str()) && absent(cwd) && absent(stored)
+        }
+        _ => false,
+    }
 }
 
 pub fn discover(core: &Core, id: &str) -> Result<Option<String>> {

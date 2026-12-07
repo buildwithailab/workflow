@@ -106,6 +106,56 @@ fn forget(db: &mut Value, selected: &Selection) {
     }
 }
 
+// Called under the DB mutex when a binding changes. A long provider RPC must
+// not hold the global operations lock, but no new view may bind to a conversation
+// whose deletion has already been admitted durably.
+fn account(session:&Value)->&str {session["accountId"].as_str().unwrap_or(crate::accounts::DEFAULT)}
+
+fn physical_location(path:&std::path::Path)->Result<std::path::PathBuf> {
+    if !path.is_absolute() {bail!("Sağlayıcı hesap konumu doğrulanamadı.");}
+    match dunce::canonicalize(path) {
+        Ok(path)=>Ok(path),
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{
+            let parent=path.parent().context("Sağlayıcı hesap konumu doğrulanamadı.")?;
+            let name=path.file_name().context("Sağlayıcı hesap konumu doğrulanamadı.")?;
+            Ok(physical_location(parent)?.join(name))
+        }
+        Err(error)=>Err(error).context("Sağlayıcı hesap konumu doğrulanamadı."),
+    }
+}
+fn same_profile(data:&std::path::Path,db:&Value,left:&Value,right:&Value)->Result<bool> {
+    if account(left)==account(right) {return Ok(true);}
+    let provider=string(left,"provider")?;
+    let location=|session:&Value|->Result<std::path::PathBuf> {
+        let profile=crate::accounts::Profile::for_history_in(data,db,provider,&session["accountId"])?;
+        physical_location(&profile.config_dir())
+    };
+    Ok(location(left)?==location(right)?)
+}
+fn check_binding_with(db:&Value,previous:&Value,next:&Value,same:impl Fn(&Value,&Value)->Result<bool>)->Result<()> {
+    if ["provider","accountId","conversationId"].iter().all(|key|previous[*key]==next[*key]) {return Ok(());}
+    if previous["workspaceCleanupPending"]==true {bail!("Oturum silme işlemi tamamlanmadı. Önce silme işlemini tamamla.");}
+    let Some(thread)=next["conversationId"].as_str().filter(|id|!id.is_empty()) else {return Ok(());};
+    for pending in db["sessions"].as_array().context("Oturum kayıtları geçersiz.")? {
+        if pending["workspaceCleanupPending"]!=true || pending["provider"]!=next["provider"] {continue;}
+        let protected=pending["conversationId"]==thread || pending["providerHistoryDeleteIds"].as_array().is_some_and(|ids|ids.iter().any(|id|id==thread));
+        if protected && same(pending,next)? {bail!("Bu konuşmanın silme işlemi sürüyor. Başka bir oturuma bağlanamaz.");}
+    }
+    Ok(())
+}
+pub(crate) fn check_binding(data:&std::path::Path,db:&Value,previous:&Value,next:&Value)->Result<()> {
+    check_binding_with(db,previous,next,|a,b|same_profile(data,db,a,b))
+}
+pub(crate) fn check_shared_conversations(data:&std::path::Path,db:&Value,selected:&BTreeSet<String>,session:&Value,threads:&BTreeSet<String>)->Result<()> {
+    for other in db["sessions"].as_array().context("Oturum kayıtları geçersiz.")? {
+        if selected.contains(other["id"].as_str().unwrap_or_default()) || other["provider"]!=session["provider"] {continue;}
+        if other["conversationId"].as_str().is_some_and(|id|threads.contains(id)) && same_profile(data,db,session,other)? {
+            return Err(crate::provider_history_delete::shared_rejection());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value> {
     let selection=select(&core.db.lock().unwrap(),args)?;
     let ids=selection.ids();
@@ -117,18 +167,30 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
     }
     if action!="delete" || args["confirmation"]!="DELETE" {bail!("Kalıcı silme onayı gerekli.");}
     if args["revision"]!=selection.revision()? {bail!("Silinecek kayıtlar değişti. Listeyi yeniden aç ve onayla.");}
+    let progress=|stage: &str| core.emit("record-delete",json!({"revision":args["revision"],"stage":stage}));
+    progress("Silinecek dosyalar kontrol ediliyor…");
     let plan=workspace_cleanup::plan_selected(core,&ids)?;
     let mut roots=plan.roots();
     roots.push(std::path::PathBuf::from(string(&selection.project,"directory")?));
-    let repository=core.repository_operations.lock(&roots)?;
+    progress("Depo işlemleri kontrol ediliyor…");
+    let repository=core.repository_operations.try_lock(&roots)?;
     let artifacts=workspace_cleanup::artifacts(core,&plan,&artifact_paths(core,&selection)?)?;
     let _operation=core.operations.lock().unwrap();
     repository.validate(&roots)?;
     let current=select(&core.db.lock().unwrap(),args)?;
     if current.revision()?!=selection.revision()? {bail!("Silinecek kayıtlar değişti. Listeyi yeniden aç ve onayla.");}
     idle(core,&ids,true)?;
-    {
+    let selection={
         let mut db=core.db.lock().unwrap();
+        let current=select(&db,args)?;
+        if current.revision()?!=selection.revision()? {bail!("Silinecek kayıtlar değişti. Listeyi yeniden aç ve onayla.");}
+        // Validate all known bindings atomically before publishing deletion state.
+        // A shared-history refusal is read-only and must leave the session usable.
+        for session in &current.sessions {
+            if let Some(thread)=session["conversationId"].as_str().filter(|id|!id.is_empty()) {
+                check_shared_conversations(&core.directory,&db,&ids,session,&BTreeSet::from([thread.to_owned()]))?;
+            }
+        }
         let mut pending=db.clone();
         for session in pending["sessions"].as_array_mut().unwrap() {
             if session["id"].as_str().is_some_and(|id|ids.contains(id)) {session["workspaceCleanupPending"]=json!(true);}
@@ -136,12 +198,34 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
         // If disk removal is interrupted, preserve discoverable records and
         // prevent a terminal from reopening a partially removed workspace.
         core.save_workspace(&pending)?; *db=pending;
-    }
+        current
+    };
     for id in &ids {core.sharing_reviews.lock().unwrap().invalidate(id);}
     // Traversal and physical removal may be slow. Only this repository stays
     // locked; terminals and saves in unrelated projects must remain usable.
     drop(_operation);
     let removed=(|| -> Result<()> {
+        progress("Sağlayıcı konuşma geçmişi siliniyor…");
+        if let Err(error)=crate::provider_history_delete::remove(core,&selection.sessions) {
+            // Typed shared rejection is returned only before any provider
+            // mutation. Preserve older interrupted attempts and their receipts.
+            if crate::provider_history_delete::is_shared_rejection(&error) {
+                let _operation=core.operations.lock().unwrap();let mut db=core.db.lock().unwrap();
+                if select(&db,args)?.revision()?==selection.revision()? {
+                    let mut next=db.clone();
+                    for original in selection.sessions.iter().filter(|s|s["workspaceCleanupPending"]!=true) {
+                        if let Some(current)=next["sessions"].as_array_mut().unwrap().iter_mut().find(|s|s["id"]==original["id"]) {
+                            for key in ["workspaceCleanupPending","providerHistoryDeleteIds","providerHistoryDeletePaths"] {
+                                match original.get(key) {Some(value)=>{current[key]=value.clone();},None=>{current.as_object_mut().unwrap().remove(key);}}
+                            }
+                        }
+                    }
+                    core.save_workspace(&next)?;*db=next;
+                }
+            }
+            return Err(error);
+        }
+        progress("Oturum dosyaları siliniyor…");
         workspace_cleanup::remove_selected(core,&plan,&ids)?;
         workspace_cleanup::remove_artifacts(core,&plan,&artifacts)?;
         let _operation=core.operations.lock().unwrap();
@@ -151,6 +235,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
         if select(&core.db.lock().unwrap(),args)?.revision()?!=selection.revision()? {
             bail!("Silinecek kayıtlar değişti. Listeyi yeniden aç ve onayla.");
         }
+        progress("Workflow kayıtları kaldırılıyor…");
         let mut db=core.db.lock().unwrap();let mut next=db.clone();
         forget(&mut next,&selection);core.save_workspace(&next)?;*db=next;Ok(())
     })();
@@ -159,13 +244,35 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
     core.browsers.lock().unwrap().clear_trace_cache();
     crate::notifications::forget_sessions(core,&ids);
     core.emit("workspace",core.snapshot());
-    removed.context("Silme tamamlanamadı. Kayıtlar yeniden denemek için korundu; bazı oturum dosyaları kaldırılmış olabilir.")?;
-    Ok(json!({"deleted":ids.len()}))
+    removed.map_err(|error|anyhow::anyhow!("Silme tamamlanamadı. Kayıtlar yeniden denemek için korundu; bazı oturum dosyaları kaldırılmış olabilir. {error:#}"))?;
+    Ok(json!({"deleted":ids.len(),"state":core.snapshot()}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn check_binding(db:&Value,previous:&Value,next:&Value)->Result<()> {
+        check_binding_with(db,previous,next,|a,b|Ok(account(a)==account(b)))
+    }
+    #[test]
+    fn physical_profile_aliases_block_root_and_child_bindings_for_all_providers() {
+        for provider in ["codex","claude","copilot"] {
+            let root=std::env::temp_dir().join(format!("workflow-delete-alias-{}",crate::core::id()));fs_create(&root);
+            let shared=physical_location(&root).unwrap();let thread=crate::core::id();let child=crate::core::id();
+            let named=crate::core::id();let other=crate::core::id();
+            let pending=json!({"id":crate::core::id(),"provider":provider,"accountId":null,"conversationId":thread,"providerHistoryDeleteIds":[child],"workspaceCleanupPending":true});
+            let previous=json!({"id":crate::core::id(),"provider":provider,"accountId":named});let mut next=previous.clone();
+            let db=json!({"sessions":[pending]});
+            let same=|a:&Value,b:&Value|->Result<bool> {
+                let resolve=|s:&Value|if account(s)==other {shared.join("different")}else{shared.clone()};
+                Ok(physical_location(&resolve(a))?==physical_location(&resolve(b))?)
+            };
+            for id in [&thread,&child] {next["conversationId"]=json!(id);assert!(check_binding_with(&db,&previous,&next,&same).is_err());}
+            next["accountId"]=json!(other);assert!(check_binding_with(&db,&previous,&next,&same).is_ok());
+            std::fs::remove_dir(&root).unwrap();
+        }
+    }
+    fn fs_create(path:&std::path::Path) {std::fs::create_dir(path).unwrap();}
     fn sample()->Value {
         let project=crate::core::id();let folder=crate::core::id();
         json!({"projects":[{"id":project,"directory":"generated","sessionFolders":[{"id":folder,"name":"Generated"}]}],
@@ -180,6 +287,27 @@ mod tests {
         let selected=select(&db,&json!({"scope":"folder","projectId":p,"folderId":db["projects"][0]["sessionFolders"][0]["id"]})).unwrap();
         assert_eq!(selected.sessions[0]["archived"],true);forget(&mut db,&selected);
         assert!(db["sessions"].as_array().unwrap().is_empty());assert!(db["projects"][0]["sessionFolders"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn pending_delete_blocks_new_shared_bindings_without_locking_other_conversations() {
+        for provider in ["codex","claude","copilot"] {
+            let thread=crate::core::id();let id=crate::core::id();
+            let pending=json!({"id":id,"provider":provider,"conversationId":thread,"workspaceCleanupPending":true});
+            let db=json!({"sessions":[pending]});
+            let previous=json!({"id":crate::core::id(),"provider":provider,"accountId":"default"});
+            let mut next=previous.clone();next["conversationId"]=json!(thread);
+            assert!(check_binding(&db,&previous,&next).is_err());
+            next["conversationId"]=json!(crate::core::id());assert!(check_binding(&db,&previous,&next).is_ok());
+            next["conversationId"]=json!(thread);next["accountId"]=json!(crate::core::id());assert!(check_binding(&db,&previous,&next).is_ok());
+            let mut changed=db["sessions"][0].clone();changed["conversationId"]=json!(crate::core::id());
+            assert!(check_binding(&db,&db["sessions"][0],&changed).is_err());
+            assert!(check_binding(&db,&db["sessions"][0],&db["sessions"][0]).is_ok());
+            let child=crate::core::id();let mut cascade=db.clone();
+            cascade["sessions"][0]["providerHistoryDeleteIds"]=json!([child]);
+            next["accountId"]=json!("default");next["conversationId"]=json!(child);
+            assert!(check_binding(&cascade,&previous,&next).is_err());
+            next["conversationId"]=json!(crate::core::id());assert!(check_binding(&cascade,&previous,&next).is_ok());
+        }
     }
     #[test]
     fn confirmation_changes_with_membership_but_not_terminal_shutdown() {

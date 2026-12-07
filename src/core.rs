@@ -289,12 +289,14 @@ pub struct Core {
     pub directory: PathBuf,
     pub db: Mutex<Value>,
     records:Mutex<crate::workspace_store::Store>,
+    workspace_revision:std::sync::atomic::AtomicU64,
     pub terms: Mutex<HashMap<String, Arc<LiveTerminal>>>,
     pub login_terminal: Mutex<Option<crate::terminal::LoginTerminal>>,
     pub(crate) sharing_reviews: Mutex<crate::sharing::reviews::Reviews>,
     pub(crate) chat_log: Mutex<crate::chat::LogCache>,
     pub(crate) session_usage: Mutex<crate::session_usage::Cache>,
     pub(crate) model_catalog: crate::models::CatalogCache,
+    pub(crate) rpc_helpers: crate::models::RpcHelpers,
     pub(crate) custom_usage: crate::custom_usage::Queries,
     pub(crate) atlassian: crate::atlassian::State,
     pub(crate) database: crate::database::State,
@@ -340,12 +342,14 @@ impl Core {
             directory,
             db: Mutex::new(db),
             records:Mutex::new(records),
+            workspace_revision:std::sync::atomic::AtomicU64::new(1),
             terms: Mutex::new(HashMap::new()),
             login_terminal: Mutex::new(None),
             sharing_reviews: Mutex::new(crate::sharing::reviews::Reviews::default()),
             chat_log: Mutex::new(crate::chat::LogCache::default()),
             session_usage: Mutex::new(crate::session_usage::Cache::default()),
             model_catalog: crate::models::CatalogCache::default(),
+            rpc_helpers: crate::models::RpcHelpers::default(),
             custom_usage: crate::custom_usage::Queries::default(),
             atlassian: crate::atlassian::State::default(),
             database:crate::database::State::default(),
@@ -367,7 +371,9 @@ impl Core {
         self.save_workspace(&self.db.lock().unwrap())
     }
     pub(crate) fn save_workspace(&self, db: &Value) -> Result<()> {
-        self.records.lock().unwrap().save(db).map(|_|())
+        self.records.lock().unwrap().save(db)?;
+        self.workspace_revision.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
     pub fn emit(&self, event: &str, value: Value) {
         let _ = self.app.emit_to("main", event, value);
@@ -375,9 +381,15 @@ impl Core {
     pub fn snapshot(&self) -> Value {
         // Verification plans/results are fetched for the selected session only.
         // Do not resend every archived session's detailed report on each update.
-        let mut v = Value::Object(self.db.lock().unwrap().as_object().unwrap().iter()
-            .filter(|(key, _)| !matches!(key.as_str(),"verifications"|"databaseConnections"))
-            .map(|(key, value)| (key.clone(), value.clone())).collect());
+        let mut v = {
+            let db=self.db.lock().unwrap();
+            let mut snapshot=Value::Object(db.as_object().unwrap().iter()
+                .filter(|(key, _)| !matches!(key.as_str(),"verifications"|"databaseConnections"))
+                .map(|(key,value)|(key.clone(),value.clone())).collect());
+            // Read under the same mutex as all durable metadata mutations.
+            snapshot["workspaceRevision"]=json!(self.workspace_revision.load(std::sync::atomic::Ordering::SeqCst));
+            snapshot
+        };
         let mut links = v["links"].take();
         if let (Some(sessions), Some(links)) = (v["sessions"].as_array(), links.as_array_mut()) {
             let sessions: HashMap<_, _> = sessions
@@ -469,20 +481,22 @@ impl Core {
                 .position(|s| s["id"] == id)
                 .context("Oturum bulunamadı")?;
             let previous = db["sessions"][index].clone();
-            let s = &mut db["sessions"][index];
-            for (k, v) in patch {
-                s[k] = v.clone();
-            }
-            out = s.clone();
+            let mut next=previous.clone();
+            for (k,v) in patch {next[k]=v.clone();}
+            crate::record_delete::check_binding(&self.directory,&db,&previous,&next)?;
+            db["sessions"][index]=next;
+            out = db["sessions"][index].clone();
             if let Err(error) = self.records.lock().unwrap().save_session(id,index,&out) {
                 db["sessions"][index] = previous;
                 return Err(error);
             }
+            self.workspace_revision.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
         }
         self.emit("workspace", self.snapshot());
         Ok(out)
     }
     pub fn shutdown(&self) {
+        self.rpc_helpers.shutdown();
         self.git_push.shutdown();
         self.custom_usage.shutdown();
         crate::notification_popup::shutdown(self);

@@ -34,6 +34,7 @@ mod provider_setup;
 mod provider_network;
 mod repository_operations;
 mod record_delete;
+mod provider_history_delete;
 mod session_folders;
 mod session_usage;
 mod sharing;

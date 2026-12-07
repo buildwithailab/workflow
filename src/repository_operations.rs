@@ -239,8 +239,8 @@ impl RepositoryOperations {
         }
     }
 
-    #[cfg(test)]
-    fn try_lock(&self, paths: &[PathBuf]) -> Result<RepositoryGuard<'_>> {
+    // Destructive UI actions must fail clearly when busy, never queue forever.
+    pub(crate) fn try_lock(&self, paths: &[PathBuf]) -> Result<RepositoryGuard<'_>> {
         self.reserve(paths, false, false)
     }
 }

@@ -1,7 +1,7 @@
 use crate::core::*;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Command};
+use std::{path::{Path,PathBuf}, process::Command};
 
 pub const DEFAULT: &str = "default";
 
@@ -23,6 +23,18 @@ impl Profile {
     }
 
     fn resolve(core: &Core, provider: &str, value: &Value, allow_removed: bool) -> Result<Self> {
+        if value.is_null() || value.as_str()==Some(DEFAULT) {
+            return Self::resolve_in(&core.directory,&Value::Null,provider,value,allow_removed);
+        }
+        Self::resolve_in(&core.directory,&core.db.lock().unwrap(),provider,value,allow_removed)
+    }
+
+    // The caller already owns the metadata mutex; never acquire it recursively.
+    pub(crate) fn for_history_in(data:&Path,db:&Value,provider:&str,value:&Value)->Result<Self> {
+        Self::resolve_in(data,db,provider,value,true)
+    }
+
+    fn resolve_in(data: &Path, db: &Value, provider: &str, value: &Value, allow_removed: bool) -> Result<Self> {
         let variable = match provider {
             "codex" => "CODEX_HOME",
             "claude" => "CLAUDE_CONFIG_DIR",
@@ -43,7 +55,6 @@ impl Profile {
             });
         }
         uuid::Uuid::parse_str(id).context("Hesap seçimi geçersiz")?;
-        let db = core.db.lock().unwrap();
         let entry = &db["providers"][provider]["accounts"][id];
         if !entry.is_object() {
             bail!("Bu sağlayıcı için hesap bulunamadı");
@@ -51,7 +62,7 @@ impl Profile {
         if !allow_removed && entry["removed"] == true {
             bail!("Bu hesap Workflow’dan kaldırılmış. Hesaplar bölümünden geri ekle.");
         }
-        let directory = core.directory.join("accounts").join(variable).join(id);
+        let directory = data.join("accounts").join(variable).join(id);
         Ok(Self {
             provider: provider.into(),
             id: id.into(),
