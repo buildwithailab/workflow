@@ -18,6 +18,7 @@ mod atlassian;
 mod database;
 mod custom_usage;
 mod data_management;
+mod diagnostics;
 mod files;
 mod git;
 mod git_push;
@@ -61,70 +62,45 @@ use std::{
 use tauri::{Manager, State};
 
 #[tauri::command]
-async fn dispatch(
-    webview: tauri::Webview,
-    state: State<'_, Arc<Core>>,
-    domain: String,
-    action: String,
-    args: Value,
-) -> std::result::Result<Value, String> {
-    if webview.label() == notification_popup::LABEL && domain == "notification_popup" {
-        let core = state.inner().clone();
-        return tauri::async_runtime::spawn_blocking(move || notification_popup::dispatch(&core, &action, &args))
-            .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string());
-    }
-    if webview.label() != "main" {
-        return Err("Bu sayfa uygulama araçlarına erişemez".into());
-    }
-    let core = state.inner().clone();
-    #[cfg(any(windows, target_os = "macos"))]
-    if domain == "clipboard" {
-        return tauri::async_runtime::spawn_blocking(move || {
-            #[cfg(windows)]
-            let owner = if action == "write" {
-                let hwnd = webview
-                    .window()
-                    .hwnd()
-                    .context("Metin panoya kopyalanamadı")?;
-                Some(windows::Win32::Foundation::HWND(hwnd.0 as _))
-            } else {
-                None
-            };
-            #[cfg(target_os = "macos")]
-            let owner = None;
-            clipboard::dispatch(&core, owner, &action, &args)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string());
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    if domain == "teams" {
-        return teams::dispatch(&core, &action, &args)
-            .await
-            .map_err(|e| e.to_string());
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    if domain == "preview" && action == "open" {
-        return preview::open(&core, &args).await.map_err(|e| e.to_string());
-    }
-    let result = if domain == "database" {
-        database::dispatch(&core,&action,&args).await
-    } else if domain == "browser" {
-        browser::dispatch(&core, &action, &args).await
-    } else {
-        tauri::async_runtime::spawn_blocking(move || route(&core, &domain, &action, &args))
-            .await
-            .map_err(|e| anyhow::anyhow!(e))
-            .and_then(|v| v)
-    };
-    result.map_err(|e| e.to_string())
+async fn dispatch(webview:tauri::Webview,state:State<'_,Arc<Core>>,domain:String,action:String,args:Value)->std::result::Result<Value,String>{
+    let started=std::time::Instant::now();
+    let result=dispatch_inner(webview,state,&domain,&action,args).await;
+    if let Err(error)=&result {diagnostics::api_error(&domain,&action,error.as_ref(),started.elapsed());}
+    result.map_err(|error|error.to_string())
 }
+async fn dispatch_inner(webview:tauri::Webview,state:State<'_,Arc<Core>>,domain:&str,action:&str,args:Value)->Result<Value>{
+    let core=state.inner().clone();
+    if webview.label()==notification_popup::LABEL&&domain=="notification_popup" {
+        let action=action.to_owned();
+        return tauri::async_runtime::spawn_blocking(move||notification_popup::dispatch(&core,&action,&args)).await?;
+    }
+    if webview.label()!="main" {bail!("Bu sayfa uygulama araçlarına erişemez");}
+    #[cfg(any(windows,target_os="macos"))]
+    if domain=="clipboard" {
+        let action=action.to_owned();
+        return tauri::async_runtime::spawn_blocking(move||{
+            #[cfg(windows)]
+            let owner=if action=="write" {Some(windows::Win32::Foundation::HWND(webview.window().hwnd().context("Metin panoya kopyalanamadı")?.0 as _))}else{None};
+            #[cfg(target_os="macos")]
+            let owner=None;
+            clipboard::dispatch(&core,owner,&action,&args)
+        }).await?;
+    }
+    #[cfg(any(windows,target_os="macos"))]
+    if domain=="teams" {return teams::dispatch(&core,action,&args).await;}
+    #[cfg(any(windows,target_os="macos"))]
+    if domain=="preview"&&action=="open" {return preview::open(&core,&args).await;}
+    if domain=="database" {database::dispatch(&core,action,&args).await}
+    else if domain=="browser" {browser::dispatch(&core,action,&args).await}
+    else {let domain=domain.to_owned();let action=action.to_owned();tauri::async_runtime::spawn_blocking(move||route(&core,&domain,&action,&args)).await?}
+}
+
 fn route(core: &Arc<Core>, domain: &str, action: &str, args: &Value) -> Result<Value> {
     match domain {
         "app" => app_action(core, action, args),
         "atlassian" => atlassian::dispatch(core, action, args),
         "data_management" => data_management::dispatch(core, action, args),
+        "diagnostics" => diagnostics::dispatch(core, action, args),
         "record_delete" => record_delete::dispatch(core, action, args),
         "session_usage" if action == "read" => session_usage::snapshot(core,string(args,"id")?),
         "terminal" => terminal::dispatch(core, action, args),
@@ -869,6 +845,7 @@ fn main() {
         let _ = rpc_fixture(args.get(2).map(String::as_str).unwrap_or("codex"));
         return;
     }
+    diagnostics::install_panic_hook();
     let mut context = tauri::generate_context!();
     // Open the window after selecting and locking the profile.
     let config = context.config_mut().app.windows.first_mut().map(|window| {
@@ -913,8 +890,18 @@ fn main() {
             #[cfg(target_os = "macos")]
             let builder = builder.data_store_identifier(crate::platform::macos::data_store(&core.directory,"ui"));
             let _window=builder.build()?;
+            #[cfg(windows)]
+            if let Some(view)=core.app.get_webview("main"){diagnostics::install_webview(&view);}
             #[cfg(target_os = "macos")]
             crate::platform::macos::own_window_state(&_window)?;
+            #[cfg(target_os = "macos")]
+            if let Some(view)=core.app.get_webview("main"){
+                tauri::async_runtime::spawn(async move{
+                    if let Err(error)=crate::platform::macos::webview::install_diagnostics(&view).await{
+                        diagnostics::api_error("diagnostics","initialize",error.as_ref(),std::time::Duration::ZERO);
+                    }
+                });
+            }
         }
         notification_popup::initialize(&core, webview_directory)?;
         #[cfg(any(windows, target_os = "macos"))]
@@ -925,6 +912,7 @@ fn main() {
         if std::env::var("WORKFLOW_TEST_MODE").ok().as_deref()==Some("1"){let _=atomic(&core.directory.join("ready.json"),&serde_json::to_vec(&json!({"pid":std::process::id(),"endpoint":*core.endpoint.lock().unwrap()}))?);}
         Ok(())
         })();
+        match &result {Ok(())=>diagnostics::ready(),Err(error)=>diagnostics::startup_error(error.as_ref())}
         #[cfg(target_os = "macos")]
         {
             crate::platform::macos::complete_startup(app, result);
@@ -936,6 +924,8 @@ fn main() {
     let application = match application {
         Ok(app) => app,
         Err(e) => {
+            diagnostics::startup_error(&e);
+            diagnostics::finish();
             #[cfg(windows)]
             unsafe {
                 use windows::{
@@ -1003,6 +993,7 @@ fn main() {
                 crate::platform::macos::test_bridge::record_startup_exit(&core);
                 core.shutdown();
             }
+            if matches!(event,tauri::RunEvent::Exit) {diagnostics::finish();}
         }
     });
 }

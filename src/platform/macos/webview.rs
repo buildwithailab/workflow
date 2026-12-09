@@ -25,22 +25,28 @@ mod navigation_observer {
     use objc2::runtime::{NSObject, Sel};
     use objc2_foundation::NSObjectProtocol;
     use objc2_web_kit::{WKNavigation, WKNavigationDelegate};
-    use std::{cell::Cell, sync::atomic::{AtomicUsize, Ordering}};
+    use std::{cell::{Cell, RefCell}, sync::atomic::{AtomicUsize, Ordering}};
 
     type Handler = Arc<dyn Fn(NavigationEvent) + Send + Sync>;
     static KEY: u8 = 0;
     static LIVE: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(all(debug_assertions, feature = "desktop-tests"))]
+    static TERMINATIONS: AtomicUsize = AtomicUsize::new(0);
     #[link(name = "objc")]
     extern "C" {
+        fn objc_getAssociatedObject(object: *mut AnyObject, key: *const std::ffi::c_void) -> *mut AnyObject;
         fn objc_setAssociatedObject(object: *mut AnyObject, key: *const std::ffi::c_void, value: *mut AnyObject, policy: usize);
     }
     pub(super) struct Ivars {
         original: Weak<AnyObject>,
         current: Cell<usize>,
-        handler: Handler,
+        handler: RefCell<Option<Handler>>,
+        counted: Cell<bool>,
     }
     impl Drop for Ivars {
-        fn drop(&mut self) { LIVE.fetch_sub(1, Ordering::SeqCst); }
+        fn drop(&mut self) {
+            if self.counted.get() { LIVE.fetch_sub(1, Ordering::SeqCst); }
+        }
     }
     define_class!(
         #[unsafe(super(NSObject))]
@@ -63,7 +69,7 @@ mod navigation_observer {
             fn started(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
                 if let Some(navigation) = navigation {
                     self.ivars().current.set(Self::token(Some(navigation)));
-                    (self.ivars().handler)(NavigationEvent::Started);
+                    self.emit(NavigationEvent::Started);
                 }
                 if let Some(original) = self.original(sel!(webView:didStartProvisionalNavigation:)) {
                     let _: () = unsafe { msg_send![&*original, webView: view, didStartProvisionalNavigation: navigation] };
@@ -73,7 +79,7 @@ mod navigation_observer {
             fn finished(&self, view: &WKWebView, navigation: &WKNavigation) {
                 if self.ivars().current.get() == Self::token(Some(navigation)) {
                     self.ivars().current.set(0);
-                    (self.ivars().handler)(NavigationEvent::Finished);
+                    self.emit(NavigationEvent::Finished);
                 }
                 if let Some(original) = self.original(sel!(webView:didFinishNavigation:)) {
                     let _: () = unsafe { msg_send![&*original, webView: view, didFinishNavigation: navigation] };
@@ -95,15 +101,24 @@ mod navigation_observer {
             }
             #[unsafe(method(webViewWebContentProcessDidTerminate:))]
             fn terminated(&self, view: &WKWebView) {
+                #[cfg(all(debug_assertions, feature = "desktop-tests"))]
+                TERMINATIONS.fetch_add(1, Ordering::SeqCst);
+                // Public WebKit reports termination, without a reason or exit code.
+                crate::diagnostics::renderer_terminated(-1, None);
                 if let Some(original) = self.original(sel!(webViewWebContentProcessDidTerminate:)) {
                     let _: () = unsafe { msg_send![&*original, webViewWebContentProcessDidTerminate: view] };
                 }
                 self.ivars().current.set(0);
-                (self.ivars().handler)(NavigationEvent::Failed("Tarayıcı sayfası kapandı. Sayfayı yeniden yükle."));
+                self.emit(NavigationEvent::Failed("Tarayıcı sayfası kapandı. Sayfayı yeniden yükle."));
             }
         }
     );
     impl Observer {
+        fn emit(&self, event: NavigationEvent) {
+            // Release the borrow before invoking a potentially reentrant callback.
+            let handler = self.ivars().handler.borrow().as_ref().cloned();
+            if let Some(handler) = handler { handler(event); }
+        }
         fn token(navigation: Option<&WKNavigation>) -> usize { navigation.map_or(0, |n| n as *const _ as usize) }
         fn supports(&self, selector: Sel) -> bool { self.original(selector).is_some() }
         fn original(&self, selector: Sel) -> Option<Retained<AnyObject>> {
@@ -123,24 +138,58 @@ mod navigation_observer {
                     _ => "Sayfa yüklenemedi. Ağ bağlantısını ve adresi kontrol et.",
                 }
             } else { "Sayfa yüklenemedi. Ağ bağlantısını ve adresi kontrol et." };
-            (self.ivars().handler)(NavigationEvent::Failed(message));
+            self.emit(NavigationEvent::Failed(message));
         }
     }
-    pub(super) fn install(view: &WKWebView, handler: Handler) -> Result<()> {
+    pub(super) fn install(view: &WKWebView, handler: Option<Handler>) -> Result<()> {
+        let object = view as *const _ as *mut AnyObject;
+        let key = &KEY as *const _ as *const _;
+        // Both entry points share one retained delegate. Do not stack wrappers
+        // or duplicate termination events when a view is observed again.
+        let existing = unsafe { objc_getAssociatedObject(object, key) }.cast::<Observer>();
+        if let Some(observer) = unsafe { Retained::retain(existing) } {
+            if let Some(handler) = handler {
+                observer.ivars().handler.replace(Some(handler));
+                if !observer.ivars().counted.replace(true) { LIVE.fetch_add(1, Ordering::SeqCst); }
+            }
+            return Ok(());
+        }
         let original: *mut AnyObject = unsafe { msg_send![view, navigationDelegate] };
         let original = unsafe { Retained::retain(original) }.context("Tarayıcı gezinmesi izlenemedi.")?;
-        LIVE.fetch_add(1, Ordering::SeqCst);
         let observer = Observer::alloc(MainThreadMarker::new().expect("Tauri main thread")).set_ivars(Ivars {
-            original: Weak::from_retained(&original), current: Cell::new(0), handler,
+            original: Weak::from_retained(&original), current: Cell::new(0),
+            handler: RefCell::new(handler), counted: Cell::new(false),
         });
         let observer: Retained<Observer> = unsafe { msg_send![super(observer), init] };
+        if observer.ivars().handler.borrow().is_some() {
+            observer.ivars().counted.set(true);
+            LIVE.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe {
-            objc_setAssociatedObject(view as *const _ as *mut AnyObject, &KEY as *const _ as *const _, Retained::as_ptr(&observer) as *mut AnyObject, 1);
+            objc_setAssociatedObject(object, key, Retained::as_ptr(&observer) as *mut AnyObject, 1);
             let _: () = msg_send![view, setNavigationDelegate: &*observer];
         }
         Ok(())
     }
     pub(super) fn count() -> usize { LIVE.load(Ordering::SeqCst) }
+
+    #[cfg(all(debug_assertions, feature = "desktop-tests"))]
+    pub(super) fn test_termination(view: &WKWebView, notify: bool) -> Result<Value> {
+        let object = view as *const _ as *mut AnyObject;
+        let key = &KEY as *const _ as *const _;
+        let installed = unsafe { objc_getAssociatedObject(object, key) };
+        let delegate: *mut AnyObject = unsafe { msg_send![view, navigationDelegate] };
+        if installed.is_null() || installed != delegate { bail!("Test observer is not installed"); }
+        let observer = unsafe { Retained::retain(installed.cast::<Observer>()) }.context("Test observer closed")?;
+        let forwards = observer.original(sel!(webViewWebContentProcessDidTerminate:)).is_some();
+        let before = TERMINATIONS.load(Ordering::SeqCst);
+        if notify {
+            let _: () = unsafe { msg_send![delegate, webViewWebContentProcessDidTerminate: view] };
+        }
+        let after = TERMINATIONS.load(Ordering::SeqCst);
+        Ok(json!({"installed":true,"notified":notify,"callbackCountDelta":after.saturating_sub(before),
+            "terminationCallbacks":after,"originalDelegateSupportsTermination":forwards,"navigationObservers":count()}))
+    }
 }
 
 pub(crate) fn navigation_observer_count() -> usize { navigation_observer::count() }
@@ -149,9 +198,33 @@ pub(crate) async fn observe_navigation(view: &tauri::Webview, handler: Arc<dyn F
     let (send, receive) = tokio::sync::oneshot::channel();
     view.with_webview(move |platform| {
         let web = unsafe { &*platform.inner().cast::<WKWebView>() };
-        let _ = send.send(navigation_observer::install(web, handler));
+        let _ = send.send(navigation_observer::install(web, Some(handler)));
     })?;
     receive.await.context("Tarayıcı kapandı")?
+}
+
+// Diagnostics-only views do not enter the browser navigation observer count.
+// The acknowledgement waits for installation on the AppKit thread.
+pub(crate) async fn install_diagnostics(view: &tauri::Webview) -> Result<()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    view.with_webview(move |platform| {
+        let web = unsafe { &*platform.inner().cast::<WKWebView>() };
+        let _ = send.send(navigation_observer::install(web, None));
+    })?;
+    receive.await.context("Görünüm kapandı")?
+}
+
+#[cfg(all(debug_assertions, feature = "desktop-tests"))]
+pub(crate) async fn test_renderer_termination(view: &tauri::Webview, notify: bool, prepare: bool) -> Result<Value> {
+    // The default probe only reads the delegate installed by normal startup.
+    // An explicit second pass may acknowledge an idempotent reinstall.
+    if prepare { install_diagnostics(view).await?; }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    view.with_webview(move |platform| {
+        let web = unsafe { &*platform.inner().cast::<WKWebView>() };
+        let _ = send.send(navigation_observer::test_termination(web, notify));
+    })?;
+    receive.await.context("Test view closed")?
 }
 
 // Keep opener's default link behavior in trusted app/Teams windows, while

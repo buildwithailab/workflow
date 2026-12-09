@@ -2953,11 +2953,23 @@ async function test() {
     return;
   }
   if (process.env.WORKFLOW_TEST_UPDATE_DIAGNOSTICS_ONLY === "1") {
-    await require("./update-diagnostics-integration.cjs")({start,stop,api,page:()=>page});
+    await require("./update-diagnostics-integration.cjs")({start,stop,api,page:()=>page,data});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_DIAGNOSTICS_ONLY === "1") {
+    await require("./diagnostics-integration.cjs")({start,stop,api,until,page:()=>page,temporary,project,data});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_SESSION_FOLDERS_ONLY === "1") {
+    await require("./session-folders.cjs")({start,stop,api,until,page:()=>page,temporary,project,data});
     return;
   }
   if (process.env.WORKFLOW_TEST_CONNECTION_UI_ONLY === "1") {
     await require("./connection-ui-integration.cjs")({start,stop,api,page:()=>page});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_DATABASE_RECOVERY_ONLY === "1") {
+    await require("./database-recovery.cjs")({start,stop,api,mcp,until,page:()=>page,temporary,data,project});
     return;
   }
   if (process.env.WORKFLOW_TEST_DATABASE_ONLY === "1") {
@@ -3638,10 +3650,11 @@ async function test() {
   await folderRow.waitFor();
   await until(async () => (await folderRow.getAttribute("aria-expanded")) === "true", "new folder selected");
   const folderId = await folderRow.getAttribute("data-folder-id");
+  const folderEntries = () => sessionList.locator('#session-folder-children-' + folderId + ' .session-entry');
   const savedFolder = (await api("app", "state")).projects.find((entry) => entry.id === p.id)
     .sessionFolders.find((entry) => entry.id === folderId);
   assert.equal(savedFolder.name, "API changes");
-  assert.equal(await sessionList.locator(".session-entry").count(), 0);
+  assert.equal(await folderEntries().count(), 0);
   assert(await page.locator("#session-tabs").isHidden());
   await assert.rejects(api("app", "folder_create", { projectId: p.id, name: " api CHANGES " }), /zaten var/);
   await assert.rejects(api("app", "folder_move_session", {
@@ -3650,7 +3663,6 @@ async function test() {
   await page.locator("#new-session").click();
   assert.equal(await page.locator("#dialog").getByLabel("Oturum klasörü").inputValue(), folderId);
   await page.locator("#dialog-close").click();
-  await sessionList.locator('.session-folder-select[data-folder-id=""]').click();
   await sessionList.locator('[data-session-id="' + sessions[0].id + '"]').click();
   await page.locator('[data-id="' + sessions[0].id + '"] .card-header')
     .getByTitle("Oturum seçenekleri").click();
@@ -3687,7 +3699,7 @@ async function test() {
   await folderRow.click();
   assert.equal(await folderRow.getAttribute("aria-expanded"), "false");
   assert.equal(await folderRow.getAttribute("aria-current"), "true");
-  assert.equal(await sessionList.locator(".session-entry").count(), 0);
+  assert.equal(await folderEntries().count(), 0);
   assert.equal(await topicTabs.count(), 2);
   assert.equal(await activeTab.getAttribute("data-session-id"), sessions[1].id);
   assert.equal(await page.locator(".session-card:not([hidden])").count(), 2);
@@ -3695,11 +3707,11 @@ async function test() {
   await page.reload();
   await until(() => page.evaluate(() => !!window.workflow), "topic view reload");
   assert.equal(await folderRow.getAttribute("aria-expanded"), "false");
-  assert.equal(await sessionList.locator(".session-entry").count(), 0);
+  assert.equal(await folderEntries().count(), 0);
   await folderRow.focus();
   await page.keyboard.press("Enter");
   assert.equal(await folderRow.getAttribute("aria-expanded"), "true");
-  assert.equal(await sessionList.locator(".session-entry").count(), 2);
+  assert.equal(await folderEntries().count(), 2);
   assert.equal(await activeTab.getAttribute("data-session-id"), sessions[1].id);
   assert.deepEqual(await activeRunIds(), beforeSwitch);
   await sessionList.getByRole("button", { name: "Klasör ayarları", exact: true }).click();

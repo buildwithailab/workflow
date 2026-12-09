@@ -382,6 +382,7 @@ impl LiveTerminal {
         if self.exited.load(Ordering::SeqCst) {
             return;
         }
+        crate::diagnostics::provider_event(&self.provider,self.pid,None,true);
         #[cfg(windows)]
         {
             self.job.lock().unwrap().take();
@@ -890,6 +891,7 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
     if let Some((ticket, remember)) = review {
         crate::sharing::reviews::remember(core, session_id, ticket, remember);
     }
+    crate::diagnostics::provider_event(provider,t.pid,None,false);
     let output_reader = read_terminal(
         core.clone(),
         t.clone(),
@@ -902,6 +904,7 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
     let rid = run_id.clone();
     std::thread::spawn(move || {
         let status = child.wait().map(|s| s.exit_code()).unwrap_or(1);
+        crate::diagnostics::provider_event(&tt.provider,tt.pid,Some(status),false);
         #[cfg(windows)]
         tt.job.lock().unwrap().take();
         #[cfg(target_os = "macos")]
@@ -1318,10 +1321,12 @@ pub fn login(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         cmd.cwd(&core.directory);
         cmd.env("TERM", "xterm-256color");
         let (terminal, mut child, reader) = spawn_terminal(cmd, id(), provider)?;
+        crate::diagnostics::provider_event(provider,terminal.pid,None,false);
         let output = read_terminal(core.clone(), terminal.clone(), reader, None);
         let finished = terminal.clone();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let status=child.wait().map(|s|s.exit_code()).unwrap_or(1);
+            crate::diagnostics::provider_event(&finished.provider,finished.pid,Some(status),false);
             #[cfg(windows)]
             finished.job.lock().unwrap().take();
             #[cfg(target_os = "macos")]

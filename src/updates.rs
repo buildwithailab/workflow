@@ -11,7 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[cfg(windows)]
 use std::{os::windows::process::CommandExt, process::Command};
@@ -26,6 +26,29 @@ const SUPPORTED: bool = cfg!(all(not(debug_assertions), any(
     all(target_os = "macos", target_arch = "aarch64")
 )));
 const BUSY: &str = "Güncelleme işlemi zaten devam ediyor.";
+const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TransferStage { Proxy, Request, Response, Body, Verify }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+enum UpdateHost {
+    #[serde(rename = "github.com")] Github,
+    #[serde(rename = "release-assets.githubusercontent.com")] Assets,
+    #[serde(rename = "objects.githubusercontent.com")] Objects,
+    #[serde(rename = "buildwithailab.github.io")] Pages,
+}
+fn update_host(url: &url::Url) -> Option<UpdateHost> {
+    match url.host_str()? {
+        "github.com" => Some(UpdateHost::Github),
+        "release-assets.githubusercontent.com" => Some(UpdateHost::Assets),
+        "objects.githubusercontent.com" => Some(UpdateHost::Objects),
+        "buildwithailab.github.io" if cfg!(target_os = "macos") => Some(UpdateHost::Pages),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +72,10 @@ struct Failure {
     http_status: Option<u16>,
     #[serde(default)]
     native_code: Option<String>,
+    #[serde(default)]
+    stage: Option<TransferStage>,
+    #[serde(default)]
+    host: Option<UpdateHost>,
 }
 impl Failure {
     fn new(kind: FailureKind) -> Self {
@@ -57,6 +84,8 @@ impl Failure {
             retry_at: None,
             http_status: None,
             native_code: None,
+            stage: None,
+            host: None,
         }
     }
     fn error(kind: FailureKind) -> anyhow::Error {
@@ -259,40 +288,78 @@ fn package_url(version: &str, macos: bool) -> String {
     format!("{REPO}/releases/download/{}/{asset}", release_tag(version, macos))
 }
 
-fn client() -> Result<Client> {
-    let test = test_origin();
-    Ok(Client::builder()
+fn transfer_failure(error: anyhow::Error, stage: TransferStage, url: &url::Url) -> anyhow::Error {
+    let mut failure = error.downcast_ref::<Failure>().cloned().unwrap_or_else(|| {
+        transport_failure(error.root_cause()).downcast_ref::<Failure>().unwrap().clone()
+    });
+    failure.stage.get_or_insert(stage);
+    if failure.host.is_none() { failure.host = update_host(url); }
+    failure.into()
+}
+
+fn proxy_failure(error: anyhow::Error, url: &url::Url) -> anyhow::Error {
+    let kind = match error.downcast_ref::<std::io::Error>() {
+        Some(io) if io.kind() == std::io::ErrorKind::TimedOut => FailureKind::Timeout,
+        _ => FailureKind::Network,
+    };
+    transfer_failure(Failure::error(kind), TransferStage::Proxy, url)
+}
+
+fn client(url: &url::Url) -> Result<Client> {
+    let builder = crate::provider_network::system_http_client(Client::builder(), url.as_str())
+        .map_err(|error| proxy_failure(error, url))?;
+    builder
         .user_agent(concat!("Workflow/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(90))
-        .redirect(Policy::custom(move |attempt| {
-            let url = attempt.url();
-            if let Some(origin) = &test {
-                return if attempt.previous().len()<5 && url.origin()==origin.origin() && url.username().is_empty() && url.password().is_none() {
-                    attempt.follow()
-                } else {attempt.error("Unsupported update redirect")};
-            }
-            if attempt.previous().len() < 5
-                && url.scheme() == "https"
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && (matches!(
-                    url.host_str(),
-                    Some(
-                        "github.com"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                    )
-                ) || (cfg!(target_os = "macos") && url.host_str() == Some("buildwithailab.github.io")))
-            {
-                attempt.follow()
-            } else {
-                attempt.error("Unsupported update redirect")
-            }
-        }))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .build()
-        .map_err(|error| transport_failure(&error))?)
+        .map_err(|error| transfer_failure(transport_failure(&error), TransferStage::Request, url))
+}
+
+fn allowed_transfer(url: &url::Url, test: Option<&url::Url>) -> bool {
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() { return false; }
+    if let Some(origin) = test { return url.origin() == origin.origin(); }
+    url.scheme() == "https" && url.port().is_none() && update_host(url).is_some()
+}
+
+fn get_update(address: &str, timeout: Duration) -> Result<reqwest::blocking::Response> {
+    get_update_with(address, timeout, test_origin().as_ref(), client)
+}
+
+// Resolve every redirect separately: corporate PAC rules can route GitHub and
+// its asset CDN differently. One deadline covers proxy discovery, redirects,
+// headers and the final response body, rather than restarting at each hop.
+fn get_update_with(
+    address: &str, timeout: Duration, test: Option<&url::Url>,
+    mut route: impl FnMut(&url::Url) -> Result<Client>,
+) -> Result<reqwest::blocking::Response> {
+    let deadline = Instant::now() + timeout;
+    let mut url = url::Url::parse(address).map_err(|_| Failure::error(FailureKind::Untrusted))?;
+    for hop in 0..=5 {
+        if !allowed_transfer(&url, test) {
+            return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Response, &url));
+        }
+        if deadline <= Instant::now() {
+            return Err(transfer_failure(Failure::error(FailureKind::Timeout), TransferStage::Proxy, &url));
+        }
+        let client = route(&url)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(transfer_failure(Failure::error(FailureKind::Timeout), TransferStage::Proxy, &url));
+        }
+        let response = client.get(url.clone()).timeout(remaining).send()
+            .map_err(|error| transfer_failure(transport_failure(&error), TransferStage::Request, &url))?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) { return Ok(response); }
+        let next = response.headers().get(reqwest::header::LOCATION)
+            .and_then(|location| location.to_str().ok()).and_then(|location| url.join(location).ok());
+        if hop == 5 || next.is_none() {
+            return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Response, &url));
+        }
+        url = next.unwrap();
+    }
+    unreachable!("bounded update redirect loop")
 }
 
 fn metadata_url(reference: &str) -> Option<String> {
@@ -319,13 +386,9 @@ fn platform_metadata_url(reference: &str, macos: bool) -> Option<String> {
     Some(format!("{REPO}/releases/download/{}/{feed}", release_tag(tag, macos)))
 }
 
-fn read_release(client: &Client, reference: &str) -> Result<Option<Release>> {
+fn read_release(reference: &str) -> Result<Option<Release>> {
     let address = metadata_url(reference).ok_or_else(|| Failure::error(FailureKind::Untrusted))?;
-    let response = client
-        .get(address)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .map_err(|error| transport_failure(&error))?;
+    let response = get_update(&address, METADATA_TIMEOUT)?;
     parse_release_response(response, reference)
 }
 
@@ -333,32 +396,33 @@ fn parse_release_response(
     mut response: reqwest::blocking::Response,
     reference: &str,
 ) -> Result<Option<Release>> {
+    let url = response.url().clone();
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(response_failure(
+        return Err(transfer_failure(response_failure(
             response.status(),
             response.headers(),
             chrono::Utc::now().timestamp(),
         )
-        .into());
+        .into(), TransferStage::Response, &url));
     }
     if response
         .content_length()
         .is_some_and(|size| size > MAX_FEED as u64)
     {
-        return Err(Failure::error(FailureKind::Untrusted));
+        return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Response, &url));
     }
     let mut body = Vec::new();
     (&mut response)
         .take(MAX_FEED as u64 + 1)
         .read_to_end(&mut body)
-        .map_err(|error| transport_failure(&error))?;
+        .map_err(|error| transfer_failure(transport_failure(&error), TransferStage::Body, &url))?;
     let release =
-        SignedManifest::parse(&body).ok_or_else(|| Failure::error(FailureKind::Untrusted))?;
+        SignedManifest::parse(&body).ok_or_else(|| transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Verify, &url))?;
     if reference != "latest" && reference.strip_prefix("tags/v") != Some(release.version.as_str()) {
-        return Err(Failure::error(FailureKind::Untrusted));
+        return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Verify, &url));
     }
     Ok(Some(release))
 }
@@ -446,6 +510,8 @@ impl Updates {
             "retryAt": visible_failure.and_then(|failure| failure.retry_at),
             "httpStatus": visible_failure.and_then(|failure| failure.http_status),
             "nativeCode":visible_failure.and_then(|failure|failure.native_code.as_deref()),
+            "stage":visible_failure.and_then(|failure|failure.stage),
+            "host":visible_failure.and_then(|failure|failure.host),
             "operation":cache.last_operation,
             "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
         })
@@ -531,6 +597,7 @@ impl Updates {
                 failure.retry_at = Some(now + 5 * 60);
             }
         }
+        if let Some(failure)=&cache.failure {if let Ok(value)=serde_json::to_value(failure){crate::diagnostics::update_failure(&value);}}
         cache.error = cache.failure.as_ref().map(ToString::to_string);
         if self.save(&cache).is_err() {
             let failure = Failure::new(FailureKind::Storage);
@@ -542,9 +609,8 @@ impl Updates {
     }
 
     fn fetch(&self, mode: Mode) -> Result<()> {
-        let client = client()?;
         let latest = Some(
-            read_release(&client, "latest")?
+            read_release("latest")?
                 .ok_or_else(|| Failure::error(FailureKind::NotPublished))?,
         );
         let known_installed = {
@@ -563,7 +629,7 @@ impl Updates {
             latest.clone()
         } else {
             known_installed.or_else(|| {
-                read_release(&client, &format!("tags/v{VERSION}"))
+                read_release(&format!("tags/v{VERSION}"))
                     .ok()
                     .flatten()
                     .filter(|release| release.version == VERSION)
@@ -582,7 +648,7 @@ impl Updates {
         let automatic = mode != Mode::Download;
         if supported() && (!automatic || self.cache.lock().unwrap().automatic()) {
             if let Some(release) = candidate {
-                return self.download(&client, release, automatic);
+                return self.download(release, automatic);
             }
         }
         if mode == Mode::Download {
@@ -591,7 +657,7 @@ impl Updates {
         Ok(())
     }
 
-    fn download(&self, client: &Client, release: Release, automatic: bool) -> Result<()> {
+    fn download(&self, release: Release, automatic: bool) -> Result<()> {
         self.cache.lock().unwrap().last_operation=Some("download".into());
         if self
             .installation
@@ -606,31 +672,29 @@ impl Updates {
         let package = release
             .trusted_package()
             .ok_or_else(|| Failure::error(FailureKind::Untrusted))?;
-        let mut response = client
-            .get(download_url(&release.version))
-            .send()
-            .map_err(|error| transport_failure(&error))?;
+        let mut response = get_update(&download_url(&release.version), DOWNLOAD_TIMEOUT)?;
+        let url = response.url().clone();
         if !response.status().is_success() {
-            return Err(response_failure(
+            return Err(transfer_failure(response_failure(
                 response.status(),
                 response.headers(),
                 chrono::Utc::now().timestamp(),
             )
-            .into());
+            .into(), TransferStage::Response, &url));
         }
         if response
             .content_length()
             .is_some_and(|size| size != package.size)
         {
-            return Err(Failure::error(FailureKind::Untrusted));
+            return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Response, &url));
         }
         let mut bytes = Vec::new();
         (&mut response)
             .take(package.size + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| transport_failure(&error))?;
+            .map_err(|error| transfer_failure(transport_failure(&error), TransferStage::Body, &url))?;
         if !verified_package(&bytes, &package) {
-            return Err(Failure::error(FailureKind::Untrusted));
+            return Err(transfer_failure(Failure::error(FailureKind::Untrusted), TransferStage::Verify, &url));
         }
         let cache = self.cache.lock().unwrap();
         let mut installation = self.installation.lock().unwrap();
@@ -662,7 +726,8 @@ impl Updates {
             return;
         };
         let receipt = self.directory.join("install-result");
-        if run_installer(&update, &receipt, false).is_err() {
+        if let Err(error)=run_installer(&update, &receipt, false) {
+            crate::diagnostics::api_error("updates","install",error.as_ref(),Duration::ZERO);
             let _ = fs::remove_file(update.path);
             let _ = atomic(&receipt, b"failed");
         }
@@ -994,7 +1059,7 @@ mod tests {
             kind: FailureKind::RateLimited,
             retry_at: Some(retry_at),
             http_status: Some(429),
-            native_code:None,
+            native_code:None, stage:None, host:None,
         };
         {
             let mut cache = updates.cache.lock().unwrap();
@@ -1049,7 +1114,7 @@ mod tests {
             kind: FailureKind::RateLimited,
             retry_at: Some(retry_at),
             http_status: Some(429),
-            native_code:None,
+            native_code:None, stage:None, host:None,
         };
         updates
             .save(&Cache {
@@ -1139,3 +1204,7 @@ mod tests {
         assert!(!verified_package(foreign, &foreign_package));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/update-network.rs"]
+mod network_tests;

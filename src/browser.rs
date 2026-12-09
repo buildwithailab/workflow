@@ -459,6 +459,7 @@ fn install_events(core: &Arc<Core>, p: &Page) -> Result<()> {
     let c = core.clone();
     let pid = p.id.clone();
     let w = core.app.get_webview(&p.label).context("Tarayıcı kapalı")?;
+    crate::diagnostics::install_webview(&w);
     w.with_webview(move |platform| unsafe {
         let Ok(web) = platform.controller().CoreWebView2() else {
             return;

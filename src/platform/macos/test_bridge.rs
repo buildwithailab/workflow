@@ -44,6 +44,14 @@ fn connection(core: &Arc<Core>, stream: &mut TcpStream, token: &str) -> Result<V
         Some("input") => tauri::async_runtime::block_on(super::webview::input(&view,args["method"].as_str().context("Input method missing")?,args["args"].clone())),
         Some("close") => { core.app.get_window("main").context("Test window closed")?.close()?; Ok(json!(true)) },
         Some("quit") => { core.app.exit(0); Ok(json!(true)) },
+        #[cfg(debug_assertions)]
+        Some("test_renderer_termination") => {
+            let target = if let Some(id) = args["pageId"].as_str() {
+                let label = core.browsers.lock().unwrap().pages.get(id).context("Test page closed")?.label.clone();
+                core.app.get_webview(&label).context("Test page closed")?
+            } else { view.clone() };
+            tauri::async_runtime::block_on(super::webview::test_renderer_termination(&target,args["notify"].as_bool().unwrap_or(false),args["prepare"].as_bool().unwrap_or(false)))
+        },
         Some("minimize") => {core.app.get_window("main").context("Test window closed")?.minimize()?;Ok(json!(true))},
         Some("restore") => {let window=core.app.get_window("main").context("Test window closed")?;window.unminimize()?;window.set_focus()?;Ok(json!(true))},
         Some("prepare_drop") => {

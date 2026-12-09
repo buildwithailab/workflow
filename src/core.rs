@@ -332,6 +332,7 @@ impl Core {
         instance
             .try_lock()
             .context("Workflow bu veri klasörüyle zaten açık")?;
+        crate::diagnostics::initialize(&directory);
         let mut records=crate::workspace_store::Store::open(&directory)?;
         let mut db=records.load_or_import(&directory)?;
         crate::verification::recover(&mut db);
@@ -384,7 +385,7 @@ impl Core {
         let mut v = {
             let db=self.db.lock().unwrap();
             let mut snapshot=Value::Object(db.as_object().unwrap().iter()
-                .filter(|(key, _)| !matches!(key.as_str(),"verifications"|"databaseConnections"))
+                .filter(|(key, _)| !matches!(key.as_str(),"verifications"|"databaseConnections"|"databaseRecoveryHolds"))
                 .map(|(key,value)|(key.clone(),value.clone())).collect());
             // Read under the same mutex as all durable metadata mutations.
             snapshot["workspaceRevision"]=json!(self.workspace_revision.load(std::sync::atomic::Ordering::SeqCst));

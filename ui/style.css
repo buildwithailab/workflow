@@ -272,6 +272,8 @@ pre {
 .database-entry-group .database-entry { border:0; border-radius:0; }
 .database-entry-remove { width:28px; border-radius:0; border-inline-start:1px solid var(--line); }
 .database-entry-remove:hover { color:var(--red); }
+.database-entry-invalid { border-color:var(--amber); }
+.database-entry-invalid .database-entry small,.database-recovery-notice,.database-recovery-warning { color:var(--amber); }
 .database-permissions,.database-projects { border:1px solid var(--line); border-radius:7px; padding:10px; margin:10px 0; }
 .database-permissions legend,.database-projects legend { color:var(--muted); font-size:12px; padding:0 5px; }
 .database-permission { display:flex; align-items:flex-start; gap:8px; padding:5px 0; font-size:12px; }
@@ -3407,3 +3409,5 @@ button.icon.button-loading::after {
 @media (prefers-reduced-motion: reduce) {
   button.button-loading::after { animation: none; }
 }
+
+.diagnostics-path { display: block; overflow-wrap: anywhere; user-select: text; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }

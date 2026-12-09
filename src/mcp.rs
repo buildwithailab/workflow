@@ -398,7 +398,13 @@ fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()>
     }
     Ok(())
 }
-async fn call(core: &Arc<Core>, source: &str, run: &str, method: &str, mut args: Value) -> Result<Value> {
+async fn call(core:&Arc<Core>,source:&str,run:&str,method:&str,args:Value)->Result<Value>{
+    let started=std::time::Instant::now();
+    let result=call_inner(core,source,run,method,args).await;
+    if let Err(error)=&result{crate::diagnostics::api_error("mcp",method,error.as_ref(),started.elapsed());}
+    result
+}
+async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, mut args: Value) -> Result<Value> {
     if method=="connection_request"{let(core,source,run)=(core.clone(),source.to_owned(),run.to_owned());return tauri::async_runtime::spawn_blocking(move||crate::atlassian::request_tool(&core,&source,&run,&args)).await.context("API işlemi tamamlanamadı.")?;}
     if method=="connection_capabilities"{return crate::connections::capabilities(core,source,run).await;}
     if method=="bitbucket_git_push"{

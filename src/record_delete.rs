@@ -95,9 +95,7 @@ fn forget(db: &mut Value, selected: &Selection) {
     if let Some(items)=db["verifications"].as_object_mut() { items.retain(|id,_|!ids.contains(id)); }
     if selected.scope=="project" {
         db["projects"].as_array_mut().unwrap().retain(|p|p["id"]!=selected.project["id"]);
-        if let Some(items)=db["databaseConnections"].as_array_mut() {
-            for item in items { if let Some(projects)=item["projectIds"].as_array_mut() {projects.retain(|p|*p!=selected.project["id"]);} }
-        }
+        crate::database::forget_project(db,&selected.project["id"]);
     } else if selected.scope=="folder" {
         if let Some(project)=db["projects"].as_array_mut().unwrap().iter_mut().find(|p|p["id"]==selected.project["id"]) {
             if selected.folder.is_null() {project["generalFolderHidden"]=json!(true);}

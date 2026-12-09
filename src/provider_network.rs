@@ -461,7 +461,7 @@ mod windows {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::{
         collections::VecDeque,
-        io::{Read, Write},
+        io::{self, Read, Write},
         process::Stdio,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -489,7 +489,13 @@ try {
   ConvertTo-Json -InputObject @($routes) -Compress
 } catch {exit 1}
 "#;
-    type Outcome = std::result::Result<Vec<Option<String>>, String>;
+    // Cache only the error kind. Both fresh and cached failures expose a fixed
+    // message and preserve a helper deadline for typed callers.
+    type Outcome = std::result::Result<Vec<Option<String>>, io::ErrorKind>;
+
+    fn resolver_error(kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, if kind == io::ErrorKind::TimedOut { TIMEOUT } else { INVALID })
+    }
     struct Slot {
         key: Vec<String>,
         value: Mutex<Option<(Instant, Outcome)>>,
@@ -504,6 +510,13 @@ try {
     }
 
     pub(super) fn cached(urls: &[String]) -> Result<Vec<Option<String>>> {
+        cached_with(urls, resolve)
+    }
+
+    fn cached_with(
+        urls: &[String],
+        discover: impl FnOnce(&[String]) -> Result<Vec<Option<String>>>,
+    ) -> Result<Vec<Option<String>>> {
         let slot = {
             let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
             if let Some(index) = cache.iter().position(|slot| slot.key == urls) {
@@ -530,7 +543,7 @@ try {
         let mut state = slot.value.lock().unwrap();
         if let Some((at, result)) = &*state {
             if at.elapsed() < Duration::from_secs(if result.is_ok() { 60 } else { 3 }) {
-                return result.clone().map_err(anyhow::Error::msg);
+                return Ok(result.clone().map_err(resolver_error)?);
             }
         }
         if ACTIVE
@@ -542,9 +555,11 @@ try {
             bail!(BUSY);
         }
         let _permit = Permit;
-        let result = resolve(urls).map_err(|e| e.to_string());
+        let result = discover(urls).map_err(|error| {
+            error.downcast_ref::<io::Error>().map_or(io::ErrorKind::Other, io::Error::kind)
+        });
         *state = Some((Instant::now(), result.clone()));
-        result.map_err(anyhow::Error::msg)
+        Ok(result.map_err(resolver_error)?)
     }
 
     fn resolve(urls: &[String]) -> Result<Vec<Option<String>>> {
@@ -631,7 +646,7 @@ try {
                 Err(_) => break Err(anyhow::anyhow!(INVALID)),
             }
             if start.elapsed() >= timeout {
-                break Err(anyhow::anyhow!(TIMEOUT));
+                break Err(resolver_error(io::ErrorKind::TimedOut).into());
             }
             std::thread::sleep(Duration::from_millis(15));
         };
@@ -683,13 +698,15 @@ try {
         #[test]
         fn stalled_discovery_is_bounded_and_no_proxy_value_appears_in_errors() {
             let start = Instant::now();
-            let error = run_helper(
-                &["https://network.example.invalid/".into()],
-                "Start-Sleep -Seconds 30\n",
-                Duration::from_millis(250),
-            )
-            .unwrap_err();
-            assert_eq!(error.to_string(), TIMEOUT);
+            let urls = vec!["https://stall.example.invalid/".into()];
+            let error = cached_with(&urls, |urls| {
+                run_helper(urls, "Start-Sleep -Seconds 30\n", Duration::from_millis(250))
+            }).unwrap_err();
+            let cached_error = cached_with(&urls, |_| panic!("cached error must be reused")).unwrap_err();
+            for error in [error, cached_error] {
+                assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(error.to_string(), TIMEOUT);
+            }
             assert!(start.elapsed() < Duration::from_secs(3));
             let start = Instant::now();
             let urls = vec![format!("https://network.example.invalid/{}", "a".repeat(2000)); 32];

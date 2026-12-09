@@ -66,6 +66,7 @@ const projectFocus = Object.create(null);
 const projectFolders = Object.create(null);
 const folderLayout = Object.create(null);
 const collapsedSessionFolders = new Set();
+const expandedSessionFolders = new Set();
 let previews = {};
 const ctx = () => ({ projectId, ...(focusId ? { sessionId: focusId } : {}) });
 const session = (id) => db.sessions.find((s) => s.id === id),
@@ -150,6 +151,7 @@ function workspaceMenuButton(label, actions, cls) {
   return trigger;
 }
 function error(e) {
+  window.reportDiagnosticError?.(e);
   toast(tMessage(typeof e === "string" ? e : e?.message || String(e)), true);
 }
 function toast(text, bad = false) {
@@ -439,6 +441,8 @@ function selectProject(id) {
 }
 function selectScope(pid, requestedFolder) {
   const next = knownFolder(pid, requestedFolder);
+  const key = folderLayoutKey(pid, next);
+  if (pid && !collapsedSessionFolders.has(key)) expandedSessionFolders.add(key);
   if (projectId === pid && folderId === next) return;
   if (projectId) folderLayout[folderLayoutKey()] = { focusId, camera };
   projectId = pid;
@@ -458,12 +462,14 @@ function selectFolder(id) {
 }
 function clickSessionFolder(id) {
   const key = folderLayoutKey(projectId, id);
-  if (id !== folderId) {
+  if (!expandedSessionFolders.has(key)) {
+    expandedSessionFolders.add(key);
     collapsedSessionFolders.delete(key);
     selectFolder(id);
     return;
   }
-  if (!collapsedSessionFolders.delete(key)) collapsedSessionFolders.add(key);
+  expandedSessionFolders.delete(key);
+  collapsedSessionFolders.add(key);
   renderSessionList();
   remember();
 }
@@ -582,7 +588,13 @@ function renderSessionList() {
     return;
   }
   const sessions = projectSessions();
-  const entries = collapsedSessionFolders.has(folderLayoutKey()) ? [] : visibleSessions().map((s) => {
+  const members = new Map();
+  for (const s of sessions) {
+    const key = s.folderId || null;
+    if (!members.has(key)) members.set(key, []);
+    members.get(key).push(s);
+  }
+  const entry = (s) => {
     const b = button("", () => selectSession(s.id), "session-entry" + (s.id === focusId ? " active" : ""), s.name);
     b.dataset.sessionId = s.id;
     b.setAttribute("aria-pressed", String(s.id === focusId));
@@ -597,12 +609,13 @@ function renderSessionList() {
     options.dataset.sessionOptions = s.id;
     row.append(b, options);
     return row;
-  });
+  };
   root.replaceChildren(...sidebarFolders(projectId).map((folder) => {
     const key = folder.id || null;
-    const count = sessions.filter((session) => (session.folderId || null) === key).length;
+    const entries = members.get(key) || [];
+    const count = entries.length;
     const selected = key === folderId;
-    const expanded = selected && !collapsedSessionFolders.has(folderLayoutKey(projectId, key));
+    const expanded = expandedSessionFolders.has(folderLayoutKey(projectId, key));
     const group = el("section", "session-folder");
     const row = el("div", "session-folder-row");
     const children = el("div", "session-folder-children");
@@ -634,7 +647,7 @@ function renderSessionList() {
     }
     children.hidden = !expanded;
     if (expanded)
-      children.append(...(entries.length ? entries : [el("p", "help", tr("Henüz oturum yok."))]));
+      children.append(...(entries.length ? entries.map(entry) : [el("p", "help", tr("Henüz oturum yok."))]));
     group.append(row, children);
     return group;
   }));
@@ -723,6 +736,7 @@ function folderMenu(key, name) {
       el("p", "help", tr("Oturumlar Genel klasörüne taşınacak.")), async () => {
         await api("app", "folder_remove", { projectId: pid, folderId: key });
         collapsedSessionFolders.delete(folderLayoutKey(pid, key));
+        expandedSessionFolders.delete(folderLayoutKey(pid, key));
         await sync();
         if (pid === projectId) selectFolder(null);
       }, tr("Kaldır")))] : []),
@@ -855,7 +869,7 @@ async function deleteRecords(scope, name, fromHistory=false) {
     for(const [pid,id] of Object.entries(projectFocus))if(removed.has(id)||scope.scope==="project"&&pid===scope.projectId)delete projectFocus[pid];
     for(const key of Object.keys(folderLayout)) {
       const [pid,fid]=JSON.parse(key);
-      if(pid===scope.projectId&&(scope.scope==="project"||scope.scope==="folder"&&fid===(scope.folderId||null))){delete folderLayout[key];collapsedSessionFolders.delete(key);}
+      if(pid===scope.projectId&&(scope.scope==="project"||scope.scope==="folder"&&fid===(scope.folderId||null))){delete folderLayout[key];collapsedSessionFolders.delete(key);expandedSessionFolders.delete(key);}
       else if(removed.has(folderLayout[key].focusId))folderLayout[key].focusId=null;
     }
     if(scope.scope==="project")delete projectFolders[scope.projectId];
@@ -2906,6 +2920,7 @@ function remember() {
       projectFolders,
       folderLayout,
       collapsedSessionFolders: [...collapsedSessionFolders],
+      expandedSessionFolders: [...expandedSessionFolders],
       panel,
       noLeft: document.body.classList.contains("no-left"),
       noRight: document.body.classList.contains("no-right"),
@@ -2938,6 +2953,7 @@ function openSettings() {
     settingsLink("Kota sorgulama",openUsageCommands),
     settingsLink("Bağlantılar",back=>openAtlassianConnections(null,back)),
     settingsLink("Veri yönetimi",openDataManagement),
+    settingsLink("Hata günlükleri",openDiagnosticsSettings),
     settingsLink("Sağlayıcı kurulumu",back=>openProviderSetup(0,null,back)),
     settingsLink("Hakkında ve güncellemeler", openAbout),
   ]);
@@ -3072,6 +3088,8 @@ function updateDiagnostic(state) {
   const rows=[`Workflow: ${version}`,`Code: WF-UPDATE-${kind.toUpperCase()}`,`Operation: ${operation}`];
   if(['windows','macos'].includes(state.platform))rows.push('Platform: '+state.platform);
   if(['x86_64','aarch64'].includes(state.arch))rows.push('Architecture: '+state.arch);
+  if(['proxy','request','response','body','verify'].includes(state.stage))rows.push('Stage: '+state.stage);
+  if(['github.com','release-assets.githubusercontent.com','objects.githubusercontent.com','buildwithailab.github.io'].includes(state.host))rows.push('Server: '+state.host);
   if(Number.isInteger(state.httpStatus)&&state.httpStatus>=100&&state.httpStatus<=599)rows.push('HTTP: '+state.httpStatus);
   if(typeof state.nativeCode==='string'&&/^(?:-?\d{1,10}|0x[0-9a-f]{8})$/i.test(state.nativeCode))rows.push('System code: '+state.nativeCode);
   if(Number.isFinite(state.retryAt)&&!Number.isNaN(new Date(state.retryAt*1000).getTime()))rows.push('Retry after: '+new Date(state.retryAt*1000).toISOString());
@@ -6055,6 +6073,10 @@ async function initialize() {
         for (const key of saved.collapsedSessionFolders)
           if (typeof key === "string") collapsedSessionFolders.add(key);
       folderId = typeof saved.folderId === "string" ? saved.folderId : null;
+      if (Array.isArray(saved.expandedSessionFolders))
+        for (const key of saved.expandedSessionFolders)
+          if (typeof key === "string" && !collapsedSessionFolders.has(key)) expandedSessionFolders.add(key);
+      if (projectId && !collapsedSessionFolders.has(folderLayoutKey())) expandedSessionFolders.add(folderLayoutKey());
       if (projectId && focusId) projectFocus[projectId] = focusId;
       panel = saved.panel || "browser";
       document.body.classList.toggle("no-left", !!saved.noLeft);
