@@ -74,7 +74,7 @@ fn diff_path(value: &Value) -> Result<String> {
     }
     Ok(url.path().trim_start_matches('/').to_owned())
 }
-pub(super) fn verify(saved: &Connection) -> Result<()> {
+pub(super) fn verify(saved: &ServiceRead<'_>) -> Result<()> {
     // Unlike public repository/application endpoints, /users requires authentication.
     // Do not retain or expose the returned directory entry.
     let v = get(saved, "rest/api/1.0/users", &[("limit", "1".into())])?;
@@ -86,7 +86,7 @@ pub(super) fn verify(saved: &Connection) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn read(saved: &Connection, method: &str, args: &Value) -> Result<Value> {
+pub(super) fn read(saved: &ServiceRead<'_>, method: &str, args: &Value) -> Result<Value> {
     let start = page_number(&args["start"])?;
     let pagination = [("start", start.to_string()), ("limit", "20".into())];
     match method {

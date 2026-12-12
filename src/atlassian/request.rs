@@ -76,7 +76,43 @@ fn sanitize(v:&mut Value,token:&str){
         Value::Array(a)=>for v in a{sanitize(v,token)},Value::String(s)=>*s=s.replace(token,"[redacted]"),_=>{}
     }
 }
-pub(crate) fn tool(core:&Arc<Core>,source:&str,run:&str,args:&Value)->Result<Value>{
+// Match the HTTP operation, not incidental differences in the helper's JSON.
+// Authentication stays out of the digest, and multipart boundaries are random.
+fn write_fingerprint(service: &str, request: &reqwest::blocking::Request, multipart: bool) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+    if matches!(request.method().as_str(), "GET" | "HEAD") {
+        return Ok(None);
+    }
+    let mut fields = Vec::new();
+    for (name, value) in request.headers() {
+        if name != AUTHORIZATION && !(multipart && name == CONTENT_TYPE) {
+            fields.push((name.as_str(), value.as_bytes()));
+        }
+    }
+    fields.sort_unstable();
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(service, request.method().as_str(), request.url().as_str(), fields, multipart))?);
+    if let Some(body) = request.body() {
+        let bytes = body.as_bytes().context(INVALID)?;
+        if multipart {
+            let boundary = bytes.split_inclusive(|b| *b == b'\n').next().context(INVALID)?;
+            let prefix = boundary.strip_suffix(b"\r\n").context(INVALID)?;
+            for line in bytes.split_inclusive(|b| *b == b'\n') {
+                if let Some(suffix) = line.strip_prefix(prefix) {
+                    digest.update(b"--workflow-boundary");
+                    digest.update(suffix);
+                } else {
+                    digest.update(line);
+                }
+            }
+        } else {
+            digest.update(bytes);
+        }
+    }
+    Ok(Some(format!("{:x}", digest.finalize())))
+}
+pub(crate) fn tool(core:&Arc<Core>,source:&str,run:&str,args:&Value,fallback:Option<&crate::rest_fallback::Access>)->Result<Value>{
     let deadline=std::time::Instant::now()+Duration::from_secs(50);
     session_access(core,source,run)?;let _permit=core.atlassian.enter()?;
     if args.as_object().is_none_or(|v|v.keys().any(|k|!matches!(k.as_str(),"service"|"method"|"path"|"query"|"body"|"form"|"files"|"download"|"headers"|"text"))){bail!(INVALID)}
@@ -91,16 +127,21 @@ pub(crate) fn tool(core:&Arc<Core>,source:&str,run:&str,args:&Value)->Result<Val
     let mut request=client.request(reqwest::Method::from_bytes(method.as_bytes())?,address).header(reqwest::header::ACCEPT,"application/json, text/plain, */*").headers(custom).header(reqwest::header::AUTHORIZATION,auth);
     if let Some(content_type)=content_type{if multipart||!custom_content_type{request=request.header(reqwest::header::CONTENT_TYPE,content_type);}request=request.body(payload);}
     if multipart&&matches!(service,"jira"|"confluence"){request=request.header("X-Atlassian-Token","no-check");}
+    let mut request = request.build().map_err(|_|anyhow::anyhow!(INVALID))?;
+    let fingerprint = write_fingerprint(service, &request, multipart)?;
     {let _guard=core.atlassian.gate.lock().unwrap();unchanged(core,service,&saved.revision)?;session_access(core,source,run)?;}
     let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){bail!("API hazırlığı zaman aşımına uğradı; istek sunucuya gönderilmedi.")}
-    let response=request.timeout(remaining.min(Duration::from_secs(30))).send().map_err(|_|anyhow::anyhow!(UNCERTAIN))?;let status=response.status().as_u16();let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|s|s.to_str().ok()).unwrap_or("").to_owned();
+    crate::rest_fallback::before_send(core,source,run,fingerprint,fallback)?;
+    *request.timeout_mut() = Some(remaining.min(Duration::from_secs(30)));
+    let response=client.execute(request).map_err(|_|anyhow::anyhow!(UNCERTAIN))?;let status=response.status().as_u16();let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|s|s.to_str().ok()).unwrap_or("").to_owned();
     let mut response_headers=serde_json::Map::new();for name in ["etag","last-modified","retry-after"]{if let Some(v)=response.headers().get(name).and_then(|v|v.to_str().ok()){response_headers.insert(name.into(),json!(v));}}
     let mut bytes=vec![];response.take(LIMIT as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow::anyhow!(UNCERTAIN))?;
     if bytes.len()>LIMIT{bail!("API yanıtı 32 MB sınırını aştı; yazma isteğini tekrarlamadan önce sunucudaki sonucu kontrol et.")}
     {let _guard=core.atlassian.gate.lock().unwrap();if unchanged(core,service,&saved.revision).is_err()||session_access(core,source,run).is_err(){bail!(UNCERTAIN)}}
+    if let Some(access)=fallback { access.check(core).map_err(|_|anyhow::anyhow!(UNCERTAIN))?; }
     let mut data=if bytes.is_empty(){Value::Null}else if let Ok(v)=serde_json::from_slice::<Value>(&bytes){v}else if let Ok(s)=std::str::from_utf8(&bytes){json!(s)}else{Value::Null};sanitize(&mut data,&saved.token);if service=="fortify"{fortify::redact_token(&mut data,&saved.token);}
     let file=if args["download"]==true{
-        if bytes.windows(saved.token.len()).any(|s|s==saved.token.as_bytes()){bail!("Yanıt kayıtlı token'ı içerdiği için dosyaya aktarılmadı.")}
+        if bytes.windows(saved.token.len()).any(|s|s==saved.token.as_bytes()) || (service == "fortify" && fortify::reflects_decoded_token(&bytes,&saved.token)){bail!("Yanıt kayıtlı token'ı içerdiği için dosyaya aktarılmadı.")}
         let directory=core.directory.join("attachments").join(uuid::Uuid::parse_str(source)?.to_string());std::fs::create_dir_all(&directory)?;
         let ext=if mime.contains("json"){"json"}else if mime.starts_with("text/"){"txt"}else if mime.starts_with("image/png"){"png"}else if mime.starts_with("image/jpeg"){"jpg"}else{"bin"};let path=directory.join(format!("{}.{ext}",id()));
         let stored=if data.is_object()||data.is_array(){serde_json::to_vec(&data)?}else if let Some(s)=data.as_str(){s.as_bytes().to_vec()}else{bytes.clone()};let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;f.write_all(&stored)?;Some(external_path(&path).to_string_lossy().to_string())

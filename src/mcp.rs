@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-fn tools() -> Value {
+pub(crate) fn tools() -> Value {
     let object = |properties: Value, required: Vec<&str>| json!({"type":"object","properties":properties,"required":required});
     let catalog = json!([
         {"name":"verification_request","description":"Read instructions for a user-initiated verification operation. Never initiate or approve verification yourself.","inputSchema":object(json!({"operation":{"type":"string"}}),vec!["operation"])},
@@ -99,6 +99,8 @@ pub fn start(core: &Arc<Core>) -> Result<()> {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || loop {
         let Some(core) = weak.upgrade() else { break };
+        #[cfg(target_os = "macos")]
+        crate::rest_fallback::accept(&core);
         match listener.accept() {
             Ok((stream, _)) => {
                 let c = core.clone();
@@ -129,6 +131,11 @@ fn connection(core: &Arc<Core>, mut stream: TcpStream) -> Result<()> {
         .take(1024 * 1024)
         .read_line(&mut line)?;
     let request: Value = serde_json::from_str(&line)?;
+    #[cfg(windows)]
+    if request["transport"] == "rest-v1" {
+        if !line.ends_with('\n') { bail!("Eksik istek"); }
+        return crate::rest_fallback::serve_tcp(core, stream, request);
+    }
     let sid = string(&request, "sessionId")?;
     let run = string(&request, "runId")?;
     let token = string(&request, "token")?;
@@ -221,6 +228,7 @@ pub(crate) fn status(core: &Core, sid: &str) -> Result<Value> {
     });
     let requested = enabled && current.is_some_and(|v| v["runId"] == live.run_id && v["catalogRequested"] == true);
     let mut out=json!({"enabled":enabled,"running":true,"catalogRequested":requested});
+    if enabled {out["restFallback"]=json!(crate::rest_fallback::status(core,sid,&live.run_id));}
     saved_copilot_preference(core,&session,&mut out);
     Ok(out)
 }
@@ -312,6 +320,7 @@ pub fn serve_stdio(file: PathBuf) -> Result<()> {
     if !endpoint.ip().is_loopback() {
         bail!("Araç bağlantısı yerel değil")
     }
+    let mut announced = false;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -326,18 +335,22 @@ pub fn serve_stdio(file: PathBuf) -> Result<()> {
         if request_id.is_null() {
             continue;
         }
+        // A historical catalog request alone cannot tell if the adapter has exited.
+        if v["method"] == "tools/list" || (!announced && v["method"] == "tools/call") {
+            if crate::rest_fallback::note_adapter(&file, &lease, v["method"] == "tools/list").is_err() {
+                let failure = json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32603,"message":"Workflow MCP registration failed."}});
+                writeln!(stdout, "{failure}")?;
+                stdout.flush()?;
+                continue;
+            }
+            announced = true;
+        }
         let result = match v["method"].as_str().unwrap_or("") {
             "initialize" => Ok(
                 json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"workflow","version":env!("CARGO_PKG_VERSION")}}),
             ),
             "ping" => Ok(json!({})),
-            "tools/list" => {
-                // Diagnostic evidence of a client requesting the catalog, not proof of model tool use.
-                // A new run never inherits the previous run's discovery status.
-                let marker = file.with_extension("mcp-status.json");
-                let _ = atomic(&marker, &serde_json::to_vec(&json!({"runId":lease["runId"],"catalogRequested":true}))?);
-                Ok(json!({"tools":tools()}))
-            },
+            "tools/list" => Ok(json!({"tools":tools()})),
             "tools/call" => Ok(forward_tool(&endpoint, &lease, &v["params"]).unwrap_or_else(
                 |error| json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]}),
             )),
@@ -405,16 +418,16 @@ async fn call(core:&Arc<Core>,source:&str,run:&str,method:&str,args:Value)->Resu
     result
 }
 async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, mut args: Value) -> Result<Value> {
-    if method=="connection_request"{let(core,source,run)=(core.clone(),source.to_owned(),run.to_owned());return tauri::async_runtime::spawn_blocking(move||crate::atlassian::request_tool(&core,&source,&run,&args)).await.context("API işlemi tamamlanamadı.")?;}
+    if method=="connection_request"{let(core,source,run)=(core.clone(),source.to_owned(),run.to_owned());return tauri::async_runtime::spawn_blocking(move||crate::atlassian::request_tool(&core,&source,&run,&args,None)).await.context("API işlemi tamamlanamadı.")?;}
     if method=="connection_capabilities"{return crate::connections::capabilities(core,source,run).await;}
     if method=="bitbucket_git_push"{
         let(core,source,run)=(core.clone(),source.to_owned(),run.to_owned());
         return tauri::async_runtime::spawn_blocking(move||crate::git_push::tool(&core,&source,&run,&args)).await.context("Git gönderimi tamamlanamadı.")?;
     }
     if method.starts_with("database_"){return crate::database::tool(core,source,run,method,&args).await;}
-    if matches!(method,"fortify_list_versions"|"fortify_read_issues"|"fortify_read_issue"|"sonarqube_list_projects"|"sonarqube_read_issues"|"sonarqube_quality_gate"|"jira_read_issue"|"jira_search"|"confluence_search"|"confluence_read_page"|"bitbucket_list_repositories"|"bitbucket_list_pull_requests"|"bitbucket_read_pull_request"|"bitbucket_pull_request_changes"|"bitbucket_read_pull_request_diff") {
+    if crate::connections::is_service_read(method) {
         let (core,source,run,method)=(core.clone(),source.to_owned(),run.to_owned(),method.to_owned());
-        return tauri::async_runtime::spawn_blocking(move || crate::atlassian::tool(&core,&source,&run,&method,&args)).await.context("Bağlantı isteği tamamlanamadı.")?;
+        return tauri::async_runtime::spawn_blocking(move || crate::atlassian::tool(&core,&source,&run,&method,&args,None)).await.context("Bağlantı isteği tamamlanamadı.")?;
     }
     if matches!(method, "verification_request" | "verification_propose" | "verification_report") {
         return crate::verification::tool(core, source, run, method, &args);

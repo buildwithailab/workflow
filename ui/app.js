@@ -2346,8 +2346,16 @@ async function showWorkflowTools(s) {
       : !status.running ? "Araçlar bir sonraki oturum başlangıcında yüklenir."
       : status.catalogRequested ? "Sağlayıcı Workflow araç listesini istedi. Araç kullanımı ayrıca sağlayıcının izinlerine bağlıdır."
       : "Sağlayıcı henüz Workflow araç listesini istemedi. Terminalde /mcp ile sunucu durumunu ve izinlerini kontrol et.";
-    modal(tr("Workflow araç bağlantısı"), [el("p","help",tr(message)),
-      el("p","help",tr("Bağlantı ayarı değişiklikleri sonraki başlangıçta uygulanır. Bu kontrol oturumu başlatmaz veya mesaj göndermez."))]);
+    const details = [el("p","help",tr(message))];
+    const rest = {
+      off: "REST yedeği kapalı. Ayarlar → Bağlantılar bölümünden açabilirsin.",
+      standby: "MCP etkin. REST yedeği beklemede.",
+      available: "MCP bağlantısı yok. Kayıtlı servisler için REST komutu kullanılabilir. Sağlayıcı komut onayı isteyebilir.",
+      unavailable: "REST bağlantı durumu doğrulanamadı."
+    }[status.restFallback];
+    if (rest) details.push(el("p","help",tr(rest)));
+    details.push(el("p","help",tr("Bu kontrol oturumu başlatmaz veya mesaj göndermez.")));
+    modal(tr("Workflow araç bağlantısı"), details);
   } catch(e) { error(e); }
 }
 function showSessionInfo(s) {

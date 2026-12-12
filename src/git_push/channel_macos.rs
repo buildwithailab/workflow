@@ -39,9 +39,15 @@ pub(crate) struct Listener {
 }
 impl Listener {
     pub(crate) fn new() -> Result<Self> {
+        Self::bind("wf-git-", uuid::Uuid::new_v4())
+    }
+    pub(crate) fn for_rest(id: uuid::Uuid) -> Result<Self> {
+        Self::bind("wf-rest-", id)
+    }
+    fn bind(prefix: &str, id: uuid::Uuid) -> Result<Self> {
         // macOS sockaddr_un has only 104 path bytes. Never use a long or
         // caller-controlled TMPDIR; create an exclusive directory in /tmp.
-        let directory = PathBuf::from("/tmp").join(format!("wf-git-{}", uuid::Uuid::new_v4()));
+        let directory = PathBuf::from("/tmp").join(format!("{prefix}{id}"));
         fs::DirBuilder::new().mode(0o700).create(&directory).context(ERROR)?;
         let directory = OwnedPath::new(directory).context(ERROR)?;
         let path = directory.path.join("broker.sock");
@@ -98,7 +104,7 @@ fn configure(stream: &Stream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))
 }
-fn peer(stream: &Stream) -> io::Result<u32> {
+pub(crate) fn peer(stream: &Stream) -> io::Result<u32> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
@@ -121,13 +127,19 @@ fn peer(stream: &Stream) -> io::Result<u32> {
     Ok(pid as u32)
 }
 pub(crate) fn connect(endpoint: &str) -> Result<Stream> {
+    connect_local(endpoint, "wf-git-")
+}
+pub(crate) fn connect_rest(id: uuid::Uuid) -> Result<Stream> {
+    connect_local(&format!("/tmp/wf-rest-{id}/broker.sock"), "wf-rest-")
+}
+fn connect_local(endpoint: &str, prefix: &str) -> Result<Stream> {
     let path = Path::new(endpoint);
     let parent = path.parent().context(ERROR)?;
     if !path.is_absolute() || endpoint.as_bytes().len() >= 104
         || path.file_name().is_none_or(|name| name != "broker.sock")
         || parent.parent() != Some(Path::new("/tmp"))
         || parent.file_name().and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("wf-git-"))
+            .and_then(|name| name.strip_prefix(prefix))
             .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
     {
         bail!(ERROR);

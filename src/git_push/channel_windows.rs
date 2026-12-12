@@ -20,7 +20,7 @@ pub(crate) fn connect(endpoint:&str)->Result<Stream>{
     let s=TcpStream::connect_timeout(&addr,Duration::from_secs(2))?;
     s.set_read_timeout(Some(Duration::from_secs(3)))?;s.set_write_timeout(Some(Duration::from_secs(2)))?;Ok(s)
 }
-fn peer_pid(local_port:u16,remote_port:u16)->Result<u32>{
+pub(crate) fn peer_pid(local_port:u16,remote_port:u16)->Result<u32>{
     use windows::Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER,NetworkManagement::IpHelper::*,Networking::WinSock::AF_INET};
     let mut size=0;
     for _ in 0..4{

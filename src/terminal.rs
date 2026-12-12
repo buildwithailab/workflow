@@ -153,6 +153,7 @@ fn saved_terminal_replay(path: &Path) -> Result<Value> {
 pub struct LiveTerminal {
     pub run_id: String,
     pub pid: u32,
+    pub(crate) rest_writes: crate::rest_fallback::Writes,
     pub exited: AtomicBool,
     pub history: Mutex<Vec<u8>>,
     pub seq: Mutex<u64>,
@@ -378,6 +379,14 @@ impl Job {
     }
 }
 impl LiveTerminal {
+    pub(crate) fn owns_helper(&self, pid: u32) -> bool {
+        #[cfg(windows)]
+        let owner = &self.job;
+        #[cfg(target_os = "macos")]
+        let owner = &self.group;
+        owner.lock().unwrap().as_ref().is_some_and(|g| g.owns(pid))
+    }
+
     pub fn stop(&self) {
         if self.exited.load(Ordering::SeqCst) {
             return;
@@ -853,6 +862,9 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "workflow");
+    if tools {
+        crate::rest_fallback::configure(core, &run_id, &mut cmd)?;
+    }
     if let Some(directories) = instructions.copilot_directories {
         cmd.env(crate::instructions::COPILOT_DIRECTORIES, directories);
     }
@@ -1114,6 +1126,7 @@ fn spawn_terminal(
     let t = Arc::new(LiveTerminal {
         run_id,
         pid,
+        rest_writes: Default::default(),
         exited: AtomicBool::new(false),
         submitted: std::sync::atomic::AtomicU64::new(0),
         prompt_answers: std::sync::atomic::AtomicU64::new(0),
@@ -3601,7 +3614,7 @@ mod tests {
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> { Box::new(Self) }
     }
     fn memory_terminal(provider: &str) -> LiveTerminal {
-        LiveTerminal { run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
+        LiveTerminal { rest_writes:Default::default(),run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
             display:Mutex::new(DisplayStream::default()),geometry:Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
             submitted:Default::default(),prompt_answers:Default::default(),
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),

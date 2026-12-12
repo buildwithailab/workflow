@@ -299,6 +299,7 @@ pub struct Core {
     pub(crate) rpc_helpers: crate::models::RpcHelpers,
     pub(crate) custom_usage: crate::custom_usage::Queries,
     pub(crate) atlassian: crate::atlassian::State,
+    pub(crate) rest: crate::rest_fallback::State,
     pub(crate) database: crate::database::State,
     pub(crate) git_push: crate::git_push::State,
     pub(crate) notifications: Mutex<crate::notifications::Notifications>,
@@ -341,6 +342,7 @@ impl Core {
             #[cfg(any(windows, target_os = "macos"))]
             updates: crate::updates::Updates::load(&directory),
             directory,
+            rest: crate::rest_fallback::State::new(&db),
             db: Mutex::new(db),
             records:Mutex::new(records),
             workspace_revision:std::sync::atomic::AtomicU64::new(1),
@@ -498,6 +500,7 @@ impl Core {
     }
     pub fn shutdown(&self) {
         self.rpc_helpers.shutdown();
+        self.rest.shutdown();
         self.git_push.shutdown();
         self.custom_usage.shutdown();
         crate::notification_popup::shutdown(self);

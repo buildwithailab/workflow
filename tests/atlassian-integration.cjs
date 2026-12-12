@@ -21,6 +21,9 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
     if (/^\d+$/.test(mode)) {res.writeHead(Number(mode));res.end(secret);return;}
     res.setHeader("Content-Type","application/json");
     const issue = {key,fields:{summary:"Generated issue",description:"Generated description",status:{name:"Open"},issuetype:{name:"Task"},reporter:{displayName:"Test author",emailAddress:"not-returned@localhost"}}};
+    if (mode === "hold" && url.pathname === "/jira/rest/api/2/issue/"+key) {
+      pending=()=>res.end(JSON.stringify(issue));return;
+    }
     let value;
     if (url.pathname.endsWith("/myself") || url.pathname.endsWith("/user/current")) value={displayName:"Generated identity"};
     else if (url.pathname.endsWith("/remotelink")) value=[{object:{title:"Generated page",url:"https://reference.example.invalid/"}}];
@@ -234,7 +237,17 @@ module.exports = async function testAtlassian({start, stop, api, mcp, until, get
       await api("terminal","stop",{id:session.id});
       await until(async()=>!(await api("terminal","mcp_status",{id:session.id})).running,"resumed provider stops");
     }
+    await require("./rest-fallback-integration.cjs")({
+      api,page,data,project,projectId:p.id,until,requests,key,pageId,secrets:scopedSecrets,mcp,
+      hold:()=>{mode="hold";return until(()=>!!pending,"in-flight REST call");},
+      release:()=>{mode="ok";pending();pending=null;}
+    });
+    await api("atlassian","save",{kind:"jira",baseUrl:address("jira"),token:scopedSecrets.get("jira")});
     await stop();await start();
+    assert.equal((await api("atlassian","rest_fallback")).enabled,true,"REST preference survives restart");
+    await api("atlassian","rest_fallback",{enabled:false});
+    await stop();await start();
+    assert.equal((await api("atlassian","rest_fallback")).enabled,false,"explicit opt-out survives restart");
     assert.equal((await api("atlassian","status")).jira.configured,true,"native vault survives application restart");
     function audit(folder) {
       // WebView removes transient lock files asynchronously after normal Quit.

@@ -6,8 +6,8 @@ use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{io::{Read,Write},path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant}};
 use url::Url;
-#[cfg(windows)] #[path="git_push/channel_windows.rs"] mod channel;
-#[cfg(target_os="macos")] #[path="git_push/channel_macos.rs"] mod channel;
+#[cfg(windows)] #[path="git_push/channel_windows.rs"] pub(crate) mod channel;
+#[cfg(target_os="macos")] #[path="git_push/channel_macos.rs"] pub(crate) mod channel;
 
 const FAILED:&str="Git gönderimi tamamlanamadı. Yetkiyi, hedef dalı ve sunucu durumunu kontrol et; sonucu doğrulamadan yeniden gönderme.";
 const CHANGED:&str="Oturum, bağlantı veya Git hedefi değişti. Gönderim durduruldu; uzak dalı kontrol et.";

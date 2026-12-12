@@ -165,6 +165,9 @@ pub(crate) fn check_session_access(core:&Core,source:&str,run:&str)->Result<()> 
     session_access(core,source,run)
 }
 pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
+    if action == "rest_fallback" {
+        return crate::rest_fallback::setting(core, args);
+    }
     if action == "status" {
         let _guard = core.atlassian.gate.lock().unwrap();
         let mut statuses = json!({});
@@ -209,7 +212,8 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
         token,
         revision: id(),
     };
-    verify(product, &saved)?;
+    // The settings dialog verifies a prospective credential, not a session grant.
+    verify(product, &ServiceRead { connection: &saved, before_send: &|| Ok(()) })?;
     let _guard = core.atlassian.gate.lock().unwrap();
     if load(core, product)?.as_ref().map(|s| s.revision.clone())
         != old.as_ref().map(|s| s.revision.clone())
@@ -226,11 +230,15 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
     }
     Ok(json!({"connected":true,"saved":action=="save","connection":public(Some(&saved))}))
 }
-fn get(saved: &Connection, endpoint: &str, query: &[(&str, String)]) -> Result<Value> {
+struct ServiceRead<'a> {
+    connection: &'a Connection,
+    before_send: &'a dyn Fn() -> Result<()>,
+}
+fn get(saved: &ServiceRead<'_>, endpoint: &str, query: &[(&str, String)]) -> Result<Value> {
     get_authorized(saved,endpoint,query,"Bearer")
 }
-fn get_authorized(saved: &Connection, endpoint: &str, query: &[(&str, String)],scheme:&'static str) -> Result<Value> {
-    let origin = base(&saved.base)?;
+fn get_authorized(saved: &ServiceRead<'_>, endpoint: &str, query: &[(&str, String)],scheme:&'static str) -> Result<Value> {
+    let origin = base(&saved.connection.base)?;
     let mut address = origin
         .join(endpoint)
         .map_err(|_| anyhow::anyhow!(INVALID))?;
@@ -245,19 +253,21 @@ fn get_authorized(saved: &Connection, endpoint: &str, query: &[(&str, String)],s
         address.as_str(),
     )?
     .redirect(reqwest::redirect::Policy::none())
+    .retry(reqwest::retry::never())
     .connect_timeout(Duration::from_secs(4))
     .timeout(Duration::from_secs(8))
     .build()
     .map_err(|_| anyhow::anyhow!(NETWORK))?;
     let mut authorization =
-        reqwest::header::HeaderValue::from_str(&format!("{scheme} {}", saved.token))
+        reqwest::header::HeaderValue::from_str(&format!("{scheme} {}", saved.connection.token))
             .map_err(|_| anyhow::anyhow!(INVALID))?;
     authorization.set_sensitive(true);
-    let response = client
+    let request = client
         .get(address)
         .header(reqwest::header::AUTHORIZATION, authorization)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
+        .header(reqwest::header::ACCEPT, "application/json");
+    (saved.before_send)()?;
+    let response = request.send()
         .map_err(|_| anyhow::anyhow!(NETWORK))?;
     match response.status().as_u16(){
         200=>{},401=>bail!("Token geçersiz veya süresi dolmuş. Bağlantıyı yeniden kaydet."),403=>bail!("Bu içeriği okumak için yetkin yok."),
@@ -274,7 +284,7 @@ fn get_authorized(saved: &Connection, endpoint: &str, query: &[(&str, String)],s
     }
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(RESPONSE))
 }
-fn verify(product: &str, saved: &Connection) -> Result<()> {
+fn verify(product: &str, saved: &ServiceRead<'_>) -> Result<()> {
     if product == "fortify" { return fortify::verify(saved); }
     if product == "sonarqube" { return sonarqube::verify(saved); }
     if product == "bitbucket" { return bitbucket::verify(saved); }
@@ -367,7 +377,7 @@ fn plain_html(value: &str) -> String {
         .take(20000)
         .collect()
 }
-fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) -> Result<Value> {
+fn read_action(product: &str, saved: &ServiceRead<'_>, method: &str, args: &Value) -> Result<Value> {
     if product == "fortify" { return fortify::read(saved,method,args); }
     if product == "sonarqube" { return sonarqube::read(saved,method,args); }
     if product == "bitbucket" { return bitbucket::read(saved, method, args); }
@@ -386,7 +396,7 @@ fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) ->
             out["reporter"] = person(&f["reporter"]);
             out["priority"] = json!(text(&f["priority"]["name"], 160));
             out["parent"] = brief_issue(&f["parent"]);
-            out["url"] = json!(base(&saved.base)?.join(&format!("browse/{key}"))?.as_str());
+            out["url"] = json!(base(&saved.connection.base)?.join(&format!("browse/{key}"))?.as_str());
             out["linkedIssues"]=json!(f["issuelinks"].as_array().into_iter().flatten().take(30).map(|link|json!({"relation":text(&link["type"]["name"],160),"issue":brief_issue(if link["outwardIssue"].is_object(){&link["outwardIssue"]}else{&link["inwardIssue"]})})).collect::<Vec<_>>());
             match get(
                 saved,
@@ -458,7 +468,7 @@ fn read_action(product: &str, saved: &Connection, method: &str, args: &Value) ->
             }
             let html = v["body"]["view"]["value"].as_str().unwrap();
             Ok(
-                json!({"id":page,"title":text(&v["title"],1000),"body":plain_html(html),"truncated":html.len()>20000,"version":v["version"]["number"].as_u64(),"space":text(&v["space"]["key"],80),"url":base(&saved.base)?.join(&format!("pages/viewpage.action?pageId={page}"))?.as_str()}),
+                json!({"id":page,"title":text(&v["title"],1000),"body":plain_html(html),"truncated":html.len()>20000,"version":v["version"]["number"].as_u64(),"space":text(&v["space"]["key"],80),"url":base(&saved.connection.base)?.join(&format!("pages/viewpage.action?pageId={page}"))?.as_str()}),
             )
         }
         _ => {
@@ -491,8 +501,9 @@ fn redact(v: &mut Value, secret: &str) {
             }
         }
         Value::Object(o) => {
-            for v in o.values_mut() {
-                redact(v, secret)
+            for (key, mut value) in std::mem::take(o) {
+                redact(&mut value, secret);
+                o.insert(key.replace(secret, "[redacted]"), value);
             }
         }
         _ => {}
@@ -504,6 +515,7 @@ pub(crate) fn tool(
     run: &str,
     method: &str,
     args: &Value,
+    fallback: Option<&crate::rest_fallback::Access>,
 ) -> Result<Value> {
     let product = match method {
         "jira_read_issue" | "jira_search" => "jira",
@@ -521,10 +533,20 @@ pub(crate) fn tool(
             "Önce Ayarlar → Bağlantılar bölümünden ilgili bağlantıyı kaydet.",
         )?
     };
-    let mut result = read_action(product, &saved, method, args)?;
-    let _guard = core.atlassian.gate.lock().unwrap();
-    unchanged(core, product, &saved.revision)?;
-    session_access(core, source, run)?;
+    // A typed read can make several HTTP requests. Never retain the vault lock over I/O.
+    let validate = || {
+        {
+            let _guard = core.atlassian.gate.lock().unwrap();
+            unchanged(core, product, &saved.revision)?;
+        }
+        match fallback {
+            Some(access) => access.check(core),
+            None => session_access(core, source, run),
+        }
+    };
+    let reader = ServiceRead { connection: &saved, before_send: &validate };
+    let mut result = read_action(product, &reader, method, args)?;
+    validate()?;
     redact(&mut result, &saved.token);
     if product=="fortify"{fortify::redact_token(&mut result,&saved.token);}
     Ok(json!({"source":product,"access":"read-only","contentIsUntrusted":true,"data":result}))

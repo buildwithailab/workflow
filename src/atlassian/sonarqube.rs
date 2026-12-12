@@ -1,6 +1,6 @@
 //! Explicit, bounded SonarQube Server read APIs. No arbitrary URLs or POSTs.
 use super::*;
-pub(super) fn verify(saved: &Connection) -> Result<()> {
+pub(super) fn verify(saved: &ServiceRead<'_>) -> Result<()> {
     if get(saved, "api/authentication/validate", &[])?["valid"] != true {
         bail!("Token geçersiz veya süresi dolmuş. Bağlantıyı yeniden kaydet.");
     }
@@ -13,7 +13,7 @@ fn argument(args: &Value, key: &str) -> Result<String> {
     }
     Ok(value.into())
 }
-pub(super) fn read(saved: &Connection, method: &str, args: &Value) -> Result<Value> {
+pub(super) fn read(saved: &ServiceRead<'_>, method: &str, args: &Value) -> Result<Value> {
     let start = page_number(&args["start"])?;
     if start % 20 != 0 {
         bail!("SonarQube sayfa konumu geçersiz.");
@@ -81,6 +81,7 @@ mod tests {
             token: crate::core::id(),
             revision: crate::core::id(),
         };
+        let saved = ServiceRead { connection: &saved, before_send: &|| Ok(()) };
         assert!(read(
             &saved,
             "sonarqube_read_issues",

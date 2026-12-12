@@ -66,7 +66,7 @@ fn artifact_paths(core: &Core, selection: &Selection) -> Result<Vec<String>> {
     for session in &selection.sessions {
         let id=string(session,"id")?;
         for relative in [format!("transcripts/{id}.ansi"),format!("attachments/{id}"),
-            format!("leases/{id}.json"),format!("leases/{id}-mcp.json"),format!("leases/{id}.mcp-status.json"),
+            format!("leases/{id}.json"),format!("leases/{id}-mcp.json"),format!("leases/{id}.mcp-status.json"),format!("leases/{id}.mcp-status.lock"),
             format!("browser-traces/{}.json",hash(id.as_bytes())),format!("browser-traces/{}.previous",hash(id.as_bytes()))] {
             paths.push(relative);
         }

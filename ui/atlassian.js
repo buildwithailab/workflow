@@ -6,9 +6,8 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
   const selected=services.find(([kind])=>kind===selectedKind);
   if(selectedKind && !selected)return;
   const box = el("div", "atlassian-connections");
-  box.append(el("p", "help", tr("Bağlantılar, token’ın sunucudaki yetkileriyle okuma ve yazma işlemlerini destekler.")),
-    el("p", "help", tr("MCP açık oturumlar bu bağlantıları kullanabilir. Okunan içerik oturumda seçtiğin modele iletilir; token iletilmez. Token güvenli sistem deposunda saklanır.")));
-  box.append(el("p","help",tr("Kayıtlı kimlik bilgileri terminal komutlarına aktarılmaz. Modeller desteklenen işlemler için Workflow araçlarını kullanır; desteklenmeyen işlemler token paylaşmayı gerektirmez.")));
+  box.append(el("p", "help", tr("Oturum araçları, kayıtlı token’ın sunucudaki yetkileriyle okuma ve yazma işlemleri yapabilir. Sonuçlar seçili modele iletilir. Token sistem kasasında kalır.")));
+  if (!selected) box.append(restFallbackControl());
   modal(selected?selected[1]+" · "+tr("Bağlantılar"):tr("Bağlantılar"), box,undefined,undefined,back);
   onDialogLeave(() => {
     for (const field of box.querySelectorAll('input[type="password"]')) field.value = "";
@@ -36,7 +35,7 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
     token.placeholder = tr(saved.configured ? "Boş: kayıtlı token korunur" : "Kişisel erişim token’ı");
     const status = el("p", "help"), actions = el("div", "atlassian-actions");
     const paint = () => {
-      status.textContent = tr(saved.unavailable ? "Güvenli token deposuna erişilemiyor." : saved.configured ? "Bağlantı kayıtlı · Salt okunur" : "Bağlantı yok");
+      status.textContent = tr(saved.unavailable ? "Güvenli token deposuna erişilemiyor." : saved.configured ? "Bağlantı kayıtlı" : "Bağlantı yok");
       remove.disabled = !saved.configured && !saved.unavailable;
     };
     const act = async action => {
@@ -69,4 +68,37 @@ async function openAtlassianConnections(selectedKind = null, back = null) {
     if(kind==="bitbucket")card.append(el("p","help",tr("Git gönderimi, Workflow aracıyla yalnız kayıtlı HTTPS sunucusuna ve mevcut dala yapılabilir. Git 2.46 veya üstü gerekir. Token modele verilmez; force-push, dal silme ve etiket gönderimi desteklenmez.")));
     box.append(card); paint();
   }
+}
+
+function restFallbackControl() {
+  const card = el("section", "rest-fallback-setting");
+  const toggle = check(tr("MCP bağlanamazsa REST kullan"));
+  const control = toggle.input;
+  control.id = "rest-fallback";
+  const help = el("p", "help", tr("Codex, Claude Code ve Copilot, araçları açık oturumlarda yerel bir komutla Jira, Confluence, Bitbucket, SonarQube ve Fortify’a erişebilir. Değişiklik açık oturumlarda da geçerlidir."));
+  help.id = "rest-fallback-help";
+  control.setAttribute("aria-describedby", help.id);
+  const error = el("p", "dialog-error");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  card.append(toggle.label, help, error);
+  let saved = false;
+  async function update(args) {
+    control.disabled = true;
+    error.hidden = true;
+    try {
+      const state = await api("atlassian", "rest_fallback", args);
+      saved = state.enabled;
+      if (state.unavailable) throw new Error(tr("Yerel REST bağlantısı açılamadı."));
+    } catch (e) {
+      error.textContent = uiError(e);
+      error.hidden = false;
+    } finally {
+      control.checked = saved;
+      control.disabled = false;
+    }
+  }
+  control.onchange = () => update({enabled: control.checked});
+  update({});
+  return card;
 }

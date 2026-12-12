@@ -14,6 +14,7 @@ mod core;
 mod workspace_store;
 mod credential_store;
 mod connections;
+mod rest_fallback;
 mod atlassian;
 mod database;
 mod custom_usage;
@@ -799,6 +800,9 @@ fn account_fixture_directory(provider: &str) -> Option<PathBuf> {
 
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|s| s == "--rest") {
+        std::process::exit(rest_fallback::cli(&args[2..]));
+    }
     if args.get(1).is_some_and(|s| s == "--git-credential") {
         std::process::exit(if git_push::credential_helper(&args).is_ok() { 0 } else { 1 });
     }
