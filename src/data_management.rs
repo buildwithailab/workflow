@@ -154,16 +154,20 @@ fn snapshot(core: &Core) -> Result<Value> {
     Ok(output)
 }
 
+pub(crate) fn clear_memory(core: &Core) {
+    core.session_usage.lock().unwrap().clear();
+    *core.chat_log.lock().unwrap() = crate::chat::LogCache::default();
+    core.model_catalog.clear_idle();
+    core.custom_usage.clear_idle();
+    core.browsers.lock().unwrap().clear_trace_cache();
+}
+
 pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     match action {
         "status" => snapshot(core),
         "cleanup_preview" => Ok(crate::workspace_cleanup::plan(core)?.public()),
         "clear_memory" => {
-            core.session_usage.lock().unwrap().clear();
-            *core.chat_log.lock().unwrap() = crate::chat::LogCache::default();
-            core.model_catalog.clear_idle();
-            core.custom_usage.clear_idle();
-            core.browsers.lock().unwrap().clear_trace_cache();
+            clear_memory(core);
             Ok(json!(true))
         }
         "reset_layout" => {

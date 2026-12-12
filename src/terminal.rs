@@ -24,6 +24,7 @@ use std::{
 
 // Limit only the display replay. The complete transcript remains on disk.
 const MAX_TERMINAL_REPLAY: usize = 512 * 1024;
+const TERMINAL_PREVIEW: usize = 32 * 1024;
 const MAX_OSC_BYTES: usize = 16 * 1024;
 const INITIAL_ROWS: u16 = 36;
 const INITIAL_COLS: u16 = 120;
@@ -122,6 +123,61 @@ fn replay_tail(bytes: &[u8], truncated: bool) -> &[u8] {
 }
 
 fn saved_terminal_replay(path: &Path) -> Result<Value> {
+    saved_terminal_tail(path, MAX_TERMINAL_REPLAY)
+}
+
+fn saved_terminal_tail(path: &Path, limit: usize) -> Result<Value> {
+    saved_terminal_window(path, limit, None)
+}
+
+// At the smallest supported width (20 columns), allow for a wide glyph
+// wrapping one cell early. Keep headroom in the 2,000-row display buffer.
+fn history_page(bytes: &[u8]) -> &[u8] {
+    let mut rows = 0;
+    let mut start = bytes.len();
+    for line in bytes.split_inclusive(|b| *b == b'\n').rev() {
+        let cells = line.len() + 7 * line.iter().filter(|b| **b == b'\t').count();
+        rows += cells.div_ceil(19).max(1);
+        if rows > 1800 {
+            if start < bytes.len() { break; }
+            return history_text_tail(line).unwrap_or(line);
+        }
+        start -= line.len();
+    }
+    &bytes[start..]
+}
+
+// A long text row can have no LF boundary. Walk back over whole UTF-8
+// characters and SGR spans. Other control streams retain screen semantics.
+fn history_text_tail(line: &[u8]) -> Option<&[u8]> {
+    let mut cells = 0;
+    let mut start = line.len();
+    while start > 0 {
+        let mut next = start - 1;
+        if line[next] == b'm' {
+            let mut i = next;
+            while i > 0 && matches!(line[i-1], b'0'..=b'9' | b';' | b':') { i -= 1; }
+            if i >= 2 && &line[i-2..i] == b"\x1b[" {
+                start = i - 2;
+                continue;
+            }
+        }
+        while next > 0 && line[next] & 0xc0 == 0x80 { next -= 1; }
+        if next == 0 && line[next] & 0xc0 == 0x80 { break; }
+        let ch = std::str::from_utf8(&line[next..start]).ok()?.chars().next()?;
+        cells += match ch {
+            '\t' => 8,
+            '\r' | '\n' => 1,
+            c if c.is_control() => return None,
+            _ => start - next,
+        };
+        if cells > 1800 * 19 { break; }
+        start = next;
+    }
+    (start < line.len()).then_some(&line[start..])
+}
+
+fn saved_terminal_window(path: &Path, limit: usize, before: Option<u64>) -> Result<Value> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -130,12 +186,21 @@ fn saved_terminal_replay(path: &Path) -> Result<Value> {
         Err(error) => return Err(error.into()),
     };
     let length = file.metadata()?.len();
-    let start = length.saturating_sub(MAX_TERMINAL_REPLAY as u64);
+    let end = before.unwrap_or(length).min(length);
+    let start = end.saturating_sub(limit as u64);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity((length - start) as usize);
-    file.take(MAX_TERMINAL_REPLAY as u64).read_to_end(&mut bytes)?;
-    let screen_only = start != 0 && !bytes.contains(&b'\n');
-    let replay = if screen_only { &bytes[..] } else { replay_tail(&bytes, start != 0) };
+    let mut bytes = Vec::with_capacity((end - start) as usize);
+    file.take(end - start).read_to_end(&mut bytes)?;
+    let tail = replay_tail(&bytes, start != 0);
+    let partial = start != 0 && tail.is_empty();
+    let paged = before.is_some() || limit == TERMINAL_PREVIEW;
+    let text_tail = if paged && partial { history_text_tail(&bytes) } else { None };
+    let screen_only = partial && text_tail.is_none();
+    // Backward paging uses byte offsets into the original file, never a
+    // growing concatenation. Leave room for wrapped lines in xterm's buffer.
+    let replay = if partial { text_tail.unwrap_or(&bytes) }
+        else if paged { history_page(tail) } else { tail };
+    let offset = start + (bytes.len() - replay.len()) as u64;
     let mut display = Vec::with_capacity(replay.len());
     OscGuard::default().filter(replay, true, &mut display);
     if screen_only {
@@ -144,10 +209,10 @@ fn saved_terminal_replay(path: &Path) -> Result<Value> {
         let mut parser = vt100::Parser::new(36,120,0);
         parser.process(&display);
         return Ok(json!({"data":B64.encode(parser.screen().state_formatted()),"rows":36,"cols":120,
-            "exited":true,"seq":0,"truncated":true}));
+            "exited":true,"seq":0,"truncated":true,"offset":offset}));
     }
     Ok(json!({"data":B64.encode(display),"exited":true,
-        "seq":0,"truncated":start != 0}))
+        "seq":0,"truncated":offset != 0,"offset":offset}))
 }
 
 pub struct LiveTerminal {
@@ -3442,7 +3507,18 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                     else if args["screenOnly"] == true { t.screen_snapshot() } else { t.snapshot() })
             } else {
                 let log = crate::core::safe_path(&core.directory,&format!("transcripts/{sid}.ansi"))?;
-                saved_terminal_replay(&log)
+                if args["preview"] == true || args["earlier"] == true {
+                    let mut page = if args["preview"] == true {
+                        saved_terminal_tail(&log, TERMINAL_PREVIEW)?
+                    } else {
+                        let end = args["before"].as_u64().unwrap_or(u64::MAX);
+                        saved_terminal_window(&log, MAX_TERMINAL_REPLAY, Some(end))?
+                    };
+                    page["expandable"] = json!(page["truncated"] == true);
+                    Ok(page)
+                } else {
+                    saved_terminal_replay(&log)
+                }
             }
         }
         "write" => {
@@ -3956,6 +4032,62 @@ mod tests {
             assert_eq!(&first, b"retained original transcript\n");
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stopped_pages_preserve_wrapped_rows_at_minimum_width() {
+        let path = std::env::temp_dir().join(id());
+        let data = format!("{}\x1b[31m{}\x1b[0m\r\n", ("x".repeat(300) + "\r\n").repeat(1200), "ç界".repeat(25000));
+        fs::write(&path, &data).unwrap();
+        let mut end = data.len() as u64;
+        let mut first = true;
+        while end > 0 {
+            let window = if first {
+                saved_terminal_tail(&path, TERMINAL_PREVIEW).unwrap()
+            } else {
+                saved_terminal_window(&path, MAX_TERMINAL_REPLAY, Some(end)).unwrap()
+            };
+            first = false;
+            let bytes = B64.decode(window["data"].as_str().unwrap()).unwrap();
+            let start = window["offset"].as_u64().unwrap();
+            assert!(start < end);
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), &data[start as usize..end as usize]);
+            let rows: usize = bytes.split_inclusive(|b| *b == b'\n').map(|line| line.len().div_ceil(19)).sum();
+            assert!(rows <= 1801); // SGR spans occupy zero cells.
+            end = start;
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stopped_preview_is_bounded_and_expansion_keeps_the_original_file() {
+        let path = std::env::temp_dir().join(id());
+        let mut data = b"earlier\r\n".to_vec();
+        data.extend("generated \u{130}\r\n".repeat(5000).as_bytes());
+        data.extend(b"last\r\n");
+        fs::write(&path, &data).unwrap();
+        let preview = saved_terminal_tail(&path, TERMINAL_PREVIEW).unwrap();
+        let tail = B64.decode(preview["data"].as_str().unwrap()).unwrap();
+        assert_eq!(preview["truncated"], true);
+        assert!(tail.len() <= TERMINAL_PREVIEW && tail.ends_with(b"last\r\n"));
+        assert!(std::str::from_utf8(&tail).unwrap().starts_with("generated"));
+        let expanded = saved_terminal_replay(&path).unwrap();
+        assert_eq!(B64.decode(expanded["data"].as_str().unwrap()).unwrap(), data);
+        let mut before = preview["offset"].as_u64().unwrap();
+        let mut restored = tail;
+        while before > 0 {
+            let page = saved_terminal_window(&path, 4096, Some(before)).unwrap();
+            let mut bytes = B64.decode(page["data"].as_str().unwrap()).unwrap();
+            assert!(bytes.len() <= 4096);
+            bytes.extend(restored);
+            restored = bytes;
+            let next = page["offset"].as_u64().unwrap();
+            assert!(next < before);
+            before = next;
+        }
+        assert_eq!(restored, data);
+        assert_eq!(fs::read(&path).unwrap(), data);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

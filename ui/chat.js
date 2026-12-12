@@ -36,6 +36,8 @@ async function readChatInteraction() {
     if (!view.answeringPrompt) {view.terminalPrompt = update.terminalPrompt;view.terminalControl=update.terminalControl;}
     view.terminalOutput = update.terminalOutput;
     view.terminalRunId = update.terminalRunId;
+    const terminal = views.get(id);
+    if (terminal?.chatOnly && terminal.runId) scheduleTerminalActivity(id, terminal);
   } catch {
     if (shownChatId === id && (view.readRevision || 0) === readRevision
       && view.bindingRevision === bindingRevision && (view.promptRevision || 0) === promptRevision) {
@@ -66,18 +68,14 @@ function chatView(id) {
   return chatViews.get(id);
 }
 
-function openChatChanges() {
-  return openPanel("changes");
-}
-
 function setChatView(open) {
   const selected = selectedChatSession();
   if (!selected) return;
   chatView(selected.id).open = open;
   renderChatView();
-  scheduleTerminalRendering();
-  if (open) openChatChanges().catch(error);
-  else requestAnimationFrame(fitTerminals);
+  // Restore the selected view before keyboard focus can return to xterm.
+  renderCards();
+  if (!open) requestAnimationFrame(fitTerminals);
 }
 
 function scheduleChatRead(delay = 0) {

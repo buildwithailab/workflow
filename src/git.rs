@@ -84,9 +84,17 @@ fn checkout(root: &Path) -> Checkout {
 }
 
 fn snapshot(root: &Path) -> Result<(Checkout, String, String)> {
+    review_snapshot(root, &|| false)?.context(CHANGED)
+}
+
+fn review_snapshot(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Option<(Checkout, String, String)>> {
+    if cancelled() { return Ok(None); }
     let current = checkout(root);
+    if cancelled() { return Ok(None); }
     let status = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    if cancelled() { return Ok(None); }
     let staged = git(root, &["diff", "--cached", "--binary"])?;
+    if cancelled() { return Ok(None); }
     if checkout(root) != current {
         bail!(CHANGED)
     }
@@ -95,7 +103,7 @@ fn snapshot(root: &Path) -> Result<(Checkout, String, String)> {
             .to_string()
             .as_bytes(),
     );
-    Ok((current, status, stamp))
+    Ok(Some((current, status, stamp)))
 }
 
 fn status_entries(raw: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
@@ -142,12 +150,18 @@ fn review_stats(root: &Path, staged: bool) -> Result<HashMap<String, Value>> {
 }
 
 fn state(root: &Path, include_review_stats: bool) -> Result<Value> {
-    let (current, raw, stamp) = snapshot(root)?;
+    review_state(root, include_review_stats, &|| false)
+}
+
+fn review_state(root: &Path, include_review_stats: bool, cancelled: &dyn Fn() -> bool) -> Result<Value> {
+    let Some((current, raw, stamp)) = review_snapshot(root, cancelled)? else { return Ok(Value::Null) };
     let mut files = status_entries(&raw)
         .map(|(xy, name, old)| json!({"path":name,"oldPath":old,"index":&xy[..1],"work":&xy[1..],"untracked":xy=="??","conflict":(["DD","AU","UD","UA","DU","AA","UU"].contains(&xy))}))
         .collect::<Vec<_>>();
     if include_review_stats {
+        if cancelled() { return Ok(Value::Null); }
         let staged = review_stats(root, true).unwrap_or_default();
+        if cancelled() { return Ok(Value::Null); }
         let working = review_stats(root, false).unwrap_or_default();
         for file in &mut files {
             let path = file["path"].as_str().unwrap();
@@ -166,11 +180,13 @@ fn state(root: &Path, include_review_stats: bool) -> Result<Value> {
         .as_deref()
         .and_then(|r| r.strip_prefix("refs/heads/"))
         .unwrap_or("HEAD");
+    if cancelled() { return Ok(Value::Null); }
     let remotes = git(root, &["remote"])
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
         .collect::<Vec<_>>();
+    if cancelled() { return Ok(Value::Null); }
     let upstream = git(
         root,
         &[
@@ -181,6 +197,7 @@ fn state(root: &Path, include_review_stats: bool) -> Result<Value> {
         ],
     )
     .ok();
+    if cancelled() { return Ok(Value::Null); }
     let branches = git(
         root,
         &[
@@ -216,6 +233,12 @@ fn validate_session_workspace(core: &Core, directory: &Path, root: &Path, args: 
 }
 
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
+    use std::sync::atomic::Ordering;
+    let review_id = args["reviewId"].as_u64().filter(|&id| id != 0);
+    if action == "cancel_review" {
+        core.cancelled_review.store(review_id.context("Geçersiz istek")?, Ordering::Relaxed);
+        return Ok(Value::Null);
+    }
     let directory = core.root(args)?;
     if action == "workspace_branches" { return workspace_branch::catalog(&directory); }
     // Footer reads only HEAD, never status/diffs, remotes or provider processes.
@@ -228,7 +251,9 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         Err(error) => return Err(error),
     };
     if action == "state" {
-        return state(&root, args["reviewStats"] == true);
+        return review_state(&root, args["reviewStats"] == true, &|| {
+            review_id.is_some_and(|id| core.cancelled_review.load(Ordering::Relaxed) == id)
+        });
     }
     if matches!(action, "merge_targets" | "merge_target_preview" | "merge_target_apply" | "merge_target_resolve") {
         let repository = core.repository_operations.lock(&[directory.clone()])?;

@@ -14,6 +14,9 @@ use std::{
 use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl};
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
+#[cfg(windows)]
+pub(crate) mod resources;
+
 pub struct Remote {
     socket: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
     socket_url: String,
@@ -80,6 +83,8 @@ pub struct Page {
     pub node: Option<i64>,
     pub picking: bool,
     pub pick_epoch: u64,
+    #[cfg(windows)]
+    resources: Arc<resources::Tab>,
     pub poll_gate: Arc<tokio::sync::Mutex<()>>,
     pub revision: u64,
     pub remote: Option<Arc<Mutex<Remote>>>,
@@ -90,6 +95,10 @@ pub struct Page {
 }
 impl Page {
     fn load_error(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        if self.resources.failed.load(std::sync::atomic::Ordering::Acquire) {
+            return Some("Tarayıcı sekmesi kapandı. Sayfayı geri getirmek için Yenile’ye bas.");
+        }
         #[cfg(target_os = "macos")]
         { *self.load_error.lock().unwrap() }
         #[cfg(not(target_os = "macos"))]
@@ -111,6 +120,7 @@ pub struct BrowserState {
     pub active: HashMap<String, String>,
     pub chrome: HashMap<String, String>,
     visible: Option<String>,
+    viewport_generation: u64,
     traces: HashMap<String, TraceHistory>,
     trace_order: VecDeque<String>,
     #[cfg(target_os = "macos")]
@@ -220,6 +230,10 @@ fn save_trace(core: &Core, sid: &str, history: &TraceHistory) -> Result<()> {
     atomic(&trace_path(core, sid), &serde_json::to_vec(history)?)
 }
 impl BrowserState {
+    fn request_viewport(&mut self) -> u64 {
+        self.viewport_generation = self.viewport_generation.wrapping_add(1);
+        self.viewport_generation
+    }
     pub(crate) fn clear_trace_cache(&mut self) { self.traces.clear(); self.trace_order.clear(); }
     fn touch_trace(&mut self,sid:&str) {
         self.trace_order.retain(|id|id!=sid);
@@ -384,7 +398,10 @@ async fn cdp(core: &Arc<Core>, p: &Page, method: &str, params: Value) -> Result<
         .get_webview(&p.label)
         .context("Tarayıcı görünümü kapalı")?;
     #[cfg(windows)]
-    return webview_cdp(&w, method, params).await;
+    {
+        let _use = p.resources.enter(&w).await?;
+        return webview_cdp(&w, method, params).await;
+    }
     #[cfg(target_os = "macos")]
     return crate::platform::macos::webview::protocol(&w, method, params).await;
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -459,7 +476,22 @@ fn install_events(core: &Arc<Core>, p: &Page) -> Result<()> {
     let c = core.clone();
     let pid = p.id.clone();
     let w = core.app.get_webview(&p.label).context("Tarayıcı kapalı")?;
-    crate::diagnostics::install_webview(&w);
+    let weak = Arc::downgrade(core);
+    let page_id = p.id.clone();
+    crate::diagnostics::install_webview(&w, move || {
+        let Some(core) = weak.upgrade() else { return };
+        // Never retry POSTs, browser actions or provider input after a crash.
+        let mut state = core.browsers.lock().unwrap();
+        if let Some(page) = state.pages.get_mut(&page_id) {
+            page.resources.failed.store(true, std::sync::atomic::Ordering::Release);
+            page.picking = false;
+            page.picked = None;
+            page.node = None;
+            page.pick_epoch += 1;
+            page.revision += 1;
+            changed(&core, page);
+        }
+    });
     w.with_webview(move |platform| unsafe {
         let Ok(web) = platform.controller().CoreWebView2() else {
             return;
@@ -491,6 +523,8 @@ fn install_events(core: &Arc<Core>, p: &Page) -> Result<()> {
                                     p.pick_epoch += 1;
                                 } else if v["frame"]["parentId"].is_null() {
                                     p.revision += 1;
+                                    p.resources.failed.store(false, std::sync::atomic::Ordering::Release);
+                                    p.resources.touch();
                                     p.picking = false;
                                     p.pick_epoch += 1;
                                     p.picked = None;
@@ -523,6 +557,8 @@ async fn native_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
         node: None,
         picking: false,
         pick_epoch: 0,
+        #[cfg(windows)]
+        resources: Arc::default(),
         poll_gate: Arc::new(tokio::sync::Mutex::new(())),
         revision: 0,
         remote: None,
@@ -772,6 +808,8 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
             node: None,
             picking: false,
             pick_epoch: 0,
+            #[cfg(windows)]
+            resources: Arc::default(),
             poll_gate: Arc::new(tokio::sync::Mutex::new(())),
             revision: 0,
             remote: Some(Arc::new(Mutex::new(Remote {
@@ -797,6 +835,16 @@ async fn chrome_page(core: &Arc<Core>, sid: &str, address: url::Url) -> Result<P
     })
     .await?
 }
+// All new child views start hidden. Only one embedded page owns the viewport.
+fn hide_previous(core: &Core, browser: &mut BrowserState, next: Option<&str>) {
+    if browser.visible.as_deref() == next { return; }
+    if let Some(p) = browser.visible.take().and_then(|id| browser.pages.get(&id)) {
+        #[cfg(windows)]
+        p.resources.touch();
+        if let Some(w) = core.app.get_webview(&p.label) { let _ = w.hide(); }
+    }
+}
+
 pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     let _reservation=OpenReservation::new(core);
     #[cfg(all(target_os = "macos", feature = "desktop-tests", debug_assertions))]
@@ -816,6 +864,11 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
         if matches!(action,"open"|"external") && session["workspaceCleanupPending"]==true {
             bail!("Oturum silme işlemi tamamlanmadı. Önce silme işlemini tamamla.");
         }
+    }
+    #[cfg(all(windows, feature = "desktop-tests", debug_assertions))]
+    if action == "test_idle_tabs" && std::env::var("WORKFLOW_TEST_MODE").as_deref() == Ok("1") {
+        let page = get(core, args)?;
+        return Ok(json!(resources::test_sweep(core, &page).await?));
     }
     if action == "external" {
         core.session(string(args,"sessionId")?)?;
@@ -913,23 +966,49 @@ pub async fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Va
     }
     if action == "hide" {
         let mut browser = core.browsers.lock().unwrap();
-        for p in browser.pages.values() {
-            if p.mode == "embedded" {
-                if let Some(w) = core.app.get_webview(&p.label) {
-                    let _ = w.hide();
-                }
-            }
-        }
-        browser.visible = None;
+        browser.request_viewport();
+        hide_previous(core, &mut browser, None);
         return Ok(json!(true));
     }
     let mut p = get(core, args)?;
     if matches!(action,"read"|"response"|"screenshot"|"action"|"assert"|"pick") {
         if let Some(message) = p.load_error() { bail!(message); }
     }
+    #[cfg(windows)]
+    if action == "reload" && p.load_error().is_some() {
+        let w = core.app.get_webview(&p.label).context("Tarayıcı kapalı")?;
+        let _use = p.resources.enter(&w).await?;
+        w.reload()?;
+        return Ok(json!(true));
+    }
     match action{
         "activate"=>{core.browsers.lock().unwrap().active.insert(p.session.clone(),p.id.clone());Ok(p.public())},
-        "viewport"=>{let mut browser=core.browsers.lock().unwrap();browser.visible=None;for other in browser.pages.values(){if other.id!=p.id{if let Some(w)=core.app.get_webview(&other.label){let _=w.hide();}}}if let Some(w)=core.app.get_webview(&p.label){if args["visible"]==false{w.hide()?}else{let x=args["x"].as_f64().unwrap_or(0.).max(0.);let y=args["y"].as_f64().unwrap_or(0.).max(0.);let width=args["width"].as_f64().unwrap_or(10.).max(1.);let height=args["height"].as_f64().unwrap_or(10.).max(1.);w.set_bounds(tauri::Rect {position:LogicalPosition::new(x,y).into(),size:LogicalSize::new(width,height).into()})?;w.show()?;browser.visible=Some(p.id.clone());}}Ok(json!(true))},
+        "viewport" => {
+            // Waking a suspended document may await the UI thread. A newer hide
+            // or viewport must win, even when nothing was visible at hide time.
+            let request = core.browsers.lock().unwrap().request_viewport();
+            let show = args["visible"] != false && p.remote.is_none();
+            let view = core.app.get_webview(&p.label);
+            #[cfg(windows)]
+            let _use = match &view {
+                Some(w) if show => Some(p.resources.enter(w).await?),
+                _ => None,
+            };
+            let mut browser = core.browsers.lock().unwrap();
+            if browser.viewport_generation != request { return Ok(json!(false)); }
+            if !browser.pages.contains_key(&p.id) { bail!("Tarayıcı sekmesi kapandı"); }
+            hide_previous(core, &mut browser, show.then_some(p.id.as_str()));
+            if let Some(w) = view.filter(|_| show) {
+                let x = args["x"].as_f64().unwrap_or(0.).max(0.);
+                let y = args["y"].as_f64().unwrap_or(0.).max(0.);
+                let width = args["width"].as_f64().unwrap_or(10.).max(1.);
+                let height = args["height"].as_f64().unwrap_or(10.).max(1.);
+                w.set_bounds(tauri::Rect {position:LogicalPosition::new(x,y).into(),size:LogicalSize::new(width,height).into()})?;
+                w.show()?;
+                browser.visible = Some(p.id.clone());
+            }
+            Ok(json!(true))
+        },
         "close"=>{if let Some(w)=core.app.get_webview(&p.label){w.close()?}else{cdp(core,&p,"Page.close",json!({})).await?;}let mut b=core.browsers.lock().unwrap();b.pages.remove(&p.id);if b.visible.as_deref()==Some(&p.id){b.visible=None;}
         if b.active.get(&p.session)==Some(&p.id){let next=b.pages.values().find(|x|x.session==p.session).map(|x|x.id.clone());if let Some(next)=next{b.active.insert(p.session.clone(),next);}else{b.active.remove(&p.session);}}Ok(json!(true))},
         "reload"=>cdp(core,&p,"Page.reload",json!({})).await,

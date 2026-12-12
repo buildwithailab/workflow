@@ -342,13 +342,19 @@ pub(crate) fn renderer_terminated(kind: i32, exit: Option<i32>) {
     record(e);
 }
 #[cfg(windows)]
-pub(crate) fn install_webview(view: &tauri::Webview) {
-    let result = view.with_webview(|native| unsafe {
+pub(crate) fn memory_pressure() {
+    record(Entry::new("memory_pressure", "warning", "app", "clear_memory"));
+}
+
+#[cfg(windows)]
+pub(crate) fn install_webview(view: &tauri::Webview, on_exit: impl Fn() + Send + Sync + 'static) {
+    let on_exit = Arc::new(on_exit);
+    let result = view.with_webview(move |native| unsafe {
         use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
         use windows::core::Interface;
         let result = (|| -> windows::core::Result<()> {
             let web = native.controller().CoreWebView2()?;
-            let callback = ProcessFailedEventHandler::create(Box::new(|_, args| {
+            let callback = ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
                     let _ = args.ProcessFailedKind(&mut kind);
@@ -360,6 +366,10 @@ pub(crate) fn install_webview(view: &tauri::Webview) {
                             v.ExitCode(&mut exit).ok().map(|_| exit)
                         });
                     renderer_terminated(kind.0, exit);
+                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                        let handler = on_exit.clone();
+                        tauri::async_runtime::spawn_blocking(move || handler());
+                    }
                 }
                 Ok(())
             }));

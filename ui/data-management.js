@@ -11,6 +11,7 @@ function resetClientLayout(eraseDrafts=false) {
   for(const id of [...views.keys()]) disposeTerminalView(id);
   for(const card of sessionCards.values()) card.remove();
   sessionCards.clear();
+  sessionPanels.clear();
   for(const view of chatViews.values()) view.open=false;
   if(eraseDrafts) {
     resetVerificationViews();
@@ -34,6 +35,7 @@ function resetClientLayout(eraseDrafts=false) {
   projectId=folderId=focusId=null;
   mode="map"; camera={x:25,y:40,z:0.75}; panel="browser";
   changesPreference="git";
+  changesHistory=false;
   document.body.classList.remove("no-left","no-right","grid","focus");
   $("#providers-section").hidden=true;
 }

@@ -874,7 +874,7 @@ async function deleteRecords(scope, name, fromHistory=false) {
     }
     if(scope.scope==="project")delete projectFolders[scope.projectId];
     else if(scope.scope==="folder"&&projectFolders[scope.projectId]===(scope.folderId||null))projectFolders[scope.projectId]=null;
-    for(const id of removed){activity.delete(id);delete previews[id];}
+    for(const id of removed){activity.delete(id);delete previews[id];sessionPanels.delete(id);}
     acceptDeletedWorkspace(scope,preview,result.state);
     // Deletion is durable now. Unrelated connection probes must not keep this
     // dialog spinning, and an older state request must not resurrect the row.
@@ -1251,7 +1251,7 @@ function paintTerminalLocation(s, v) {
 }
 
 async function refreshTerminalLocations(force = false) {
-  const visible = visibleSessions().filter(s => views.has(s.id));
+  const visible = visibleSessions().filter(s => views.has(s.id) && !views.get(s.id).chatOnly);
   const directories = new Map(visible.map(s => [s.directory, s]));
   await Promise.allSettled([...directories].map(async ([directory, s]) => {
     let entry = terminalLocations.get(directory);
@@ -1372,13 +1372,16 @@ function renderCards() {
       Object.assign(previous.style, { left: box.x + "px", top: box.y + "px", width: box.width + "px", height: box.height + "px" });
       return;
     }
+    const chatOnly = s.id === focusId && !s.login && !!chatViews.get(s.id)?.open;
     if (!v) {
       v = createCard(s, index);
       views.set(s.id, v);
       sessionCards.set(s.id, v.card);
       if (previous) previous.replaceWith(v.card); else $("#cards").append(v.card);
-      attach(v, s).catch(error);
+      if (!chatOnly) attach(v, s).catch(error);
     }
+    if (chatOnly) pauseTerminalDisplay(v, s.id);
+    else if (v.chatOnly) attach(v, s).catch(error);
     v.card.hidden = false;
     v.card.classList.toggle("focused", s.id === focusId);
     v.title.textContent = s.name;
@@ -1693,7 +1696,15 @@ function createCard(s, index) {
   pathTail.append(pathValue);
   path.append(pathMode, pathTail);
   account.hidden = true;
-  foot.append(path, account, newSessionUsageButton(s.id), summary);
+  const earlier = button(tr("Önceki çıktı"), async () => {
+    if (!v.ready || active(s.id) || starting.has(s.id) || views.get(s.id) !== v) return;
+    try { await attach(v, session(s.id), false, true); } catch (e) { error(e); }
+  }, "card-summary", tr("Önceki terminal çıktısını yükle"));
+  const recent = button(tr("Son çıktı"), () => {
+    if (v.ready && !active(s.id) && !starting.has(s.id)) attach(v, session(s.id)).catch(error);
+  }, "card-summary");
+  earlier.hidden = recent.hidden = true;
+  foot.append(path, account, earlier, recent, newSessionUsageButton(s.id), summary);
   card.append(host, foot);
   const term = new Terminal({
       cols: 120,
@@ -1712,8 +1723,8 @@ function createCard(s, index) {
   const holder = el("div");
   holder.style.cssText = "position:absolute;inset:9px 3px 3px 10px";
   host.prepend(holder);
-  term.open(holder);
   const v = {
+    earlier, recent, holder,
     releaseTheme: workflowTheme.bindTerminal(term),
     card,
     head,
@@ -1773,7 +1784,7 @@ function createCard(s, index) {
     return api("terminal", "write", { id: s.id, runId: v.runId, data });
   };
   const clipboard = terminalClipboard(term, host, () =>
-    views.get(s.id) === v && v.ready && !v.replaying && active(s.id) ? v.runId : null,
+    views.get(s.id) === v && !v.chatOnly && v.ready && !v.replaying && active(s.id) ? v.runId : null,
     sendInput, s.login ? null : s.id,
   );
   v.hasPendingInput = clipboard.hasPendingInput;
@@ -1794,6 +1805,7 @@ function createCard(s, index) {
       renderSessionList();
       renderSessionTabs();
       renderChatView();
+      scheduleTerminalRendering();
       $$(".session-card").forEach((c) =>
         c.classList.toggle("focused", c.dataset.id === s.id),
       );
@@ -1927,8 +1939,32 @@ function drainTerminalPackets(v) {
   }
 }
 
-async function attach(v, s, screenOnly = false) {
-  if (!s) return;
+// Chat reads the native PTY parser. It needs the run identity but no xterm
+// replay or output subscription. Keep pending input and view state intact.
+function pauseTerminalDisplay(v, id) {
+  const runId = db.active.find(r => r.id === id)?.runId || null;
+  if (v.chatOnly && v.runId === runId) return;
+  if (v.subscription && v.runId)
+    api("terminal", "detach", { id, runId: v.runId, subscription: v.subscription }).catch(() => {});
+  ++v.attachGeneration;
+  v.chatOnly = true;
+  v.subscription = null;
+  v.resizeTarget = null;
+  v.outputBusy = v.needsSnapshot = v.attachFailed = v.replaying = false;
+  v.queue.length = v.queuedBytes = 0;
+  bindTerminalActivity(id, v, runId);
+  v.runId = runId;
+  v.ready = true;
+  scheduleTerminalActivity(id, v);
+}
+
+async function attach(v, s, screenOnly = false, expanded = false) {
+  if (!s || views.get(s.id) !== v) return;
+  if (s.id === focusId && !s.login && chatViews.get(s.id)?.open) return pauseTerminalDisplay(v, s.id);
+  v.chatOnly = false;
+  if (!v.term.element) v.term.open(v.holder);
+  const historyPage = expanded ? { earlier: true, before: v.historyOffset } : { preview: true };
+  v.earlier.hidden = v.recent.hidden = true;
   const generation = ++v.attachGeneration;
   v.ready = false;
   v.replaying = true;
@@ -1941,7 +1977,7 @@ async function attach(v, s, screenOnly = false) {
     // delayed old request must never replace the selected renderer's stream.
     const previous = terminalAttachRequests.get(s.id) || Promise.resolve();
     const request = previous.catch(() => {}).then(() => terminalViewCurrent(v, generation)
-      ? api("terminal", "attach", { id: s.id, screenOnly, subscribe: true }) : null);
+      ? api("terminal", "attach", { id: s.id, screenOnly, subscribe: true, ...historyPage }) : null);
     terminalAttachRequests.set(s.id, request);
     try { snapshot = await request; }
     finally { if (terminalAttachRequests.get(s.id) === request) terminalAttachRequests.delete(s.id); }
@@ -1976,17 +2012,25 @@ async function attach(v, s, screenOnly = false) {
   await applyTerminalFrame(v.term, snapshot, bytes,
     part => writeTerminalBytes(v, part, generation), () => terminalViewCurrent(v, generation));
   if (!terminalViewCurrent(v, generation)) return;
-  v.host.title = snapshot.truncated ? tr("Son terminal çıktısı gösteriliyor. Tam geçmiş diskte korunuyor.") : "";
+  v.earlier.hidden = !snapshot.expandable || active(s.id);
+  v.historyOffset = !v.runId ? snapshot.offset : undefined;
+  v.recent.hidden = !expanded || !!v.runId;
+  v.host.title = expanded && !v.runId ? tr("Önceki çıktı")
+    : snapshot.truncated ? tr("Son terminal çıktısı gösteriliyor. Tam geçmiş diskte korunuyor.") : "";
   v.ready = true;
   v.replaying = false;
   acknowledgeTerminalOutput(v, snapshot);
   drainTerminalPackets(v);
   v.overlay.hidden = v.hasOutput || active(s.id);
   fitOne(v);
+  if (expanded && !v.runId) v.term.scrollToTop();
   if(v.focusRequested)revealTerminalFocus(v);
 }
 function decode(b64) {
-  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(b64);
+  const raw = atob(b64), bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
+  return bytes;
 }
 async function acknowledgeTerminalOutput(v, packet) {
   if (!v.subscription || !v.runId || packet.subscription !== v.subscription) return;
@@ -2016,7 +2060,7 @@ function bindTerminalActivity(id, v, runId) {
 }
 function terminalPacket(p) {
   const v = views.get(p.id);
-  if (!v) return;
+  if (!v || (v.chatOnly && p.exitCode === undefined)) return;
   if (!v.ready || v.outputBusy) {
     // Once bound, packets from a superseded run cannot consume queue space.
     if (v.ready && p.runId !== v.runId) return;
@@ -2163,7 +2207,7 @@ function revealTerminalFocus(v){
   v.term.scrollToBottom();v.term.refresh(0,v.term.rows-1);v.term.focus();
 }
 function fitOne(v) {
-  if (v.card.hidden || !v.card.isConnected || !v.host.clientWidth || !v.host.clientHeight) return;
+  if (v.chatOnly || v.card.hidden || !v.card.isConnected || !v.host.clientWidth || !v.host.clientHeight) return;
   if (!v.ready || v.replaying || v.outputBusy) { v.fitPending = true; return; }
   v.fitPending = false;
   try {
@@ -2942,6 +2986,7 @@ function remember() {
       collapsedSessionFolders: [...collapsedSessionFolders],
       expandedSessionFolders: [...expandedSessionFolders],
       panel,
+      sessionPanels: Object.fromEntries(Array.from(sessionPanels, ([id, choice]) => [id, choice.panel])),
       noLeft: document.body.classList.contains("no-left"),
       noRight: document.body.classList.contains("no-right"),
       showProviders: !$("#providers-section").hidden,
@@ -3205,6 +3250,7 @@ function renderAbout(state, panel = $("#about-updates")) {
 }
 function panelToggle(side) {
   document.body.classList.toggle("no-" + side);
+  if (side === "right") refreshPanel().catch(error);
   remember();
   requestAnimationFrame(() => {
     fitTerminals();
@@ -3216,7 +3262,7 @@ $("#toggle-right").onclick = () => panelToggle("right");
 $("#panel-close").onclick = () => {
   document.body.classList.add("no-right");
   remember();
-  hideBrowser();
+  refreshPanel().catch(error);
   fitTerminals();
 };
 $("#panel-expand").onclick = () => {
@@ -4170,14 +4216,14 @@ $("#show-providers").onclick = () => {
   fitTerminals();
 };
 
-async function openPanel(tab, reveal = true, changesView = "git") {
-  if (tab === "git" || tab === "changes") {
-    changesPreference = changesView === "session" ? "session" : "git";
-    changesHistory = false;
-    tab = "changes";
-  }
+// The inspector belongs to the selected session, independently of Terminal/Chat.
+// Save only the tab name. The Changes subview resets to Git on restart.
+const sessionPanels = new Map();
+function rememberPanel() {
+  if (focusId) sessionPanels.set(focusId, { panel, changesPreference, changesHistory });
+}
+function paintPanel(tab) {
   panel = tab;
-  if (reveal) document.body.classList.remove("no-right");
   for (const n of ["browser", "files", "changes", "links", "summary"])
     $("#panel-" + n).hidden = n !== tab;
   $$("#panel-tabs button").forEach((b) =>
@@ -4191,7 +4237,16 @@ async function openPanel(tab, reveal = true, changesView = "git") {
     summary: tr("Oturum Özeti"),
   }[tab];
   drawEdges();
-  if (tab !== "browser") hideBrowser();
+}
+async function openPanel(tab, reveal = true, changesView = "git") {
+  if (tab === "git" || tab === "changes") {
+    changesPreference = changesView === "session" ? "session" : "git";
+    changesHistory = false;
+    tab = "changes";
+  }
+  if (reveal) document.body.classList.remove("no-right");
+  paintPanel(tab);
+  rememberPanel();
   await refreshPanel();
   remember();
   fitTerminals();
@@ -4200,12 +4255,41 @@ $$("#panel-tabs button").forEach(
   (b) => (b.onclick = () => openPanel(b.dataset.tab).catch(error)),
 );
 $("#panel-refresh").onclick = busy($("#panel-refresh"), () => refreshPanel());
+// Only the latest visible review may enter Git. Discard intermediate
+// selections and let an in-progress read stop between Git commands.
+let activeReview = null, nextReviewId = Date.now();
+function reviewCurrent(token) {
+  return token === panelGeneration && panel === "changes" && !document.body.classList.contains("no-right");
+}
+async function readPanelGitState(token, context) {
+  await new Promise(resolve => setTimeout(resolve, 160));
+  if (!reviewCurrent(token)) return;
+  if (activeReview) await activeReview.promise.catch(() => {});
+  if (!reviewCurrent(token)) return;
+  const reviewId = ++nextReviewId;
+  const promise = api("git", "state", { ...context, reviewStats: true, reviewId });
+  activeReview = { reviewId, promise };
+  try { return await promise; }
+  finally { if (activeReview?.reviewId === reviewId) activeReview = null; }
+}
 async function refreshPanel() {
+  const choice = sessionPanels.get(focusId);
+  if (choice) {
+    if (choice.panel !== panel) paintPanel(choice.panel);
+    changesPreference = choice.changesPreference;
+    changesHistory = choice.changesHistory;
+  } else rememberPanel();
   const token = ++panelGeneration;
+  if (activeReview && !activeReview.cancelled) {
+    activeReview.cancelled = true;
+    api("git", "cancel_review", { reviewId: activeReview.reviewId }).catch(() => {});
+  }
   $("#panel-context").textContent =
     (project()?.name || "") +
     (session(focusId) ? " · " + session(focusId).name : "");
-  if (panel !== "browser") hideBrowser();
+  const hidden = document.body.classList.contains("no-right");
+  if (panel !== "browser" || hidden) hideBrowser();
+  if (hidden) return;
   if (panel === "summary") return loadSummary(token);
   if (!projectId && !["files", "changes"].includes(panel)) return;
   try {
@@ -4452,6 +4536,7 @@ $("#files-reveal").onclick = () => api("app", "reveal", ctx()).catch(error);
 function setChangesMode(mode) {
   if (mode !== "history") changesPreference = mode;
   changesHistory = mode === "history";
+  rememberPanel();
   remember();
   return refreshPanel();
 }
@@ -4503,8 +4588,8 @@ async function loadChangesPanel(token) {
   empty.hidden = false;
   empty.textContent = tr(projectId ? "Değişiklikler yükleniyor…" : "Bir proje seç.");
   if (!projectId) return;
-  const state = await api("git", "state", { ...context, reviewStats: true });
-  if (token !== panelGeneration) return;
+  const state = await readPanelGitState(token, context);
+  if (!state || !reviewCurrent(token)) return;
   gitState = state;
   changesMode = state.available
     ? changesHistory ? "history" : sid ? changesPreference : "git"
@@ -6053,6 +6138,7 @@ function scheduleViewport() {
           return;
         }
         if (browserPage.mode === "chrome") {
+          await hideBrowser();
           $("#browser-surface").replaceChildren(
             el(
               "div",
@@ -6100,7 +6186,11 @@ async function initialize() {
           if (typeof key === "string" && !collapsedSessionFolders.has(key)) expandedSessionFolders.add(key);
       if (projectId && !collapsedSessionFolders.has(folderLayoutKey())) expandedSessionFolders.add(folderLayoutKey());
       if (projectId && focusId) projectFocus[projectId] = focusId;
-      panel = saved.panel || "browser";
+      const tabs = new Set(["browser", "files", "changes", "links", "summary"]);
+      panel = tabs.has(saved.panel) ? saved.panel : "browser";
+      for (const [id, tab] of Object.entries(saved.sessionPanels || {})) {
+        if (tabs.has(tab)) sessionPanels.set(id, { panel: tab, changesPreference: "git", changesHistory: false });
+      }
       document.body.classList.toggle("no-left", !!saved.noLeft);
       document.body.classList.toggle("no-right", !!saved.noRight);
       $("#providers-section").hidden = !saved.showProviders;
@@ -6128,7 +6218,7 @@ async function initialize() {
   await listen("browser-trace", ({ payload }) => {
     if (traceDialog?.sid === payload.sessionId && $("#dialog").open)
       renderTrace(traceDialog).catch(error);
-    if (panel === "summary" && focusId === payload.sessionId)
+    if (panel === "summary" && !document.body.classList.contains("no-right") && focusId === payload.sessionId)
       loadSummaryTrace(focusId, panelGeneration);
   });
   await listen("preview", async ({ payload }) => {
@@ -6140,8 +6230,9 @@ async function initialize() {
       const view = views.get(id);
       if (view) paintPreview(id, view);
       if (current.state === "error") toast(tMessage(current.message), true);
-      if (current.state === "ready" && current.pageId && id === focusId)
-        await openPanel("browser");
+      if (current.state === "ready" && current.pageId && id === focusId
+        && panel === "browser" && !document.body.classList.contains("no-right"))
+        await loadBrowser();
     } catch (e) {
       error(e);
     }
@@ -6159,7 +6250,7 @@ async function initialize() {
     }
   });
   await listen("browser", ({ payload }) => {
-    if (payload.sessionId === focusId && panel === "browser") {
+    if (payload.sessionId === focusId && panel === "browser" && !document.body.classList.contains("no-right")) {
       if (!browserPage || payload.id === browserPage.id) {
         browserPage = payload;
         paintPick();
@@ -6170,12 +6261,14 @@ async function initialize() {
   });
   await sync();
   previews = await api("preview", "list").catch(() => ({}));
+  const knownSessions = new Set(db.sessions.map(s => s.id));
+  for (const id of sessionPanels.keys()) if (!knownSessions.has(id)) sessionPanels.delete(id);
   await initializeNotifications();
   for (const [id, view] of views) paintPreview(id, view);
   restartUsagePolling();
   await scanProviders();
   setMode(mode);
-  await openPanel(panel, false);
+  await openPanel(sessionPanels.get(focusId)?.panel || panel, false);
   $("#show-providers").setAttribute("aria-expanded", String(!$("#providers-section").hidden));
   const connected = providers.some((p) => p.installed && p.accounts.some(isConnected));
   if (!connected && !db.sessions.length && !localStorage.getItem("workflow-setup-seen")) {

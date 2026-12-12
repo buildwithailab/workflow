@@ -304,6 +304,7 @@ pub struct Core {
     pub(crate) git_push: crate::git_push::State,
     pub(crate) notifications: Mutex<crate::notifications::Notifications>,
     pub browsers: Mutex<BrowserState>,
+    pub cancelled_review: std::sync::atomic::AtomicU64,
     #[cfg(any(windows, target_os = "macos"))]
     pub previews: crate::preview::Previews,
     #[cfg(any(windows, target_os = "macos"))]
@@ -359,6 +360,7 @@ impl Core {
             git_push:crate::git_push::State::default(),
             notifications: Mutex::new(crate::notifications::Notifications::default()),
             browsers: Mutex::new(BrowserState::default()),
+            cancelled_review: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(windows, target_os = "macos"))]
             previews: crate::preview::Previews::default(),
             operations: Mutex::new(()),

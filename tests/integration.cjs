@@ -587,6 +587,7 @@ async function testCodexChat() {
   assert.equal(await steps.evaluate(node => node.open), false);
   await steps.locator("summary").click();
   await steps.getByText("apply_patch", { exact: true }).waitFor();
+  await page.evaluate(() => window.workflow.openPanel("changes", true, "session"));
   await page.locator("#panel-changes").getByRole("button", { name: /preferences\.txt/ }).waitFor();
   assert.deepEqual((await api("app", "state")).active, [], "opening Chat does not start a terminal");
 
@@ -2937,6 +2938,11 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_SESSION_SCALE_ONLY === "1") {
+    await require("./session-scale.cjs")({start,stop,api,until,page:()=>page,temporary,data,gitProject,
+      url:"http://127.0.0.1:"+server.address().port+"/scale"});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_TERMINAL_LAYOUT_ONLY === "1") {
     await require("./terminal-layout-integration.cjs")({start,stop,api,until,page:()=>page,temporary});
     return;
@@ -4766,6 +4772,7 @@ async function test() {
     });
     return read.text.includes("Session workspace preview");
   }, "preview belongs to session workspace");
+  await page.evaluate(() => window.workflow.openPanel("browser"));
   await until(
     async () => (await page.locator("#address").inputValue()) === previewUrl,
     "preview shown in browser panel",

@@ -895,7 +895,35 @@ fn main() {
             let builder = builder.data_store_identifier(crate::platform::macos::data_store(&core.directory,"ui"));
             let _window=builder.build()?;
             #[cfg(windows)]
-            if let Some(view)=core.app.get_webview("main"){diagnostics::install_webview(&view);}
+            if let Some(view) = core.app.get_webview("main") {
+                browser::resources::start(&core);
+                let weak = Arc::downgrade(&core);
+                let last_reload = std::sync::Mutex::new(None::<std::time::Instant>);
+                diagnostics::install_webview(&view, move || {
+                    // Coalesce repeated exits during the cooldown. Dropping them
+                    // would leave a second failed renderer blank indefinitely.
+                    let due = {
+                        let mut last = last_reload.lock().unwrap();
+                        let now = std::time::Instant::now();
+                        if last.is_some_and(|t| t > now) { return; }
+                        let due = last.map_or(now, |t| (t + std::time::Duration::from_secs(60)).max(now));
+                        *last = Some(due);
+                        due
+                    };
+                    // Reload the local UI only. Existing provider processes, tabs and
+                    // persisted workspace belong to Core and are reattached without input.
+                    let weak = weak.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep_until(due.into()).await;
+                        let Some(core) = weak.upgrade() else { return };
+                        if let Some(view) = core.app.get_webview("main") {
+                            if let Err(e) = view.reload() {
+                                diagnostics::api_error("browser", "reload", &e, std::time::Duration::ZERO);
+                            }
+                        }
+                    });
+                });
+            }
             #[cfg(target_os = "macos")]
             crate::platform::macos::own_window_state(&_window)?;
             #[cfg(target_os = "macos")]

@@ -10,23 +10,26 @@ function fixture(provider) {
   const selected = { id: 'synthetic-session', provider };
   let read = async () => ({ runId: 'one', seq: 1000000, data: b64('current screen'), rows: 30, cols: 100 });
   const view = {
-    card: { dataset: { id: selected.id } }, host: {}, overlay: {}, overlayText: {},
+    card: { dataset: { id: selected.id } }, host: {}, overlay: {}, overlayText: {}, earlier: {}, recent: {},
     ready: true, replaying: false, runId: 'one', seq: 0, attachGeneration: 0,
     queue: [], queuedBytes: 0, outputBusy: false, needsSnapshot: false, activityText: '',
-    term: { reset() { writes.length = 0; }, resize() {}, write(bytes, done) {
+    term: { element: {}, reset() { writes.length = 0; }, resize() {}, write(bytes, done) {
       writes.push({ length: bytes.length, text: bytes.length < 100 ? Buffer.from(bytes).toString() : '' });
       setImmediate(done);
     } },
   };
   views.set(selected.id, view);
+  const chatViews = new Map();
+  const db = {active:[{id:selected.id,runId:'one'}]};
   const f = vm.runInNewContext(code + ';({attach,terminalPacket,queueTerminalPacket,drainTerminalPackets,limit:TERMINAL_QUEUE_LIMIT})', {
-    views, session: () => selected, active: () => true, activity: new Map(),
+    views, focusId:selected.id, chatViews, db, scheduleTerminalActivity() {},
+    session: () => selected, active: () => db.active.length > 0, activity: new Map(),
     api: async (domain, action, args) => { calls.push({ domain, action, args }); return read(args); },
     atob: text => Buffer.from(text, 'base64').toString('binary'), Uint8Array, TextDecoder,
     setTimeout,
     tr: text => text, fitOne() {}, detectActivity() {}, sync: async () => {}, error: e => errors.push(e),
   });
-  return { ...f, view, selected, views, writes, calls, errors, setRead(fn) { read = fn; },
+  return { ...f, view, selected, views, chatViews, db, writes, calls, errors, setRead(fn) { read = fn; },
     packet(seq, text = 'output', runId = 'one') { f.terminalPacket({ id: selected.id, seq, data: b64(text), runId }); },
     async idle() {
       for (let i = 0; i < 200; i++) {
@@ -48,13 +51,43 @@ test('output flood remains bounded and recovers the current screen without provi
     await f.idle();
     assert.equal(f.calls.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(f.calls[0])), {
-      domain: 'terminal', action: 'attach', args: { id: f.selected.id, screenOnly: true, subscribe: true },
+      domain: 'terminal', action: 'attach', args: { id: f.selected.id, screenOnly: true, subscribe: true, preview: true },
     });
     assert.equal(f.view.seq, 1000000);
     assert.equal(f.view.queue.length, 0);
     assert.equal(f.view.queuedBytes, 0);
     assert.equal(f.writes.at(-1).text, 'current screen');
     assert.equal(f.errors.length, 0);
+  }
+});
+
+test('Chat does not replay hidden output, detaches the correct stream and preserves the run',async()=>{
+  for(const provider of ['codex','claude','copilot']){
+    const f=fixture(provider);
+    f.view.subscription='previous';
+    f.chatViews.set(f.selected.id,{open:true});
+    await f.attach(f.view,f.selected);
+    f.packet(2,'in flight');
+    assert.equal(f.calls.length,1);
+    assert.equal(f.calls[0].action,'detach');
+    assert.equal(f.calls[0].args.subscription,'previous');
+    assert.equal(f.writes.length,0);
+    assert.equal(f.view.runId,'one');
+    f.db.active=[];
+    await f.attach(f.view,f.selected);
+    assert.equal(f.view.runId,null);
+    assert.equal(f.calls.length,1);
+    f.chatViews.clear();
+    f.setRead(async args=>({expandable:args.preview,exited:true,data:b64('saved')}));
+    await f.attach(f.view,f.selected);
+    assert.equal(f.view.earlier.hidden,false);
+    f.view.term.scrollToTop=()=>{};
+    await f.attach(f.view,f.selected,false,true);
+    assert.equal(f.view.earlier.hidden,true);
+    assert.equal(f.view.recent.hidden,false);
+    await f.attach(f.view,f.selected);
+    assert.equal(f.view.recent.hidden,true);
+    assert.deepEqual(f.calls.map(c=>c.action),['detach','attach','attach','attach']);
   }
 });
 
