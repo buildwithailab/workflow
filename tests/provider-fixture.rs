@@ -105,6 +105,9 @@ fn main() -> io::Result<()> {
         for _ in 0..4096 {
             println!("{row}");
         }
+        for item in 1..=160 {
+            println!("{item}. generated scroll item");
+        }
     }
     if updating {
         print!("\r\nCheck execution permissions\r\nUpdate available\r\n1. Update now\r\n2. Skip\r\n3. Skip until next version\r\nenter continue · esc skip");

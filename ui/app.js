@@ -1697,7 +1697,11 @@ function createCard(s, index) {
   path.append(pathMode, pathTail);
   account.hidden = true;
   const earlier = button(tr("Önceki çıktı"), async () => {
-    if (!v.ready || active(s.id) || starting.has(s.id) || views.get(s.id) !== v) return;
+    if (!v.ready || starting.has(s.id) || views.get(s.id) !== v) return;
+    if (active(s.id)) {
+      if (v.runId) showTerminalOutput(v);
+      return;
+    }
     try { await attach(v, session(s.id), false, true); } catch (e) { error(e); }
   }, "card-summary", tr("Önceki terminal çıktısını yükle"));
   const recent = button(tr("Son çıktı"), () => {
@@ -1854,6 +1858,59 @@ const TERMINAL_WRITE_CHUNK = 16 * 1024;
 const terminalAttachRequests = new Map();
 const terminalResizeRequests = new Map();
 
+// A read-only viewer has no PTY, clipboard bridge, or subscription. The live
+// terminal stays mounted and continues to acknowledge output in the background.
+function showTerminalOutput(v) {
+  const id = v.card.dataset.id, runId = v.runId;
+  const box = el("div", "terminal-output-history"), nav = el("div", "row history-pagination");
+  const host = el("div", "output-page"), count = el("span", "help");
+  let index = 0, reading = false, closed = false;
+  const ends = [null];
+  const newer = button(tr("Daha yeni"), () => load(index - 1));
+  const older = button(tr("Daha eski"), () => load(index + 1));
+  nav.append(newer, count, older);
+  box.append(nav, host);
+  modal(tr("Önceki çıktı") + " · " + session(id).name, box);
+  const term = new Terminal({
+    disableStdin:true, cursorBlink:false, scrollback:2000, fontSize:13,
+    fontFamily:v.term.options.fontFamily, theme:workflowTheme.terminalTheme(),
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(host);
+  const current = () => !closed && box.isConnected && $("#dialog").open
+    && views.get(id) === v && v.runId === runId && active(id);
+  onDialogLeave(() => { closed = true; term.dispose(); });
+  async function load(page) {
+    if (reading || page < 0 || page >= ends.length || !current()) return;
+    reading = newer.disabled = older.disabled = true;
+    try {
+      const packet = await api("terminal", "output_page", {id, runId, before:ends[page]});
+      if (!current() || packet.runId !== runId) return;
+      // Freeze the upper byte boundary so output arriving while reading
+      // older pages cannot create a gap on the way back to page one.
+      if (page === 0 && ends[0] == null) ends[0] = packet.end;
+      term.reset();
+      fit.fit();
+      await new Promise(resolve => term.write(decode(packet.data || ""), resolve));
+      if (!current()) return;
+      index = page;
+      if (packet.offset > 0 && (ends[page] == null || packet.offset < ends[page]))
+        ends[page+1] = packet.offset;
+      count.textContent = tr("Sayfa {page}", {page:index+1});
+      if (packet.data) term.scrollToBottom();
+      else count.textContent = tr("Henüz çıktı yok.");
+      term.focus();
+    } catch (e) { if (current()) error(e); }
+    finally {
+      reading = false;
+      newer.disabled = !current() || index === 0;
+      older.disabled = !current() || index+1 >= ends.length;
+    }
+  }
+  load(0);
+}
+
 function terminalViewCurrent(v, generation) {
   return views.get(v.card.dataset.id) === v && v.attachGeneration === generation;
 }
@@ -1897,6 +1954,17 @@ async function applyTerminalFrame(term, packet, bytes, write, current = () => tr
       if (!current()) return;
     }
     if (hasSize) resize(packet);
+    if (atomic && packet.scrollback) {
+      // Place the newly scrolled plain rows above the viewport. A screen
+      // repaint must neither duplicate them nor clear existing scrollback.
+      const encode = new TextEncoder();
+      await write(encode.encode("\x1b[?1049l\x1b[r\x1b[0m\x1b[H\x1b[2J"));
+      if (!current()) return;
+      await write(decode(packet.scrollback));
+      if (!current()) return;
+      await write(encode.encode("\r\n".repeat(term.rows-1) + "\x1b[H"));
+      if (!current()) return;
+    }
     let offset = 0;
     for (const change of changes) {
       if (change.offset > offset) await write(bytes.subarray(offset, change.offset));
@@ -1913,7 +1981,7 @@ async function applyTerminalFrame(term, packet, bytes, write, current = () => tr
 function queueTerminalPacket(v, p) {
   if (v.needsSnapshot) return;
   // Count both payload bytes and per-packet overhead, including empty packets.
-  const size = (p.data?.length || 0) + 128;
+  const size = (p.data?.length || 0) + (p.scrollback?.length || 0) + 128;
   if (v.queuedBytes + size > TERMINAL_QUEUE_LIMIT) {
     v.queue.length = 0;
     v.queuedBytes = 0;
@@ -1934,7 +2002,7 @@ function drainTerminalPackets(v) {
   }
   while (v.queue.length && v.ready && !v.outputBusy) {
     const packet = v.queue.shift();
-    v.queuedBytes -= (packet.data?.length || 0) + 128;
+    v.queuedBytes -= (packet.data?.length || 0) + (packet.scrollback?.length || 0) + 128;
     terminalPacket(packet);
   }
 }
@@ -2012,7 +2080,7 @@ async function attach(v, s, screenOnly = false, expanded = false) {
   await applyTerminalFrame(v.term, snapshot, bytes,
     part => writeTerminalBytes(v, part, generation), () => terminalViewCurrent(v, generation));
   if (!terminalViewCurrent(v, generation)) return;
-  v.earlier.hidden = !snapshot.expandable || active(s.id);
+  v.earlier.hidden = v.runId ? !!s.login : !snapshot.expandable;
   v.historyOffset = !v.runId ? snapshot.offset : undefined;
   v.recent.hidden = !expanded || !!v.runId;
   v.host.title = expanded && !v.runId ? tr("Önceki çıktı")
@@ -2204,7 +2272,7 @@ function revealTerminalFocus(v){
   const focused=document.activeElement;
   if(focused?.matches('input,textarea')&&!v.host.contains(focused)){v.focusRequested=false;return;}
   v.focusRequested=false;
-  v.term.scrollToBottom();v.term.refresh(0,v.term.rows-1);v.term.focus();
+  v.term.refresh(0,v.term.rows-1);v.term.focus();
 }
 function fitOne(v) {
   if (v.chatOnly || v.card.hidden || !v.card.isConnected || !v.host.clientWidth || !v.host.clientHeight) return;

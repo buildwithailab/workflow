@@ -2796,6 +2796,52 @@ async function testTerminalMemory() {
     const run = await api("terminal", "start", { id: s.id });
     await page.evaluate(async id => { await window.workflow.refresh(); await attach(window.workflow.views.get(id), session(id)); }, s.id);
     await until(async () => Buffer.from((await api("terminal", "attach", { id: s.id, screenOnly: true })).data, "base64").toString().includes("Ready"), "fixture ready " + s.provider);
+    await page.evaluate(() => setMode("focus"));
+    await page.locator("#session-chat-view").click();
+    await page.locator("#session-terminal-view").click();
+    await until(() => page.evaluate(id => {
+      const v = views.get(id);
+      return v?.ready && !v.chatOnly && v.normalizedScreen && !v.outputBusy && !v.resizeWork;
+    },s.id),"large live reattach " + s.provider);
+    const scroll = () => page.evaluate(id => {
+      const v = views.get(id), b = v.term.buffer.active;
+      return { base:b.baseY, y:b.viewportY, run:v.runId, subscription:v.subscription };
+    },s.id);
+    const initial = await scroll();
+    assert.equal(initial.run,run.runId);
+    assert(initial.base > 100 && initial.base <= 2000);
+    const position = await page.evaluate(id => {
+      const r = views.get(id).host.getBoundingClientRect();
+      return [r.left + r.width/2,r.top + r.height/2];
+    },s.id);
+    await page.mouse.move(...position);
+    await page.mouse.wheel(0,-720);
+    await until(async () => (await scroll()).y < initial.base, "live wheel " + s.provider);
+    const marker = await page.evaluate(id => {
+      const v = views.get(id), b = v.term.buffer.active;
+      const index = Array.from({length:b.baseY},(_,i)=>i).find(i =>
+        b.getLine(i)?.translateToString(true) === "2. generated scroll item");
+      if (index == null) return -1;
+      v.term.scrollToLine(index);
+      return index;
+    },s.id);
+    assert(marker >= 0,"second item retained after Chat " + s.provider);
+    await page.locator("#focus-card").click();
+    await until(() => page.evaluate(id => views.get(id).host.contains(document.activeElement), s.id), "restore focus");
+    assert.equal((await scroll()).y,marker,"Focus keeps the selected row");
+    await page.evaluate(id => views.get(id).earlier.click(),s.id);
+    const viewer = page.locator(".terminal-output-history");
+    const older = viewer.locator(".history-pagination button").last();
+    await until(() => older.isEnabled(),"read-only history loaded");
+    await older.click();
+    await until(() => viewer.locator(".history-pagination button").first().isEnabled(),"previous disk page");
+    await page.locator("#dialog-close").click();
+    const after = await scroll();
+    assert.equal(after.subscription,initial.subscription);
+    assert.equal(after.run,initial.run);
+    assert.equal(after.y,marker);
+    await assert.rejects(api("terminal","output_page",{id:s.id,runId:run.runId+"-stale"}));
+    await page.evaluate(id => views.get(id).term.scrollToBottom(),s.id);
     const input = "synthetic-memory-check";
     await api("terminal", "write", { id: s.id, runId: run.runId, data: input + "\r" });
     await until(async () => Buffer.from((await api("terminal", "attach", { id: s.id, screenOnly: true })).data, "base64").toString().includes("Received: " + input), "fixture interaction " + s.provider);
@@ -2812,6 +2858,8 @@ async function testTerminalMemory() {
       return v.ready && !v.outputBusy && !v.needsSnapshot && !v.queue.length;
     }, s.id), "native screen recovery " + s.provider);
     const screen = await api("terminal", "attach", { id: s.id, screenOnly: true });
+    assert.equal(screen.scrollback,undefined);
+    assert((await scroll()).base > 100,"screen recovery restores history");
     assert.equal(screen.runId, run.runId);
     assert(Buffer.from(screen.data, "base64").toString().includes("Ready"));
     await api("terminal", "stop", { id: s.id, runId: run.runId });

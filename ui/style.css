@@ -3026,6 +3026,15 @@ dialog::backdrop {
   background: var(--shadow-dialog);
   backdrop-filter: blur(3px);
 }
+#dialog:has(.terminal-output-history) {
+  width: min(1180px, 94vw);
+  max-width: 94vw;
+}
+.terminal-output-history .output-page {
+  height: min(58vh, 680px);
+  margin-top: 8px;
+  background: var(--terminal-background);
+}
 #dialog:has(.file-editor) {
   width: min(980px, 94vw);
   max-width: 94vw;

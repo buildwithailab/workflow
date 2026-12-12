@@ -25,7 +25,7 @@ function fixture(provider) {
     views, focusId:selected.id, chatViews, db, scheduleTerminalActivity() {},
     session: () => selected, active: () => db.active.length > 0, activity: new Map(),
     api: async (domain, action, args) => { calls.push({ domain, action, args }); return read(args); },
-    atob: text => Buffer.from(text, 'base64').toString('binary'), Uint8Array, TextDecoder,
+    atob: text => Buffer.from(text, 'base64').toString('binary'), Uint8Array, TextDecoder, TextEncoder,
     setTimeout,
     tr: text => text, fitOne() {}, detectActivity() {}, sync: async () => {}, error: e => errors.push(e),
   });
@@ -88,6 +88,31 @@ test('Chat does not replay hidden output, detaches the correct stream and preser
     await f.attach(f.view,f.selected);
     assert.equal(f.view.recent.hidden,true);
     assert.deepEqual(f.calls.map(c=>c.action),['detach','attach','attach','attach']);
+  }
+});
+
+test('restored history is display-only, counted against the queue and sent once per frame', async () => {
+  for (const provider of ['codex','claude','copilot']) {
+    const f = fixture(provider);
+    f.view.term.rows = 30;
+    const frame = { id:f.selected.id, runId:'one', seq:20, subscription:'stream', frame:0,
+      screen:true, rows:30, cols:100, data:b64('current screen'), scrollback:b64('older row\r\n') };
+    f.setRead(async args => args.subscribe ? frame : true);
+    await f.attach(f.view, f.selected);
+    assert.equal(f.view.earlier.hidden,false);
+    const update = { ...frame, frame:1, seq:21, reset:true, scrollback:b64('new row\r\n') };
+    f.terminalPacket(update);
+    f.terminalPacket(update);
+    await f.idle();
+    const output = f.writes.map(w => w.text);
+    assert.equal(output.filter(t => t === 'older row\r\n').length,1);
+    assert.equal(output.filter(t => t === 'new row\r\n').length,1);
+    assert(output.indexOf('older row\r\n') < output.indexOf('current screen'));
+    assert(!f.view.activityText.includes('new row'));
+    assert.deepEqual(f.calls.map(c => c.action),['attach','ack','ack']);
+    f.queueTerminalPacket(f.view,{...update,scrollback:'x'.repeat(f.limit)});
+    assert(f.view.needsSnapshot);
+    assert.equal(f.view.queuedBytes,0);
   }
 });
 

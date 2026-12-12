@@ -25,6 +25,11 @@ use std::{
 // Limit only the display replay. The complete transcript remains on disk.
 const MAX_TERMINAL_REPLAY: usize = 512 * 1024;
 const TERMINAL_PREVIEW: usize = 32 * 1024;
+const DISPLAY_HISTORY_BYTES: usize = 128 * 1024;
+const DISPLAY_HISTORY_ROWS: usize = 2000;
+// One anchor plus room for a multi-line CSI scroll. Never keep thousands
+// of native cell grids per provider just to restore a renderer.
+const SCROLL_CAPTURE_ROWS: usize = 33;
 const MAX_OSC_BYTES: usize = 16 * 1024;
 const INITIAL_ROWS: u16 = 36;
 const INITIAL_COLS: u16 = 120;
@@ -95,8 +100,82 @@ impl OscGuard {
     }
 }
 
+// Separate from the byte replay: a normalized frame has a complete viewport
+// but no history. Keep only text that actually scrolled off the normal grid.
+#[derive(Default)]
+struct DisplayHistory {
+    lines: VecDeque<String>,
+    bytes: usize,
+    total: u64,
+}
+
+impl DisplayHistory {
+    fn append(&mut self, mut line: String) {
+        line.retain(|c| !c.is_control());
+        self.bytes += line.len() + 2;
+        self.total += 1;
+        self.lines.push_back(line);
+        while self.bytes > DISPLAY_HISTORY_BYTES || self.lines.len() > DISPLAY_HISTORY_ROWS {
+            self.bytes -= self.lines.pop_front().unwrap().len() + 2;
+        }
+    }
+
+    // While processing a read under the screen lock, anchor one row behind
+    // the live grid. vt100 advances a nonzero offset exactly when rows leave
+    // the grid, including implicit wraps. Drawing and cursor reports still
+    // use the live grid. Restore offset zero before any prompt inspection.
+    fn process(&mut self, parser: &mut vt100::Parser, bytes: &[u8], mut observe: impl FnMut(u8, &vt100::Screen)) {
+        let mut was_alt = parser.screen().alternate_screen();
+        parser.screen_mut().set_scrollback(1);
+        for &byte in bytes {
+            parser.process(&[byte]);
+            let screen = parser.screen_mut();
+            let alt = screen.alternate_screen();
+            if !alt {
+                if was_alt {
+                    // Entering the alternate grid clears the normal offset.
+                    screen.set_scrollback(1);
+                } else if screen.scrollback() != 1 {
+                    let count = if screen.scrollback() == 0 {
+                        // No anchor until the very first physical scroll.
+                        screen.set_scrollback(SCROLL_CAPTURE_ROWS);
+                        screen.scrollback()
+                    } else {
+                        screen.scrollback() - 1
+                    };
+                    let mut left = count;
+                    while left > 0 {
+                        screen.set_scrollback(left);
+                        let batch = left.min(usize::from(screen.size().0));
+                        for line in screen.rows(0, u16::MAX).take(batch) {
+                            self.append(line);
+                        }
+                        left -= batch;
+                    }
+                    if count > 0 { screen.set_scrollback(1); }
+                }
+            }
+            was_alt = alt;
+            observe(byte, screen);
+        }
+        parser.screen_mut().set_scrollback(0);
+    }
+
+    fn pending(&self, sent: &mut u64) -> String {
+        let count = self.total.saturating_sub(*sent).min(self.lines.len() as u64) as usize;
+        *sent = self.total;
+        let mut text = String::new();
+        for line in self.lines.iter().skip(self.lines.len() - count) {
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
+        text
+    }
+}
+
 #[derive(Default)]
 struct DisplayStream {
+    sent_rows: u64,
     subscription: String,
     pending: Option<u64>,
     acknowledged: u64,
@@ -209,10 +288,10 @@ fn saved_terminal_window(path: &Path, limit: usize, before: Option<u64>) -> Resu
         let mut parser = vt100::Parser::new(36,120,0);
         parser.process(&display);
         return Ok(json!({"data":B64.encode(parser.screen().state_formatted()),"rows":36,"cols":120,
-            "exited":true,"seq":0,"truncated":true,"offset":offset}));
+            "exited":true,"seq":0,"truncated":true,"offset":offset,"end":end}));
     }
     Ok(json!({"data":B64.encode(display),"exited":true,
-        "seq":0,"truncated":offset != 0,"offset":offset}))
+        "seq":0,"truncated":offset != 0,"offset":offset,"end":end}))
 }
 
 pub struct LiveTerminal {
@@ -223,6 +302,7 @@ pub struct LiveTerminal {
     pub history: Mutex<Vec<u8>>,
     pub seq: Mutex<u64>,
     display: Mutex<DisplayStream>,
+    display_history: Mutex<DisplayHistory>,
     // Byte positions tie viewport changes to the output that used that size.
     geometry: Mutex<VecDeque<(u64, u16, u16)>>,
     submitted: std::sync::atomic::AtomicU64,
@@ -544,14 +624,26 @@ impl LiveTerminal {
             "rows":rows,"cols":cols,"screen":true,"exited":self.exited.load(Ordering::SeqCst),"truncated":true})
     }
 
+    fn display_screen(&self, seq: u64, sent: &mut u64) -> Value {
+        let mut frame = self.snapshot_screen(seq);
+        // A display subscription alone may receive history. Never include it
+        // in screen-only probes used by chat, approvals or provider login.
+        if !self.screen.lock().unwrap().screen().alternate_screen() {
+            let lines = self.display_history.lock().unwrap().pending(sent);
+            if !lines.is_empty() { frame["scrollback"] = json!(B64.encode(lines)); }
+        }
+        frame
+    }
+
     fn subscribe(&self, screen_only: bool) -> Value {
         let seq = self.seq.lock().unwrap();
         let history = self.history.lock().unwrap();
         let screen_only = screen_only || *seq > history.len() as u64
             || self.geometry.lock().unwrap().front().is_none_or(|entry| entry.0 != 0);
+        let mut sent_rows = 0;
         let mut snapshot = if screen_only {
             drop(history);
-            self.snapshot_screen(*seq)
+            self.display_screen(*seq, &mut sent_rows)
         } else {
             self.with_geometry(json!({"runId":self.run_id,"pid":self.pid,"seq":*seq,"data":B64.encode(&*history),
                 "exited":self.exited.load(Ordering::SeqCst),"truncated":false}), 0, *seq)
@@ -559,7 +651,7 @@ impl LiveTerminal {
         let subscription = id();
         *self.display.lock().unwrap() = DisplayStream {
             subscription: subscription.clone(), pending: Some(*seq), acknowledged: *seq, screen_only,
-            frame: 0, dirty: false,
+            frame: 0, dirty: false, sent_rows,
         };
         snapshot["subscription"] = json!(subscription);
         snapshot["frame"] = json!(0);
@@ -579,7 +671,7 @@ impl LiveTerminal {
         }
         let mut packet = if stream.screen_only {
             drop(history);
-            let mut packet = self.snapshot_screen(seq);
+            let mut packet = self.display_screen(seq, &mut stream.sent_rows);
             // A normalized snapshot is always followed by normalized frames.
             // Never append raw bytes to an incomplete UTF-8/CSI snapshot state.
             packet["reset"] = json!(true);
@@ -1221,7 +1313,8 @@ fn spawn_terminal(
         chat_thread: Mutex::new(None),
         provider: provider.to_owned(),
         master: Mutex::new(Some(pair.master)),
-        screen: Mutex::new(vt100::Parser::new(36, 120, 0)),
+        screen: Mutex::new(vt100::Parser::new(36, 120, SCROLL_CAPTURE_ROWS)),
+        display_history: Mutex::default(),
         #[cfg(not(target_os = "macos"))]
         killer: Mutex::new(child.clone_killer()),
         #[cfg(windows)]
@@ -1262,14 +1355,13 @@ fn read_terminal(
                 let mut seq = tt.seq.lock().unwrap();
                 {
                     let mut parser = tt.screen.lock().unwrap();
-                    for byte in &buffer[..n] {
-                        parser.process(&[*byte]);
-                        query.push(*byte);
+                    let mut observe = |byte: u8, screen: &vt100::Screen| {
+                        query.push(byte);
                         if query.len() > 16 {
                             query.remove(0);
                         }
                         if query.ends_with(b"\x1b[6n") {
-                            let (row, col) = parser.screen().cursor_position();
+                            let (row, col) = screen.cursor_position();
                             let _ = tt.input.lock().unwrap().write_bytes(
                                 format!("\x1b[{};{}R", row + 1, col + 1).as_bytes(),
                             );
@@ -1280,6 +1372,14 @@ fn read_terminal(
                         } else if query.ends_with(b"\x1b[>c") {
                             let _ = tt.input.lock().unwrap().write_bytes(b"\x1b[>0;1;0c");
                             query.clear();
+                        }
+                    };
+                    if session_id.is_some() {
+                        tt.display_history.lock().unwrap().process(&mut parser, buffer, observe);
+                    } else {
+                        for &byte in buffer {
+                            parser.process(&[byte]);
+                            observe(byte, parser.screen());
                         }
                     }
                     // A fast turn can redraw straight from the verified draft to the empty composer.
@@ -3498,6 +3598,17 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             }
             Ok(json!(true))
         }
+        "output_page" => {
+            let sid = string(args, "id")?;
+            core.session(sid)?;
+            let _ = string(args, "runId")?;
+            let terminal = get(core, args)?;
+            let log = crate::core::safe_path(&core.directory, &format!("transcripts/{sid}.ansi"))?;
+            let end = args["before"].as_u64().unwrap_or(u64::MAX);
+            let mut page = saved_terminal_window(&log, MAX_TERMINAL_REPLAY, Some(end))?;
+            page["runId"] = json!(terminal.run_id);
+            Ok(page)
+        }
         "attach" => {
             let sid=string(args,"id")?;
             core.session(sid)?;
@@ -3704,7 +3815,8 @@ mod tests {
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),
             input:Mutex::new(TerminalInput { writer:Box::new(std::io::sink()),revision:0,chat_pasting:false,chat_pending:false,
                 terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None }),
-            chat_thread:Mutex::new(None),provider:provider.into(),master:Mutex::new(None),screen:Mutex::new(vt100::Parser::new(36,120,0)),
+            chat_thread:Mutex::new(None),provider:provider.into(),master:Mutex::new(None),screen:Mutex::new(vt100::Parser::new(36,120,SCROLL_CAPTURE_ROWS)),
+            display_history:Mutex::default(),
             #[cfg(not(target_os = "macos"))] killer:Mutex::new(Box::new(TestKiller)),
             #[cfg(windows)] job:Mutex::new(None),
             #[cfg(target_os = "macos")] group:Mutex::new(None),
@@ -3712,7 +3824,9 @@ mod tests {
     }
     fn feed_memory_terminal(terminal: &LiveTerminal, data: &[u8]) {
         let mut seq=terminal.seq.lock().unwrap();
-        terminal.screen.lock().unwrap().process(data);
+        let mut parser=terminal.screen.lock().unwrap();
+        terminal.display_history.lock().unwrap().process(&mut parser, data, |_,_| {});
+        drop(parser);
         let mut history=terminal.history.lock().unwrap();
         history.extend_from_slice(data);
         if history.len()>MAX_TERMINAL_REPLAY { let discard=history.len()-MAX_TERMINAL_REPLAY; history.drain(..discard); }
@@ -3961,6 +4075,61 @@ mod tests {
             assert!(!terminal.display.lock().unwrap().acknowledge(token,5,0));
             assert!(terminal.display.lock().unwrap().acknowledge(token,packet["seq"].as_u64().unwrap(),1));
             assert!(terminal.display_packet(*terminal.seq.lock().unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn display_history_tracks_only_scrolled_rows_and_never_changes_prompts() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            change_geometry(&terminal, 6, 40);
+            let output = (0..80).map(|i| format!("\x1b[32m{i} · generated ✓\x1b[0m\r\n")).collect::<String>();
+            for chunk in output.as_bytes().chunks(7) {
+                feed_memory_terminal(&terminal, chunk);
+                assert_eq!(terminal.screen.lock().unwrap().screen().scrollback(), 0);
+            }
+            let probe = terminal.screen_snapshot();
+            assert!(probe.get("scrollback").is_none());
+            let first = terminal.subscribe(true);
+            assert_eq!(probe["data"], first["data"]);
+            let rows = |packet: &Value| String::from_utf8(B64.decode(packet["scrollback"].as_str().unwrap()).unwrap()).unwrap();
+            let expected = (0..75).map(|i| format!("{i} · generated ✓\r\n")).collect::<String>();
+            assert_eq!(rows(&first), expected);
+            let next = |prev: &Value, data: &[u8]| {
+                feed_memory_terminal(&terminal, data);
+                assert!(terminal.display.lock().unwrap().acknowledge(
+                    first["subscription"].as_str().unwrap(), prev["seq"].as_u64().unwrap(), prev["frame"].as_u64().unwrap()));
+                terminal.display_packet(*terminal.seq.lock().unwrap()).unwrap()
+            };
+            let repaint = next(&first, b"\rReady > ");
+            assert!(repaint.get("scrollback").is_none());
+            let update = next(&repaint, b"\r\nnew\r\n");
+            assert_eq!(rows(&update), "75 · generated ✓\r\n76 · generated ✓\r\n");
+            let alt = next(&update, b"\x1b[?1049hother\r\nother\r\nother\r\nother\r\nother\r\nother\r\nother");
+            assert!(alt.get("scrollback").is_none());
+            let back = next(&alt, b"\x1b[?1049l");
+            assert!(back.get("scrollback").is_none());
+            assert_eq!(rows(&terminal.subscribe(true)), expected + &rows(&update));
+        }
+    }
+
+    #[test]
+    fn normalized_subscriptions_restore_bounded_text_after_replay_overflow() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            feed_memory_terminal(&terminal, &vec![b'x'; MAX_TERMINAL_REPLAY+1]);
+            feed_memory_terminal(&terminal, b"\r\n2. generated marker\r\n");
+            feed_memory_terminal(&terminal, &b"later\r\n".repeat(90));
+            let frame = terminal.subscribe(false);
+            let text = B64.decode(frame["scrollback"].as_str().unwrap()).unwrap();
+            assert!(text.len() <= DISPLAY_HISTORY_BYTES);
+            assert_eq!(String::from_utf8(text).unwrap().matches("2. generated marker").count(), 1);
+            assert!(terminal.snapshot().get("scrollback").is_none());
+            assert!(terminal.login_snapshot(0).get("scrollback").is_none());
+            feed_memory_terminal(&terminal, &b"newer\r\n".repeat(DISPLAY_HISTORY_ROWS + 100));
+            let history = terminal.display_history.lock().unwrap();
+            assert_eq!(history.lines.len(), DISPLAY_HISTORY_ROWS);
+            assert!(history.lines.iter().all(|line| line == "newer"));
         }
     }
 

@@ -358,6 +358,7 @@ const english = {
   "Terminal görüntüsü yüklenemedi. Oturumu yeniden seç.": "The terminal view could not be loaded. Select the session again.",
   "Tarayıcı sekmesi kapandı. Sayfayı geri getirmek için Yenile’ye bas.": "The tab stopped responding. Click Reload to restore the page.",
   "Önceki çıktı": "Earlier output",
+  "Henüz çıktı yok.": "No output yet.",
   "Son çıktı": "Latest output",
   "Önceki terminal çıktısını yükle": "Load earlier terminal output",
   "Son terminal çıktısı gösteriliyor. Tam geçmiş diskte korunuyor.": "Showing recent terminal output. Full history is preserved on disk.",
