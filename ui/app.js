@@ -1186,12 +1186,24 @@ async function refreshProviderUsage(id, accountId = defaultAccount, force = fals
       refreshProviderUsage(id, accountId);
   }
 }
-async function refreshProviderUsageAll() {
+async function refreshProviderUsageAll(include = () => true) {
   const expanded=!$("#providers-section").hidden;
-  const entries=providers.filter(provider=>provider.installed).flatMap(provider=>provider.accounts
+  const entries=providers.filter(provider=>provider.installed && include(provider.id)).flatMap(provider=>provider.accounts
     .filter(account=>expanded||account.id===defaultAccount||account.verified||isConnected(account))
     .map(account=>({provider,account})));
   await Promise.allSettled(entries.map(({provider,account})=>refreshProviderUsage(provider.id,account.id)));
+}
+let usagePollTimers = [];
+function restartUsagePolling(commands = db.preferences?.providerUsageCommands) {
+  usagePollTimers.forEach(timer => clearInterval(timer));
+  const command = commands?.claude?.command;
+  const customClaude = typeof command === "string" && !!command.trim();
+  const poll = (minutes, include) => setInterval(() => {
+    if (document.visibilityState === "visible")
+      refreshProviderUsageAll(include).catch(() => {});
+  }, minutes * 60_000);
+  usagePollTimers = [poll(2, id => !customClaude || id !== "claude")];
+  if (customClaude) usagePollTimers.push(poll(5, id => id === "claude"));
 }
 async function scanProviders() {
   const found = await api("app", "providers");
@@ -3031,6 +3043,7 @@ async function openUsageCommands(back = null) {
     command.spellcheck = false;
     command.placeholder = tr("Boş: otomatik sorgu");
     section.append(el("strong", "", name), field(tr("Komut türü"), kind), field(tr("Kota komutu"), command));
+    if (provider === "claude") section.append(el("p", "help", tr("Claude Code için özel kota sorgusu pencere görünürken 5 dakikada bir çalışır. Sağlayıcı içi komutlarda Claude’un hazır olması için 45 saniye, yanıt için 25 saniye beklenir.")));
     fields.push({ provider, kind, command }); box.append(section);
   }
   const help = el("details", "quota-command-help");
@@ -3045,6 +3058,7 @@ async function openUsageCommands(back = null) {
     await api("app", "usage_commands_save", { commands });
     usageConfigurationRevision++;
     for (const provider of providers) for (const account of provider.accounts) account.usage = undefined;
+    restartUsagePolling(commands);
     await window.workflow.refresh();
     toast(tr("Kota komutları kaydedildi."));
     refreshProviderUsageAll().catch(error);
@@ -6158,6 +6172,7 @@ async function initialize() {
   previews = await api("preview", "list").catch(() => ({}));
   await initializeNotifications();
   for (const [id, view] of views) paintPreview(id, view);
+  restartUsagePolling();
   await scanProviders();
   setMode(mode);
   await openPanel(panel, false);
@@ -6213,10 +6228,6 @@ initVerificationControls();
 initSessionUsage();
 initSidebarTools();
 initialize().catch(error);
-setInterval(() => {
-  if (document.visibilityState === "visible")
-    refreshProviderUsageAll().catch(() => {});
-}, 120000);
 
 window.addEventListener("keydown", (e) => {
   if (

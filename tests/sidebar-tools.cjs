@@ -69,7 +69,7 @@ test("toolbar summary preserves primary measured window order without averaging 
 
 test("closed provider view refreshes all installed known accounts independently of the selected session",async()=>{
   const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
-  const method=app.slice(app.indexOf("async function refreshProviderUsageAll()"),app.indexOf("async function scanProviders()"));
+  const method=app.slice(app.indexOf("async function refreshProviderUsageAll("),app.indexOf("async function scanProviders()"));
   const providers=["codex","claude","copilot"].map(id=>({id,installed:true,accounts:[{id:"default"},{id:"managed",verified:true}]}));
   for(const provider of providers) {
     const calls=[],selected={provider,account:provider.accounts[1]};let hidden=true;
@@ -79,6 +79,44 @@ test("closed provider view refreshes all installed known accounts independently 
     calls.length=0;hidden=false;await vm.runInContext("refreshProviderUsageAll()",context);assert.equal(calls.length,6);
     calls.length=0;hidden=true;context.session=()=>null;await vm.runInContext("refreshProviderUsageAll()",context);assert.equal(calls.length,6);
   }
+});
+
+test("custom Claude quotas use a separate five-minute timer and preserve on-demand refresh",async()=>{
+  const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
+  const methods=app.slice(app.indexOf("async function refreshProviderUsageAll("),app.indexOf("async function scanProviders()"));
+  const timers=new Map(), calls=[];
+  const commands={codex:{command:"/sample"},claude:{command:"/sample"},copilot:{command:"/sample"}};
+  const providers=Object.keys(commands).map(id=>({id,installed:true,accounts:[{id:"default"},{id:"managed",verified:true}]}));
+  const document={visibilityState:"visible"};
+  const context=vm.createContext({
+    providers,document,db:{preferences:{providerUsageCommands:commands}},defaultAccount:"default",
+    $:()=>({hidden:true}),refreshProviderUsage:(id,account)=>calls.push(id+"-"+account),
+    setInterval(fn,ms){timers.set(fn,ms);return fn;},clearInterval:fn=>timers.delete(fn)
+  });
+  vm.runInContext(methods,context);
+  const restart=()=>vm.runInContext("restartUsagePolling()",context);
+  const tick=async minute=>{
+    calls.length=0;
+    for(const [fn,ms] of timers)if((minute*60000)%ms===0)fn();
+    await new Promise(resolve=>setImmediate(resolve));
+    return [...calls].sort();
+  };
+  const all=providers.flatMap(p=>p.accounts.map(a=>p.id+"-"+a.id)).sort();
+  const claude=all.filter(k=>k.startsWith("claude-")),others=all.filter(k=>!k.startsWith("claude-"));
+  restart();restart();
+  assert.deepEqual([...timers.values()].sort(),[120000,300000]);
+  for(let minute=1;minute<=10;minute++)
+    assert.deepEqual(await tick(minute),minute===10?all:minute===5?claude:minute%2===0?others:[]);
+  document.visibilityState="hidden";
+  assert.deepEqual(await tick(20),[]);
+  await vm.runInContext("refreshProviderUsageAll()",context);
+  assert.deepEqual(calls.sort(),all);
+  document.visibilityState="visible";
+  // A settings save can precede the next workspace snapshot.
+  vm.runInContext('restartUsagePolling({claude:{command:"  "}})',context);
+  assert.deepEqual([...timers.values()],[120000]);
+  assert.deepEqual(await tick(2),all);
+  assert.deepEqual(await tick(5),[]);
 });
 
 test("native popover focus restoration cannot recursively reopen or show the quota",()=>{
@@ -106,7 +144,7 @@ test("a late connection-status read cannot restore the state from before logout"
 
 test("account quota requests survive session switches and do not refetch or discard measured results",async()=>{
   const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
-  const refresh=app.slice(app.indexOf("async function refreshProviderUsage(id"),app.indexOf("async function refreshProviderUsageAll()"));
+  const refresh=app.slice(app.indexOf("async function refreshProviderUsage(id"),app.indexOf("async function refreshProviderUsageAll("));
   for(const id of ["codex","claude","copilot"]) {
     const provider={id,installed:true,executable:"generated"},account={id:"default",usageScope:"first",usage:{state:"ready",windows:[{remainingPercent:10}]}};
     provider.accounts=[account];

@@ -585,7 +585,8 @@ fn quota_terminal(provider:&str)->io::Result<()> {
     };
     fs::write(directory.join(format!("quota-process-{provider}.txt")),std::process::id().to_string())?;
     if directory.join("quota-delayed-fixture").is_file() {
-        std::thread::sleep(std::time::Duration::from_secs(22));
+        // Cross the legacy 25-second readiness limit only for Claude.
+        std::thread::sleep(std::time::Duration::from_secs(if provider == "claude" { 27 } else { 22 }));
     }
     if directory.join("quota-stale-fixture").is_file() {
         let values=fs::read_to_string(directory.join("quota-values.txt"))?;

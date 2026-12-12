@@ -1008,7 +1008,7 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
         let mut initial_quota = None;
         let mut measurement_changed = false;
         loop {
-            if usage_probe_expired(start,command_started,Instant::now()){bail!(if sent {crate::custom_usage::COMMAND_TIMED_OUT} else {crate::custom_usage::READY_TIMED_OUT});}
+            if usage_probe_expired(provider,start,command_started,Instant::now()){bail!(if sent {crate::custom_usage::COMMAND_TIMED_OUT} else {crate::custom_usage::READY_TIMED_OUT});}
             let seq=terminal.seq.lock().unwrap();
             if *seq>crate::custom_usage::LIMIT as u64 {bail!("Özel kota sorgusu çıktısı çok büyük.");}
             let parser=terminal.screen.lock().unwrap();
@@ -1063,10 +1063,14 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
     let _=output.join();result
 }
 
-fn usage_probe_expired(start:Instant,command_started:Option<Instant>,now:Instant)->bool {
-    // Startup/plugin discovery cannot consume the command's entire result budget.
-    now.duration_since(command_started.unwrap_or(start))>Duration::from_secs(25)
-        || now.duration_since(start)>Duration::from_secs(50)
+fn usage_probe_expired(provider: &str, start: Instant, command_started: Option<Instant>, now: Instant) -> bool {
+    // Claude can take longer to load project plugins before the first prompt.
+    let readiness = Duration::from_secs(if provider == "claude" { 45 } else { 25 });
+    let response = Duration::from_secs(25);
+    match command_started {
+        None => now.duration_since(start) > readiness,
+        Some(sent) => now.duration_since(sent) > response || now.duration_since(start) > readiness + response,
+    }
 }
 
 type SpawnedTerminal = (
@@ -3599,11 +3603,15 @@ mod tests {
 
     #[test]
     fn usage_startup_and_result_have_separate_bounded_budgets() {
-        let start=Instant::now();let sent=start+Duration::from_secs(23);
-        assert!(!usage_probe_expired(start,Some(sent),start+Duration::from_secs(28)));
-        assert!(usage_probe_expired(start,None,start+Duration::from_secs(26)));
-        assert!(usage_probe_expired(start,Some(sent),start+Duration::from_secs(49)));
-        assert!(usage_probe_expired(start,Some(start+Duration::from_secs(30)),start+Duration::from_secs(51)));
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for (provider, ready) in [("claude", 45), ("codex", 25), ("copilot", 25)] {
+            assert!(!usage_probe_expired(provider, start, None, at(ready)));
+            assert!(usage_probe_expired(provider, start, None, at(ready + 1)));
+            assert!(!usage_probe_expired(provider, start, Some(at(ready)), at(ready + 25)));
+            assert!(usage_probe_expired(provider, start, Some(at(1)), at(27)));
+            assert!(usage_probe_expired(provider, start, Some(at(ready + 1)), at(ready + 26)));
+        }
     }
     #[cfg(not(target_os = "macos"))]
     #[derive(Debug)]

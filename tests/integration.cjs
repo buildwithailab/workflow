@@ -2364,6 +2364,7 @@ async function testCustomUsage() {
   await page.locator("#dialog").waitFor({ state: "hidden" });
   const saved = await api("app", "usage_commands_read");
   assert.equal(saved.claude.command, "/usage-fixture:spend");
+  assert.equal(await page.evaluate(() => usagePollTimers.length), 2, "saving the Claude command activates separate polling without a restart");
   assert.equal(saved.copilot.command, "");
   const result = await api("app", "provider_usage", { provider: "claude" });
   assert.equal(result.source, "custom"); assert.equal(result.windows[0].spent, spent); assert.equal(result.windows[0].budget, budget);
@@ -2396,7 +2397,7 @@ async function testCustomUsage() {
         const delayed=await api("app","provider_usage",{provider,refresh:true});
         assert.equal(delayed.state,"ready","slow startup leaves a fresh bounded command result budget");
         assert.equal(delayed.windows[0].remainingPercent,75);
-        assert(Date.now()-delayedStart>=26000,"the combined startup and command genuinely exceed the old shared budget");
+        assert(Date.now()-delayedStart>=31000,"Claude accepts a command after 27 seconds of startup and 4 seconds of processing");
       } finally {fs.rmSync(path.join(folder,"quota-delayed-fixture"),{force:true});}
     }
     for(const kind of ["changed","identical","partial"]) {

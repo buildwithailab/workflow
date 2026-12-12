@@ -236,6 +236,7 @@ const english = {
   "Desteklenen çıktı biçimleri": "Supported output formats",
   "Sağlayıcı içi komut / ile başlar. Açık oturumlarına yazılmaz; giriş veya izin soruları otomatik yanıtlanmaz. Sistem komutu Windows’ta PowerShell, macOS’ta sh ile çalışır.": "Provider commands start with /. They are not sent to open sessions; sign-in or permission prompts are never answered automatically. System commands run with PowerShell on Windows and sh on macOS.",
   "Çıktı Spend ve Budget satırları veya JSON olmalı. Komut en fazla 25 saniye çalışır. Parola ve anahtarları komuta yazma; hesabının mevcut ortamını kullan.": "Output must contain Spend and Budget lines or JSON. Commands run for at most 25 seconds. Use your account's existing environment rather than writing passwords or keys in the command.",
+  "Claude Code için özel kota sorgusu pencere görünürken 5 dakikada bir çalışır. Sağlayıcı içi komutlarda Claude’un hazır olması için 45 saniye, yanıt için 25 saniye beklenir.": "Custom Claude Code quota queries run every 5 minutes while the window is visible. For slash commands, Workflow waits up to 45 seconds for Claude to be ready and 25 seconds for a response.",
   "Kota komutları kaydedildi.": "Quota commands saved.",
   "Özel kota sorgusu başarısız. Komutu ve sağlayıcı girişini kontrol et.": "Custom quota query failed. Check the command and provider sign-in.",
   "Özel kota sorgusu zaman aşımına uğradı.": "Custom quota query timed out.",
