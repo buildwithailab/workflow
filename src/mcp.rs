@@ -228,7 +228,10 @@ pub(crate) fn status(core: &Core, sid: &str) -> Result<Value> {
     });
     let requested = enabled && current.is_some_and(|v| v["runId"] == live.run_id && v["catalogRequested"] == true);
     let mut out=json!({"enabled":enabled,"running":true,"catalogRequested":requested});
-    if enabled {out["restFallback"]=json!(crate::rest_fallback::status(core,sid,&live.run_id));}
+    if enabled {
+        out["restFallback"]=json!(crate::rest_fallback::status(core,sid,&live.run_id));
+        out["browserAccess"]=json!(browser::agent_access(&session));
+    }
     saved_copilot_preference(core,&session,&mut out);
     Ok(out)
 }
@@ -417,7 +420,7 @@ async fn call(core:&Arc<Core>,source:&str,run:&str,method:&str,args:Value)->Resu
     if let Err(error)=&result{crate::diagnostics::api_error("mcp",method,error.as_ref(),started.elapsed());}
     result
 }
-async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, mut args: Value) -> Result<Value> {
+async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, args: Value) -> Result<Value> {
     if method=="connection_request"{let(core,source,run)=(core.clone(),source.to_owned(),run.to_owned());return tauri::async_runtime::spawn_blocking(move||crate::atlassian::request_tool(&core,&source,&run,&args,None)).await.context("API işlemi tamamlanamadı.")?;}
     if method=="connection_capabilities"{return crate::connections::capabilities(core,source,run).await;}
     if method=="bitbucket_git_push"{
@@ -433,24 +436,7 @@ async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, mut
         return crate::verification::tool(core, source, run, method, &args);
     }
     if method.starts_with("browser_") {
-        if core.session(source)?["browserAccess"] == false {
-            bail!("Bu oturumun tarayıcı erişimi kapalı")
-        };
-        if !args.is_object() {
-            args = json!({})
-        }
-        args["sessionId"] = json!(source);
-        let action = match method {
-            "browser_open" => "open",
-            "browser_read" => "read",
-            "browser_action" => "action",
-            "browser_assert" => "assert",
-            _ => bail!("Tarayıcı aracı bulunamadı"),
-        };
-        if action == "open" && args["newTab"].is_null() {
-            args["newTab"] = json!(true)
-        }
-        return browser::agent_action(core, source, action, &args).await;
+        return browser::agent_tool(core, source, method, args, browser::AgentRoute::Mcp).await;
     }
     match method {
         #[cfg(any(windows, target_os = "macos"))]

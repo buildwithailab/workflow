@@ -1,6 +1,120 @@
 "use strict";
 const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
 const cp = require("node:child_process"), crypto = require("node:crypto");
+const http = require("node:http");
+
+// Generated loopback page. The delayed assertion signals when the webview is
+// actually reading the page, so toggling access is not a timing guess.
+async function testEmbeddedBrowser({api, sessions, until, setting}) {
+  let observed = false, release;
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cache-Control","no-store");
+    if(req.url==="/observed") {
+      observed=true;
+      release=()=>res.end("complete");
+      return;
+    }
+    res.setHeader("Content-Type","text/html; charset=utf-8");
+    res.end('<!doctype html><title>Generated page</title><input type="text"><button>Save</button><p>Ready</p>'+
+      '<script>let count=0;document.querySelector("button").onclick=()=>{document.querySelector("p").textContent=document.querySelector("input").value+" "+(++count)};'+
+      'if(location.search==="?delay"){let reading=false;Object.defineProperty(document.body,"innerText",{get(){'+
+      'const text=new String(document.querySelector("p").textContent);text.includes=needle=>{'+
+      'if(needle==="complete"&&!reading){reading=true;fetch("/observed").then(r=>r.text()).then(t=>document.querySelector("p").textContent=t)}'+
+      'return String(text).includes(needle)};return text}})}</script>');
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const url="http://127.0.0.1:"+server.address().port+"/";
+  try {
+    for(const s of sessions) {
+      const {send,provider}=s;
+      const opened=await send({name:"browser_open",args:{url}});
+      assert.equal(opened.code,0,provider+" embedded open");
+      assert.equal(opened.result.mode,"embedded");
+      s.tab=opened.result.id;assert(s.tab);
+    }
+    for(const [index,s] of sessions.entries()) {
+      const {send,provider,id,tab:pageId}=s, peer=sessions[(index+1)%sessions.length];
+      const call=(name,args={})=>send({name,args});
+      const permission=browserAccess=>api("app","session_patch",{id,browserAccess});
+      const cap=(await call("connection_capabilities")).result;
+      assert.equal(cap.browser.enabled,true);
+      assert.deepEqual(cap.tools.browser_open.properties.mode.enum,["embedded"]);
+      for(const name of ["browser_read","browser_action","browser_assert"])assert(cap.tools[name]);
+      const read=await until(async()=>{
+        const result=(await call("browser_read")).result;
+        return result?.elements?.some(e=>e.text==="Save") && result;
+      },provider+" fallback page is readable");
+      assert(read.contentIsUntrusted);assert.equal(read.pageId,pageId);
+      const background=(await call("browser_read",{pageId,screenshot:true})).result;
+      assert(background?.text.includes("Ready") && background.elements.length>=2,provider+" background read preserves content");
+      assert(background.screenshot?.startsWith("data:image/png;base64,")||background.screenshotUnavailable===true);
+      await api("browser","viewport",{pageId,sessionId:id,x:450,y:130,width:650,height:540,visible:true});
+      const snapshot=await until(async()=>{
+        const info=(await call("browser_read",{pageId,screenshot:true})).result;
+        return info?.screenshot?.startsWith("data:image/png;base64,")&&info;
+      },provider+" visible embedded screenshot",15000);
+      await api("browser","hide",{sessionId:id});
+      const input=snapshot.elements.find(e=>e.tag==="input"),button=snapshot.elements.find(e=>e.text==="Save");
+      const body="Generated "+crypto.randomUUID();
+      const act={name:"browser_action",args:{pageId,action:"click",documentId:snapshot.documentId,ref:button.ref}};
+      const stale=await call("browser_action",{...act.args,documentId:read.documentId});
+      assert.equal(stale.code,1);assert.equal(stale.automaticRetry,false);
+      assert((await call("browser_action",{pageId,action:"fill",documentId:snapshot.documentId,ref:input.ref,text:body})).result.done);
+      assert((await send(act)).result.done);
+      const check={pageId,check:"text_contains",expected:body+" 1"};
+      assert((await call("browser_assert",check)).result.passed,"click fired exactly once");
+      const failed=await call("browser_assert",{...check,expected:body+" 2",timeoutMs:0});
+      assert.equal(failed.code,1);assert.equal(failed.result.passed,false);
+      const trace=await api("browser","trace",{sessionId:id});
+      assert(trace.some(step=>step.kind==="assert"&&step.passed));
+      assert(trace.some(step=>step.kind==="assert"&&!step.passed));
+      for(const [name,args] of [
+        ["browser_open",{url,mode:"chrome"}],["browser_open",{url:"file:///invalid"}],
+        ["browser_read",{sessionId:peer.id,pageId:peer.tab}],["browser_read",{pageId:peer.tab}],
+        ["browser_open",{url,newTab:false,pageId:peer.tab}],["browser_action",{...act.args,pageId:peer.tab}],
+        ["browser_assert",{...check,pageId:peer.tab}],["browser_close",{pageId}]
+      ])assert.equal((await call(name,args)).code,1,provider+" disallowed "+name);
+      assert.equal((await send({name:"browser_read",args:{pageId:peer.tab},wrongRun:peer.run})).code,1);
+      await permission(false);
+      assert.equal((await s.state()).browserAccess,false);
+      const restricted=(await call("connection_capabilities")).result;
+      assert.equal(restricted.browser.enabled,false);assert.equal(Object.keys(restricted.tools).length,17);
+      for(const name of ["browser_open","browser_read","browser_action","browser_assert"])
+        assert(!restricted.tools[name]);
+      assert.equal((await call("bitbucket_list_repositories")).code,0,"browser permission does not affect saved services");
+      assert.equal((await call("browser_open",{url})).code,1);
+      assert.equal((await call("browser_read",{pageId})).code,1);
+      assert.equal((await send(act)).code,1);
+      assert.equal((await call("browser_assert",check)).code,1);
+      assert.equal((await peer.send({name:"browser_read"})).code,0);
+      await permission(true);
+      assert.equal((await call("browser_assert",check)).code,0);
+      assert.equal((await api("browser","tabs",{sessionId:id})).tabs.length,1);
+      assert.equal((await api("terminal","attach",{id})).runId,s.run);
+      console.log("PASS "+provider+" fallback embedded open/read/screenshot/fill/click/assert, stale document, tab isolation and permission");
+    }
+    const {send,id}=sessions[0];
+    const delayed=(await send({name:"browser_open",args:{url:url+"?delay"}})).result;
+    assert(!observed);
+    const pending=send({name:"browser_assert",args:{pageId:delayed.id,check:"text_contains",expected:"complete",timeoutMs:8000}});
+    await until(()=>observed,"embedded assertion in flight",6000);
+    for(const browserAccess of [false,true]) {
+      await api("app","session_patch",{id,browserAccess});
+      assert.equal((await sessions[0].state()).browserAccess,browserAccess);
+    }
+    release();release=null;
+    const blocked=await pending;
+    assert.equal(blocked.code,1);assert(!blocked.result);assert.equal(blocked.automaticRetry,false);
+    await setting(false);
+    assert.equal((await send({name:"browser_read"})).code,1);
+    await setting(true);
+    assert.equal((await send({name:"browser_read"})).code,0);
+    console.log("PASS browser revocation drops a pending result across re-enable and honors the global switch");
+  } finally {
+    release?.();
+    server.closeAllConnections?.();server.close();
+  }
+}
 
 module.exports = async function restFallback({api, page, data, project, projectId, until, requests, key, pageId, secrets, mcp, hold, release}) {
   const setting = enabled => api("atlassian", "rest_fallback", enabled === undefined ? {} : {enabled});
@@ -55,6 +169,7 @@ module.exports = async function restFallback({api, page, data, project, projectI
     }
     assert.equal(requests.length,beforeDisabled,"turning off blocks every provider before HTTP");
     await toggle(true);
+    await testEmbeddedBrowser({api,sessions,until,setting});
     for (const [index,s] of sessions.entries()) {
       const {send, state, provider}=s;
       assert.equal((await state()).restFallback,"available");
@@ -63,9 +178,9 @@ module.exports = async function restFallback({api, page, data, project, projectI
       assert.equal(cap.result.transport,"rest");
       assert.equal(cap.result.services.length,5);
       assert(cap.result.services.every(v=>v.configured));
-      assert.equal(Object.keys(cap.result.tools).length,17);
+      assert.equal(Object.keys(cap.result.tools).length,21);
       const before=requests.length;
-      for (const name of ["database_sql","bitbucket_git_push","teams_send_message","browser_open"]) {
+      for (const name of ["database_sql","bitbucket_git_push","teams_send_message","browser_eval"]) {
         assert(!cap.result.tools[name]);
         assert.equal((await send({name})).code,1);
       }
@@ -93,6 +208,8 @@ module.exports = async function restFallback({api, page, data, project, projectI
       }
       assert.equal(await send({action:"connect"}),true);
       await until(async()=>(await state()).restFallback==="standby","MCP owns tool routing");
+      assert.equal((await send({name:"browser_read"})).code,1);
+      assert((await mcp(s.id,"browser_read",{pageId:s.tab})).result.documentId);
       const count=requests.length;
       assert.equal((await send(jira)).code,1);
       assert.equal(requests.length,count,"active MCP prevents fallback");
@@ -103,6 +220,7 @@ module.exports = async function restFallback({api, page, data, project, projectI
       assert.equal((await send(jira)).code,1);
       assert.equal(await send({action:"disconnect"}),true);
       await until(async()=>(await state()).restFallback==="available","fallback after adapter exit");
+      assert.equal((await send({name:"browser_read",args:{pageId:s.tab}})).code,0);
       assert.equal((await state()).catalogRequested,true,"historic catalog evidence is preserved");
       const equivalent={...mutation,path:"/"+mutation.path,headers:{},query:{},download:true};
       assert.equal((await send({name:"connection_request",args:equivalent})).code,1);

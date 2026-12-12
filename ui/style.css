@@ -854,6 +854,46 @@ body.no-left .sidebar {
   flex: 1;
   overflow: auto;
 }
+.list-search {
+  position: relative;
+  min-width: 0;
+  color: var(--muted);
+}
+.list-search::before,
+.list-search::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: 10px;
+  top: calc(50% - 6px);
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
+.list-search::after {
+  left: 18px;
+  top: calc(50% + 3px);
+  width: 5px;
+  height: 1.5px;
+  transform: rotate(45deg);
+  background: currentColor;
+  border: none;
+  border-radius: 2px;
+}
+.list-search input {
+  appearance: none;
+  width: 100%;
+  height: 30px;
+  padding: 4px 8px 4px 30px;
+  font-size: 12px;
+  background: transparent;
+  border-color: var(--line);
+}
+.list-search input::-webkit-search-decoration { display: none; }
+.list-search:focus-within { color: var(--accent); }
+.list-search input:focus { background: var(--input); }
+.session-search { flex: none; margin: 0 1px 6px; }
 .session-list-heading button.icon {
   width: 24px;
   height: 26px;

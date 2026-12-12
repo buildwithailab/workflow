@@ -79,8 +79,8 @@ async function updateNotificationContext(force = false) {
   }
 }
 
-function notificationProjectBadge(id) {
-  const entries = notificationEntries().filter(entry => entry.projectId === id);
+function notificationProjectBadge(id, notices) {
+  const entries = notices.filter(entry => entry.projectId === id);
   if (!entries.length) return null;
   const waiting = entries.filter(entry => entry.kind !== "completed").length;
   const badge = el("span", "project-attention", waiting ? "!" : "✓");

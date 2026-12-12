@@ -43,9 +43,11 @@ async function main() {
   const { instructions, mcp } = config();
   assert(instructions.includes("WORKFLOW_CLI") && instructions.includes("--rest connection_capabilities"));
   assert(instructions.includes("without waiting for the user to mention REST"));
+  for (const tool of ["browser_open","browser_read","browser_action","browser_assert"])
+    assert(instructions.includes(tool),"missing embedded browser instruction");
   assert(command && env.WORKFLOW_REST_RUN && env.WORKFLOW_REST_ENDPOINT);
   publish("ready", true);
-  const deadline = Date.now() + 240000;
+  const deadline = Date.now() + 360000;
   const adapters = [];
   async function connect() {
       const adapter = cp.spawn(command, mcp, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });

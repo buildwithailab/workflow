@@ -1,6 +1,6 @@
-//! Optional, process-bound REST commands for providers without a live Workflow MCP.
+//! Process-bound service and embedded browser commands without a live Workflow MCP.
 //! The helper never opens a profile, reads a lease or handles a service credential.
-use crate::{atlassian, core::*, git_push::channel, terminal::LiveTerminal};
+use crate::{atlassian, browser, core::*, git_push::channel, terminal::LiveTerminal};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -237,6 +237,7 @@ pub(crate) struct Access {
     terminal: Arc<LiveTerminal>,
     peer: u32,
     generation: u64,
+    browser_revocations: u64,
 }
 impl Access {
     fn authorize(core: &Core, run: &str, peer: u32) -> Result<Self> {
@@ -257,12 +258,17 @@ impl Access {
         }
         let access = Self {
             sid,
+            browser_revocations: terminal.browser_revocations.load(Ordering::SeqCst),
             terminal,
             peer,
             generation,
         };
         access.check(core)?;
         Ok(access)
+    }
+    fn browser_enabled(&self, core: &Core) -> Result<bool> {
+        Ok(browser::agent_access(&core.session(&self.sid)?)
+            && self.terminal.browser_revocations.load(Ordering::SeqCst) == self.browser_revocations)
     }
     pub(crate) fn check(&self, core: &Core) -> Result<()> {
         if core.rest.generation.load(Ordering::SeqCst) != self.generation
@@ -327,6 +333,46 @@ pub(crate) fn before_send(
 fn supported(name: &str) -> bool {
     matches!(name, "connection_capabilities" | "connection_request")
         || crate::connections::is_service_read(name)
+        || browser::agent_method(name).is_some()
+}
+
+fn schemas(browser_enabled: bool) -> serde_json::Map<String, Value> {
+    crate::mcp::tools().as_array().unwrap().iter().filter_map(|tool| {
+        let name = tool["name"].as_str()?;
+        if !supported(name) || (!browser_enabled && browser::agent_method(name).is_some()) {
+            return None;
+        }
+        let mut schema = tool["inputSchema"].clone();
+        if name == "browser_open" {
+            schema["properties"]["mode"]["enum"] = json!(["embedded"]);
+        } else if name == "browser_action" {
+            schema["properties"]["action"]["enum"] = json!([
+                "click","double_click","right_click","hover","drag","fill","type",
+                "select","check","key","scroll","wait"
+            ]);
+        }
+        Some((name.to_owned(), schema))
+    }).collect()
+}
+
+fn browser_tool(core: &Arc<Core>, access: &Access, name: &str, args: &Value) -> Result<Value> {
+    if !access.browser_enabled(core)? {
+        bail!("Browser access is disabled for this session.");
+    }
+    access.check(core)?;
+    // The local helper runs on its own connection thread, like the MCP adapter.
+    // Do not hold a session lock while awaiting the native webview.
+    let result = tauri::async_runtime::block_on(browser::agent_tool(
+        core, &access.sid, name, args.clone(), browser::AgentRoute::EmbeddedFallback,
+    ));
+    if !access.browser_enabled(core)? {
+        bail!("Browser access changed. Check the page before taking another action.");
+    }
+    let mut output = result.context(
+        "Embedded browser operation failed. Check the session tab, page and current element references.",
+    )?;
+    output["contentIsUntrusted"] = json!(true);
+    Ok(output)
 }
 fn execute(core: &Arc<Core>, peer: u32, request: &Value) -> Result<Value> {
     let access = Access::authorize(core, string(request, "run")?, peer)?;
@@ -340,21 +386,13 @@ fn execute(core: &Arc<Core>, peer: u32, request: &Value) -> Result<Value> {
     let result = match name {
         "connection_capabilities" => {
             let statuses = atlassian::dispatch(core, "status", &json!({}))?;
-            let schemas = crate::mcp::tools()
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|t| t["name"].as_str().is_some_and(supported))
-                .map(|t| {
-                    (
-                        t["name"].as_str().unwrap().to_owned(),
-                        t["inputSchema"].clone(),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            json!({"services":crate::connections::services(&statuses,true),"tools":schemas,"transport":"rest","credentialsExportSupported":false,"writesRequireUserRequest":true})
+            let enabled = access.browser_enabled(core)?;
+            json!({"services":crate::connections::services(&statuses,true),"tools":schemas(enabled),
+                "browser":{"enabled":enabled,"mode":"embedded"},"transport":"rest",
+                "credentialsExportSupported":false,"writesRequireUserRequest":true})
         }
         "connection_request" => atlassian::request_tool(core, sid, run, args, Some(&access))?,
+        name if browser::agent_method(name).is_some() => browser_tool(core, &access, name, args)?,
         _ => atlassian::tool(core, sid, run, name, args, Some(&access))?,
     };
     access.check(core).context(UNKNOWN)?;
@@ -462,10 +500,11 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                 json!({"error":message,"automaticRetry":false})
             }),
         _ => {
-            json!({"error":"Pipe one UTF-8 JSON object to --rest connection_capabilities, connection_request or a listed REST read tool."})
+            json!({"error":"Pipe one UTF-8 JSON object to --rest connection_capabilities or a listed service or embedded browser tool."})
         }
     };
-    let success = result.get("result").is_some() && result["result"]["success"] != false;
+    let success = result.get("result").is_some() && result["result"]["success"] != false
+        && !(args.first().is_some_and(|name| name == "browser_assert") && result["result"]["passed"] == false);
     if writeln!(std::io::stdout().lock(), "{result}").is_err() || !success {
         1
     } else {
@@ -488,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_limited_to_the_five_saved_http_services() {
+    fn commands_are_limited_to_saved_services_and_permitted_embedded_browser_tools() {
         let catalog = crate::mcp::tools();
         let count = catalog
             .as_array()
@@ -496,12 +535,25 @@ mod tests {
             .iter()
             .filter(|t| supported(t["name"].as_str().unwrap()))
             .count();
-        assert_eq!(count, 17);
+        assert_eq!(count, 21);
+        let enabled = schemas(true);
+        let disabled = schemas(false);
+        assert_eq!(enabled.len(), 21);
+        assert_eq!(disabled.len(), 17);
+        for name in ["browser_open", "browser_read", "browser_action", "browser_assert"] {
+            assert!(enabled.contains_key(name));
+            assert!(!disabled.contains_key(name));
+        }
+        assert_eq!(enabled["browser_open"]["properties"]["mode"]["enum"], json!(["embedded"]));
+        assert!(catalog.as_array().unwrap().iter().any(|tool| tool["name"]=="browser_open"
+            && tool["inputSchema"]["properties"]["mode"]["enum"] == json!(["embedded","chrome"])));
         for name in [
             "bitbucket_git_push",
             "database_sql",
             "teams_send_message",
-            "browser_read",
+            "browser_external",
+            "browser_eval",
+            "browser_close",
             "read_files",
             "verification_request",
             "jira_unknown",

@@ -326,6 +326,21 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
                 .split("\x1b[200~")
                 .skip(1)
                 .filter_map(|line| line.split_once("\x1b[201~").map(|(body, _)| body));
+            if draft_mode.starts_with("misplaced") && paste_count==1 {
+                let original=layout_terminal_size()?;
+                let body=lines.next().unwrap_or("");
+                print!("\x1b[?2004h\x1b[2J\x1b[HGenerated answer\r\n{body}\r\nCompleted\r\n─────────\r\n❯ \r\n─────────\r\n{footer}");
+                io::stdout().flush()?;
+                let deadline=std::time::Instant::now()+std::time::Duration::from_secs(4);
+                while layout_terminal_size()?==original && std::time::Instant::now()<deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if layout_terminal_size()?!=original && draft_mode=="misplaced" {
+                    show(body,footer);
+                    io::stdout().flush()?;
+                }
+                continue;
+            }
             if draft_mode=="no-echo" && paste_count==1 {
                 fs::write(draft_directory.join(format!("{provider}-draft-held")),b"")?;
                 let held=env::current_dir()?.join("chat-draft-hold-fixture");

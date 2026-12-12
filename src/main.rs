@@ -404,6 +404,9 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         }
         "session_patch" => {
             let sid = string(args, "id")?;
+            if args.get("browserAccess").is_some_and(|value| !value.is_boolean()) {
+                bail!("Tarayıcı erişim ayarı geçersiz.");
+            }
             let mut patch = json!({});
             for k in ["name", "browserAccess", "archived", "position", "size"] {
                 if !args[k].is_null() {
@@ -435,7 +438,14 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 core.sharing_reviews.lock().unwrap().invalidate(sid);
                 return workspace_archive::set(core, sid, patch);
             }
-            core.update_session(sid, patch)
+            let updated = core.update_session(sid, patch)?;
+            if args["browserAccess"] == false {
+                // Re-enabling access cannot release a result from a revoked call.
+                if let Some(live) = core.terms.lock().unwrap().get(sid) {
+                    live.browser_revocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Ok(updated)
         }
         "link" => {
             let _operation=core.operations.lock().unwrap();

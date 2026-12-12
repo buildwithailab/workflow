@@ -75,7 +75,7 @@ function restFallbackControl() {
   const toggle = check(tr("MCP bağlanamazsa REST kullan"));
   const control = toggle.input;
   control.id = "rest-fallback";
-  const help = el("p", "help", tr("Codex, Claude Code ve Copilot, araçları açık oturumlarda yerel bir komutla Jira, Confluence, Bitbucket, SonarQube ve Fortify’a erişebilir. Değişiklik açık oturumlarda da geçerlidir."));
+  const help = el("p", "help", tr("Codex, Claude Code ve Copilot, araçları açık oturumlarda yerel bir komutla Jira, Confluence, Bitbucket, SonarQube ve Fortify’a erişebilir. Dahili tarayıcı için oturumda ajan erişimi de açık olmalı. Değişiklik açık oturumlarda da geçerlidir."));
   help.id = "rest-fallback-help";
   control.setAttribute("aria-describedby", help.id);
   const error = el("p", "dialog-error");

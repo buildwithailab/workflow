@@ -104,7 +104,26 @@ module.exports=async function({start,stop,api,until,page,temporary}){
     // Native UI selects a free branch, and retains that selection while changing provider.
     await window.evaluate(()=>window.workflow.refresh());await window.evaluate(()=>{void newSession("codex");});
     const picker=window.locator("#workspace-branch");await until(async()=>await picker.isVisible()&&!await picker.isDisabled(),"branch picker ready");
+    const search=window.locator("#workspace-branch-search");
+    await search.fill("CATALOG-299");
+    assert.deepEqual(await picker.evaluate(p=>[...p.options].map(o=>o.value)),["","refs/remotes/origin/catalog-299"]);
+    assert.equal(await picker.inputValue(),"");
+    await search.fill("main");
+    assert(await picker.locator('option[value="refs/heads/main"]').isDisabled());
+    await search.fill("UI-CHOICE");
     await picker.selectOption("refs/heads/ui-choice");
+    await search.fill("nothing-here");
+    assert.equal(await picker.inputValue(),"refs/heads/ui-choice");
+    assert.equal(await picker.locator("option").count(),2);
+    await search.press("Enter");
+    assert(await picker.isVisible());
+    await window.locator(".workspace-branch-controls button").click();
+    await until(async()=>!await picker.isDisabled(),"filtered refresh retains selected branch");
+    assert.equal(await picker.inputValue(),"refs/heads/ui-choice");
+    await search.press("Escape");
+    assert.equal(await search.inputValue(),"");
+    assert((await picker.locator("option").count())>300);
+    console.log("PASS local/remote branch filtering, disabled branches, refresh, Enter and Escape retain the explicit choice");
     await window.locator("#dialog .provider-choices button").filter({hasText:"Claude Code"}).click();
     assert.equal(await picker.inputValue(),"refs/heads/ui-choice");
     await window.locator("#dialog").getByRole("button",{name:"Start session",exact:true}).click();

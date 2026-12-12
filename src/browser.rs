@@ -1092,7 +1092,85 @@ async fn assert_page(core: &Arc<Core>, page: &Page, args: &Value) -> Result<Valu
     }
 }
 
-pub async fn agent_action(
+pub(crate) fn agent_access(session: &Value) -> bool {
+    session.get("browserAccess").is_none_or(|value| value == true)
+}
+
+pub(crate) fn agent_method(method: &str) -> Option<&'static str> {
+    match method {
+        "browser_open" => Some("open"),
+        "browser_read" => Some("read"),
+        "browser_action" => Some("action"),
+        "browser_assert" => Some("assert"),
+        _ => None,
+    }
+}
+
+pub(crate) enum AgentRoute {
+    Mcp,
+    EmbeddedFallback,
+}
+
+pub(crate) async fn agent_tool(
+    core: &Arc<Core>,
+    sid: &str,
+    method: &str,
+    mut args: Value,
+    route: AgentRoute,
+) -> Result<Value> {
+    let action = agent_method(method).context("Tarayıcı aracı bulunamadı")?;
+    if !agent_access(&core.session(sid)?) {
+        bail!("Bu oturumun tarayıcı erişimi kapalı");
+    }
+    if !args.is_object() {
+        args = json!({});
+    }
+    if action == "open" && args["newTab"].is_null() {
+        args["newTab"] = json!(true);
+    }
+    if matches!(route, AgentRoute::EmbeddedFallback) {
+        if args.get("sessionId").is_some() || args.get("runId").is_some()
+            || args.get("mode").is_some_and(|mode| mode != "embedded")
+            || args.get("pageId").is_some_and(|id| !id.is_string())
+            || args.get("newTab").is_some_and(|v| !v.is_boolean())
+        {
+            bail!("Yalnızca bu oturumun dahili tarayıcısı kullanılabilir.");
+        }
+        args["sessionId"] = json!(sid);
+        // Resolve the implicit active tab once. A concurrent tab switch cannot
+        // redirect a validated operation into Chrome or another session.
+        if action == "open" && args["newTab"] == false && args.get("pageId").is_none()
+            && !core.browsers.lock().unwrap().active.contains_key(sid)
+        {
+            args["newTab"] = json!(true);
+        }
+        if action != "open" || args.get("pageId").is_some() || args["newTab"] == false {
+            let page = get(core, &args)?;
+            if page.mode != "embedded" || page.remote.is_some() {
+                bail!("Yalnızca dahili tarayıcı sekmeleri kullanılabilir.");
+            }
+            args["pageId"] = json!(page.id);
+            if action == "read" && args["screenshot"] == true {
+                // A hidden WebView may produce no frame. Preserve the text and
+                // element references without changing focus or repeating a read.
+                args["screenshot"] = json!(false);
+                let mut result = agent_action(core, sid, action, &args).await?;
+                match tokio::time::timeout(Duration::from_secs(3), screenshot(core, &page)).await {
+                    Ok(Ok(data)) if data.as_str().is_some_and(|s| s.len() <= 4 * 1024 * 1024) => {
+                        result["screenshot"] = data;
+                    }
+                    _ => result["screenshotUnavailable"] = json!(true),
+                }
+                return Ok(result);
+            }
+        }
+    } else {
+        args["sessionId"] = json!(sid);
+    }
+    agent_action(core, sid, action, &args).await
+}
+
+async fn agent_action(
     core: &Arc<Core>,
     sid: &str,
     action: &str,

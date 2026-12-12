@@ -298,6 +298,7 @@ pub struct LiveTerminal {
     pub run_id: String,
     pub pid: u32,
     pub(crate) rest_writes: crate::rest_fallback::Writes,
+    pub(crate) browser_revocations: std::sync::atomic::AtomicU64,
     pub exited: AtomicBool,
     pub history: Mutex<Vec<u8>>,
     pub seq: Mutex<u64>,
@@ -333,6 +334,9 @@ struct TerminalInput {
     ordinary_draft: bool,
     ordinary_chars: usize,
     ordinary_clear_revision: Option<u64>,
+    // Only a timed-out Chat paste can be submitted without a new paste.
+    // Never retain the message itself or persist this across runs.
+    recoverable_draft: Option<[u8; 32]>,
     verification_draft: Option<VerificationDraft>,
 }
 
@@ -415,6 +419,7 @@ impl TerminalInput {
         submitted
     }
     fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.recoverable_draft = None;
         self.revision += 1;
         self.write_bytes(data)
     }
@@ -1288,6 +1293,7 @@ fn spawn_terminal(
         run_id,
         pid,
         rest_writes: Default::default(),
+        browser_revocations: Default::default(),
         exited: AtomicBool::new(false),
         submitted: std::sync::atomic::AtomicU64::new(0),
         prompt_answers: std::sync::atomic::AtomicU64::new(0),
@@ -1308,6 +1314,7 @@ fn spawn_terminal(
             ordinary_draft: false,
             ordinary_chars: 0,
             ordinary_clear_revision: None,
+            recoverable_draft: None,
             verification_draft: None,
         }),
         chat_thread: Mutex::new(None),
@@ -2586,6 +2593,7 @@ fn wrapped_question_preview(screen: &vt100::Screen, provider: &str) -> Option<Te
 #[derive(Default)]
 pub(crate) struct ChatTerminalState {
     pub ticket: Value,
+    pub recovery_ticket: Value,
     pub mismatch: bool,
     pub approval_mode: Option<&'static str>,
     pub prompt: Option<TerminalPrompt>,
@@ -2773,6 +2781,10 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
         && native_prompt_ready(screen.screen(), &terminal.provider)
     {
         state.ticket = json!({"runId":terminal.run_id,"inputRevision":input.revision});
+    } else if !raw_prompt_visible && chat_is_bound(session)
+        && recoverable_composer(&input, screen.screen(), &terminal.provider)
+    {
+        state.recovery_ticket = json!({"runId":terminal.run_id,"inputRevision":input.revision});
     }
     state
 }
@@ -3241,6 +3253,59 @@ pub(crate) fn send_chat(core: &Core, args: &Value) -> Result<Value> {
     send_chat_for(core, args, None)
 }
 
+fn draft_digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.trim().as_bytes()).into()
+}
+
+fn recoverable_composer(input: &TerminalInput, screen: &vt100::Screen, provider: &str) -> bool {
+    let Some(digest) = input.recoverable_draft else { return false };
+    input.ordinary_draft && !input.chat_pasting && !input.chat_pending && !input.terminal_slash
+        && !input.thread_uncertain && input.verification_draft.is_none()
+        && (provider != "codex" || codex_editable_composer(screen))
+        && !native_prompt_ready(screen, provider)
+        && terminal_composer_draft(screen, provider).is_some_and(|draft| {
+            !draft.trim().is_empty() && draft_digest(&draft) == digest
+        })
+}
+
+// Explicit user action only. Re-read the live editor under the input lock;
+// a stale UI ticket is never permission to paste, clear, or send new text.
+pub(crate) fn submit_recovered_draft(core: &Core, args: &Value) -> Result<Value> {
+    let _guard = core.operations.lock().unwrap();
+    let id = string(args, "id")?;
+    let text = string(args, "text")?;
+    let session = core.session(id)?;
+    let _ = string(args, "runId")?;
+    let terminal = get(core, args)?;
+    let screen = terminal.screen.lock().unwrap();
+    let mut input = terminal.input.lock().unwrap();
+    if session["login"] == true || session["archived"] == true
+        || terminal.exited.load(Ordering::SeqCst)
+        || !chat_is_bound(&session) || !chat_thread_matches(&terminal, &session)
+        || args["inputRevision"].as_u64() != Some(input.revision)
+        || input.recoverable_draft != Some(draft_digest(text))
+        || !recoverable_composer(&input, screen.screen(), &terminal.provider)
+        || terminal_prompt(screen.screen(), &terminal.provider).is_some()
+        || wrapped_question_preview(screen.screen(), &terminal.provider).is_some()
+    {
+        bail!("Terminal değişti. Göndermeden önce terminaldeki taslağı kontrol et.");
+    }
+    crate::verification::invalidate(core, id, "newMessage")?;
+    submit_verified_draft(&terminal, &mut input)?;
+    Ok(json!(true))
+}
+
+fn submit_verified_draft(terminal: &LiveTerminal, input: &mut TerminalInput) -> Result<u64> {
+    input.write(b"\r")?;
+    input.verification_draft = None;
+    input.ordinary_draft = false;
+    input.ordinary_chars = 0;
+    input.ordinary_clear_revision = None;
+    terminal.submitted.fetch_add(1, Ordering::Relaxed);
+    input.chat_pending = true;
+    Ok(input.revision)
+}
+
 pub(crate) fn send_verification(core: &Core, args: &Value, operation: &str) -> Result<VerificationDelivery> {
     match send_chat_for(core, args, Some(operation)) {
         Ok(_) => Ok(VerificationDelivery::Submitted),
@@ -3464,8 +3529,19 @@ impl ChatDraftGeometry {
     fn prepare(terminal:&Arc<LiveTerminal>,text:&str)->Result<Option<Self>> {
         let original=terminal.screen.lock().unwrap().screen().size();
         let Some(expanded)=chat_draft_geometry(original,text)? else {return Ok(None);};
+        Self::expand(terminal, original, expanded)
+    }
+    fn expand(terminal:&Arc<LiveTerminal>,original:(u16,u16),expanded:(u16,u16))->Result<Option<Self>> {
         if resize_terminal_if(terminal,&json!({"rows":expanded.0,"cols":expanded.1}),Some(original))?==false {return Ok(None);}
         Ok(Some(Self {terminal:terminal.clone(),original,expanded}))
+    }
+
+    fn redraw(terminal: &Arc<LiveTerminal>, (rows, cols): (u16, u16)) -> Option<Self> {
+        // Request a fresh native render, without injecting a key into the editor.
+        let expanded = if cols < 500 { (rows, cols + 1) }
+            else if rows < 300 { (rows + 1, cols) }
+            else { return None };
+        Self::expand(terminal, (rows, cols), expanded).ok().flatten()
     }
 }
 impl Drop for ChatDraftGeometry {
@@ -3491,7 +3567,12 @@ fn submit_chat_draft(
     // Loaded desktop sessions can echo a complete draft later than two seconds.
     // Every provider gets the same bounded render budget, with the same exact
     // text/input ownership checks. Silence never authorizes submission.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
+    let simple_message = operation.is_none() && data.starts_with("\x1b[200~")
+        && !text.contains(['\r', '\n', '\t']);
+    let mut redraw = None;
+    let mut redraw_attempted = false;
     let mut expansion_attempted = false;
     std::thread::sleep(Duration::from_millis(150));
     loop {
@@ -3501,7 +3582,7 @@ fn submit_chat_draft(
             // Match read_terminal's seq -> screen -> input lock order.
             let sequence = *current.seq.lock().unwrap();
             let screen = current.screen.lock().unwrap();
-            let input = &mut *current.input.lock().unwrap();
+            let mut input = current.input.lock().unwrap();
             if operation.is_some() && input.verification_draft.is_none() && input.revision==pasted_revision {
                 return Ok(input.revision);
             }
@@ -3512,8 +3593,14 @@ fn submit_chat_draft(
             {
                 bail!("Terminal değişti. Göndermeden önce terminaldeki taslağı kontrol et.");
             }
-            let verified = if terminal_prompt(screen.screen(), &current.provider).is_some() {
+            let prompt = terminal_prompt(screen.screen(), &current.provider).is_some();
+            let verified = if prompt {
                 false
+            } else if redraw.is_some() {
+                sequence > pasted_sequence
+                    && terminal_composer_draft(screen.screen(), &current.provider)
+                        .is_some_and(|draft| draft.trim() == text.trim())
+                    && wrapped_question_preview(screen.screen(), &current.provider).is_none()
             } else if current.provider == "codex" {
                 codex_draft_visible(screen.screen(), text, indent)
             } else {
@@ -3528,17 +3615,19 @@ fn submit_chat_draft(
                 if let Some(operation) = operation {
                     crate::verification::authorize_delivery(core, id, &current.run_id, operation)?;
                 }
-                input.write(b"\r")?;
-                input.verification_draft=None;
-                input.ordinary_draft=false;
-                input.ordinary_chars=0;
-                input.ordinary_clear_revision=None;
-                current.submitted.fetch_add(1, Ordering::Relaxed);
-                input.chat_pending = true;
-                return Ok(input.revision);
+                return submit_verified_draft(&current, &mut input);
+            }
+            if Instant::now() >= deadline {
+                // Only offer an explicit, exact single-line late echo. Wrapped or
+                // collapsed drafts that cannot be reconstructed stay blocked.
+                if simple_message && !expansion_attempted {
+                    input.recoverable_draft = Some(draft_digest(text));
+                    bail!("Sağlayıcı taslağı doğrulanamadı. Mesaj gönderilmedi. Taslak doğrulanırsa Gönder yeniden etkinleşir.");
+                }
+                bail!("Sağlayıcı taslağı doğrulanamadı. Mesaj gönderilmedi; taslak Terminal’de kaldı.");
             }
             if current.provider=="claude" && !expansion_attempted && sequence>pasted_sequence
-                && terminal_prompt(screen.screen(),"claude").is_none()
+                && !prompt
                 && claude_paste_can_expand(screen.screen(),text)
             {
                 // Use only the CLI's explicit expansion affordance, once. A
@@ -3549,10 +3638,21 @@ fn submit_chat_draft(
                 pasted_revision=input.revision;
                 pasted_sequence=sequence;
                 if let Some(draft)=&mut input.verification_draft {draft.revision=pasted_revision;}
+            } else if simple_message && current.provider == "claude" && !prompt
+                && !redraw_attempted && !expansion_attempted && sequence > pasted_sequence
+                && started.elapsed() >= Duration::from_secs(1)
+                && text.chars().count() + 4 <= usize::from(screen.screen().size().1)
+                && native_prompt_ready(screen.screen(), "claude")
+            {
+                // ConPTY may paint the echo above the editor. Never treat the
+                // scrollback as proof. Ask for one redraw and verify again.
+                let size = screen.screen().size();
+                drop(input);
+                drop(screen);
+                redraw_attempted = true;
+                pasted_sequence = sequence;
+                redraw = ChatDraftGeometry::redraw(&current, size);
             }
-        }
-        if Instant::now() >= deadline {
-            bail!("Sağlayıcı taslağı doğrulanamadı. Mesaj gönderilmedi; taslak Terminal’de kaldı.");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -3756,6 +3856,35 @@ mod tests {
     }
 
     #[test]
+    fn late_chat_submission_requires_the_unchanged_live_editor_and_input_owner() {
+        for provider in ["codex", "claude", "copilot"] {
+            let terminal = memory_terminal(provider);
+            let mut input = terminal.input.lock().unwrap();
+            let mut parser = vt100::Parser::new(24, 100, 0);
+            let body = "Generated  two spaces";
+            let display = |draft: &str| {
+                let editor = if provider == "codex" {
+                    format!("› {draft}")
+                } else {
+                    let footer = if provider == "claude" {"? for shortcuts"} else {"Manual Approval"};
+                    format!("─────────\r\n❯ {draft}\r\n─────────\r\n{footer}")
+                };
+                format!("\x1b[?2004h\x1b[2J\x1b[H{body}\r\n{editor}")
+            };
+            input.ordinary_draft = true;
+            input.recoverable_draft = Some(draft_digest(body));
+            for other in ["", "Generated two spaces", "Generated  two spaces extra"] {
+                parser.process(display(other).as_bytes());
+                assert!(!recoverable_composer(&input, parser.screen(), provider), "{provider}");
+            }
+            parser.process(display(body).as_bytes());
+            assert!(recoverable_composer(&input, parser.screen(), provider), "{provider}");
+            input.write(b"x").unwrap();
+            assert!(!recoverable_composer(&input, parser.screen(), provider), "{provider}");
+        }
+    }
+
+    #[test]
     fn chat_geometry_expands_only_long_drafts_and_is_bounded() {
         assert_eq!(chat_draft_geometry((36,120),"Generated short input").unwrap(),None);
         let text=(0..27).map(|n|format!("Generated row {n} | value | result")).collect::<Vec<_>>().join("\n");
@@ -3809,12 +3938,12 @@ mod tests {
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> { Box::new(Self) }
     }
     fn memory_terminal(provider: &str) -> LiveTerminal {
-        LiveTerminal { rest_writes:Default::default(),run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
+        LiveTerminal { rest_writes:Default::default(),browser_revocations:Default::default(),run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
             display:Mutex::new(DisplayStream::default()),geometry:Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
             submitted:Default::default(),prompt_answers:Default::default(),
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),
             input:Mutex::new(TerminalInput { writer:Box::new(std::io::sink()),revision:0,chat_pasting:false,chat_pending:false,
-                terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None }),
+                terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None }),
             chat_thread:Mutex::new(None),provider:provider.into(),master:Mutex::new(None),screen:Mutex::new(vt100::Parser::new(36,120,SCROLL_CAPTURE_ROWS)),
             display_history:Mutex::default(),
             #[cfg(not(target_os = "macos"))] killer:Mutex::new(Box::new(TestKiller)),
@@ -4398,7 +4527,7 @@ mod tests {
         for provider in ["codex","claude","copilot"] {
             let mut input=TerminalInput {writer:Box::new(Vec::<u8>::new()),revision:0,
                 chat_pasting:false,chat_pending:false,terminal_slash:false,thread_uncertain:false,
-                answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,verification_draft:None};
+                answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None};
             for choice in ["Allow once","Yalnızca bu kez izin ver","1. Allow once"] {
                 let mut menu=vt100::Parser::new(24,80,0);
                 menu.process(format!("\x1b[?2004hWorkflow tool\r\n› {choice}\r\nConfirm selection\x1b[2;5H").as_bytes());
@@ -5065,6 +5194,7 @@ mod tests {
             ordinary_draft: false,
             ordinary_chars: 0,
             ordinary_clear_revision: None,
+            recoverable_draft: None,
             verification_draft: None,
         };
         input.write_from_terminal(b"/", true, None).unwrap();

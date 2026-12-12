@@ -32,6 +32,11 @@ async function readChatInteraction() {
       || (session(id).conversationId || null) !== update.conversationId) return;
     view.mismatch = update.mismatch;
     view.ticket = update.ticket;
+    view.recoveryTicket = update.recoveryTicket;
+    if (view.failedDraft && (view.ticket || view.failedDraft.runId !== update.terminalRunId)) {
+      view.failedDraft = null;
+      view.sendError = null;
+    }
     view.liveApproval = update.liveApprovalMode;
     if (!view.answeringPrompt) {view.terminalPrompt = update.terminalPrompt;view.terminalControl=update.terminalControl;}
     view.terminalOutput = update.terminalOutput;
@@ -42,6 +47,7 @@ async function readChatInteraction() {
     if (shownChatId === id && (view.readRevision || 0) === readRevision
       && view.bindingRevision === bindingRevision && (view.promptRevision || 0) === promptRevision) {
       view.ticket = null;
+      view.recoveryTicket = null;
       view.terminalPrompt = null;
       view.terminalControl = null;
       view.terminalOutput = null;
@@ -106,6 +112,7 @@ function renderChatView() {
   scheduleNotificationContext();
   if (switched) {
     disposeChatPromptPreview();
+    if (!next) $("#chat-turns").replaceChildren();
     clearTimeout(chatPollTimer);
     chatPollTimer = undefined;
     clearTimeout(chatInteractionTimer);
@@ -154,6 +161,8 @@ function syncChatBinding(selected, view) {
   view.revision = null;
   view.turns = [];
   view.ticket = null;
+  view.recoveryTicket = null;
+  view.failedDraft = null;
   view.liveApproval = null;
   view.terminalPrompt = null;
   view.terminalControl = null;
@@ -224,6 +233,12 @@ function paintChatEmpty(view) {
   }
 }
 
+function recoverableChatDraft(chat) {
+  const ticket = chat.recoveryTicket;
+  return ticket && ticket.runId === chat.terminalRunId && chat.failedDraft?.runId === ticket.runId
+    && !chat.images.length && chat.draft.trim() === chat.failedDraft.text ? ticket : null;
+}
+
 function paintChatComposer(selected, chat) {
   if (!selected) return;
   const id = selected.id;
@@ -233,7 +248,8 @@ function paintChatComposer(selected, chat) {
   const currentRun = running && runId && chat.terminalRunId === runId;
   const stopping = !!chat.stopping;
   const prompt = currentRun ? chat.terminalPrompt : null;
-  const ready = currentRun && !stopping && !prompt && chat.ticket?.runId === runId;
+  const recovery = currentRun && !stopping && !prompt && recoverableChatDraft(chat);
+  const ready = currentRun && !stopping && !prompt && (chat.ticket?.runId === runId || !!recovery);
   const terminalInputPending = terminal?.hasPendingInput();
   const needsLink = selected.provider === "codex" && selected.workspaceKind === "direct" && !chat.conversation;
   $("#chat-bind").hidden = running || !needsLink;
@@ -245,7 +261,9 @@ function paintChatComposer(selected, chat) {
   setButtonLoading($("#chat-stop"), stopping);
   setButtonLoading($("#chat-send"), !!chat.sending);
   $("#chat-send").disabled = !ready || terminalInputPending || !!chat.attaching || chat.sending || chat.applyingModel || chat.applyingApproval || (!chat.draft.trim() && !chat.images.length);
-  const message = tr(stopping ? "Oturum durduruluyor…" : chat.sendError || (chat.applyingModel ? "Model ayarı uygulanıyor…"
+  const message = tr(stopping ? "Oturum durduruluyor…"
+    : recovery && !chat.sending ? "Taslak doğrulandı. Gönder’e basarsan metin tekrar yapıştırılmadan gönderilir."
+    : chat.sendError || (chat.applyingModel ? "Model ayarı uygulanıyor…"
     : chat.sending ? "Gönderiliyor…"
     : chat.attaching ? "Dosya ekleniyor…"
     : prompt ? ""
@@ -255,7 +273,7 @@ function paintChatComposer(selected, chat) {
     : !ready ? "Sağlayıcı henüz yeni mesaj almaya hazır değil."
     : ""));
   const status = $("#chat-status");
-  status.classList.toggle("chat-status-error", !!chat.sendError && !stopping);
+  status.classList.toggle("chat-status-error", !!chat.sendError && !stopping && !recovery);
   if (status.textContent !== message) status.textContent = message;
   const title = $("#chat-terminal-prompt-title");
   const promptText = $("#chat-terminal-prompt-text");
@@ -834,30 +852,61 @@ function reconcileChatPrompt(view) {
   return false;
 }
 
+// Only completed, non-interactive history may be reused. Key by log position
+// so moving the 60-turn window forward does not redraw every older response.
+const staticChatTurns = new WeakMap();
+function sameChatTurn(a, b) {
+  return a.state === b.state && a.prompt === b.prompt && a.answer === b.answer
+    && a.steps?.length === b.steps?.length
+    && (!a.steps || a.steps.every((step,i) => step.kind === b.steps[i].kind && step.text === b.steps[i].text));
+}
+
+function chatStepList(steps) {
+  const list = el("ol", "chat-step-list");
+  for (const step of steps) {
+    const item = el("li");
+    if (step.kind === "commentary") item.append(renderChatText(step.text));
+    else item.append(
+      el("span", "chat-tool-kind", tr({ command: "Komut", edit: "Dosya düzenleme", tool: "Araç" }[step.kind])),
+      el("code", "", step.text),
+    );
+    list.append(item);
+  }
+  return list;
+}
+
 function paintChatTurns(view, initial = false) {
   const scroll = $("#chat-scroll");
   const turns = $("#chat-turns");
   const opened = new Set(initial ? [] : [...turns.querySelectorAll("details[open]")].map(node => node.dataset.turn));
   const follow = initial || scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 55;
+  const history = new Map();
+  if (!initial) for (const node of turns.children) {
+    const entry = staticChatTurns.get(node);
+    if (entry) history.set(entry.position, node);
+  }
   const draw = (entry, index) => {
+    const reusable = entry.position != null && index < view.turns.length - 1 && entry.state !== "working";
+    const previous = reusable && history.get(entry.position);
+    if (previous && sameChatTurn(staticChatTurns.get(previous), entry)) {
+      history.delete(entry.position);
+      return previous;
+    }
     const turn = el("article", "chat-turn");
+    if (reusable) staticChatTurns.set(turn, entry);
     turn.append(el("div", "chat-prompt", entry.prompt));
     if (entry.steps?.length) {
       const details = el("details", "chat-steps");
       details.dataset.turn = String(entry.position ?? index);
       details.open = opened.has(details.dataset.turn);
       details.append(el("summary", "", countLabel(entry.steps.length, "{count} işlem")));
-      const list = el("ol", "chat-step-list");
-      for (const step of entry.steps) {
-        const item = el("li");
-        if (step.kind === "commentary") item.append(renderChatText(step.text));
-        else item.append(
-          el("span", "chat-tool-kind", tr({ command: "Komut", edit: "Dosya düzenleme", tool: "Araç" }[step.kind])),
-          el("code", "", step.text),
-        );
-        list.append(item);
-      }
-      details.append(list);
+      const steps = entry.steps;
+      details.ontoggle = () => {
+        const list = details.querySelector(".chat-step-list");
+        if (details.open && !list) details.append(chatStepList(steps));
+        if (!details.open) list?.remove();
+      };
+      if (details.open) details.ontoggle();
       turn.append(details);
     }
     if (entry.answer) {
@@ -891,8 +940,15 @@ function paintChatTurns(view, initial = false) {
     }
     return turn;
   };
-  turns.replaceChildren(...view.turns.map(draw));
-  if (view.pending) turns.append(draw({ prompt: view.pending.text, state: "working" }, view.turns.length));
+  const nodes = view.turns.map(draw);
+  if (view.pending) nodes.push(draw({ prompt: view.pending.text, state: "working" }, view.turns.length));
+  const keep = new Set(nodes);
+  for (const node of [...turns.children]) if (!keep.has(node)) node.remove();
+  nodes.forEach((node,i) => {
+    const current = turns.children[i];
+    if (!current) turns.append(node);
+    else if (current !== node) turns.insertBefore(node, current);
+  });
   paintChatEmpty(view);
   if (follow) scroll.scrollTop = scroll.scrollHeight;
 }
@@ -1054,12 +1110,21 @@ async function sendChatMessage(event) {
   const draft = view.draft;
   const images = view.images;
   const text = [draft.trim(), imagePrompt(images, selected.provider)].filter(Boolean).join("\n\n");
-  await sendChat(selected, view, text, { draft, images });
+  try {
+    await sendChat(selected, view, text, { draft, images });
+  } catch (err) {
+    // The visible composer already reports this error. Keep the toast when
+    // the user has since moved to another view.
+    if (shownChatId !== selected.id || chatViews.get(selected.id) !== view || !view.sendError) throw err;
+    window.reportDiagnosticError?.(err);
+  }
 }
 
 async function sendChat(selected, view, text, composer) {
   const id = selected.id;
   const bindingRevision = view.bindingRevision;
+  const recovery = composer && recoverableChatDraft(view);
+  const ticket = recovery || view.ticket;
   const pending = { text, position: view.turns.at(-1)?.position ?? -1 };
   const latestQuestion = view.turns.at(-1);
   const answeredQuestionKey = !view.pending && latestQuestion?.state === "completed" && typeof latestQuestion.answer === "string"
@@ -1069,8 +1134,9 @@ async function sendChat(selected, view, text, composer) {
   view.sendError = null;
   paintChatComposer(selected, view);
   try {
-    await api("chat", "send", { id, ...view.ticket, text });
+    await api("chat", recovery ? "submit_draft" : "send", { id, ...ticket, text });
     if (view.bindingRevision !== bindingRevision) return false;
+    view.failedDraft = null;
     if (answeredQuestionKey) view.answeredQuestionKey = answeredQuestionKey;
     view.pending = pending;
     reconcileChatPrompt(view);
@@ -1085,11 +1151,15 @@ async function sendChat(selected, view, text, composer) {
     if (shownChatId === id) paintChatTurns(view);
     return true;
   } catch (err) {
-    if (view.bindingRevision===bindingRevision && chatViews.get(id)===view)
+    if (view.bindingRevision===bindingRevision && chatViews.get(id)===view) {
       view.sendError=typeof err==="string"?err:err?.message||String(err);
+      if (composer && ticket && !composer.images.length && !/[\r\n\t]/.test(text))
+        view.failedDraft = { runId: ticket.runId, text };
+    }
     throw err;
   } finally {
     view.ticket = null;
+    view.recoveryTicket = null;
     view.sending = false;
     if (shownChatId === id) {
       paintChatComposer(session(id), view);
@@ -1116,6 +1186,7 @@ async function stopChatSession() {
     if(view.bindingRevision===bindingRevision && chatViews.get(id)===view
       && !state.active.some(run=>run.id===id&&run.runId!==runId)) {
       view.ticket=null;view.sendError=null;view.terminalPrompt=null;view.terminalControl=null;
+      view.recoveryTicket=null;view.failedDraft=null;
       view.terminalRunId=null;view.promptRevision=(view.promptRevision||0)+1;
     }
     await sync();

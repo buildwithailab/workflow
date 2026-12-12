@@ -73,3 +73,26 @@ test("unverified sends keep the draft and an inline error without retrying",asyn
   assert.equal(f.view.draft,"Generated draft");assert.equal(f.requests.length,1);assert.equal(f.view.sendError,"Generated draft was not verified");assert.equal(f.element("#chat-stop").hidden,false);
  }
 });
+test("a late draft needs an explicit send, matching text and the original run",async()=>{
+ for(const provider of ["codex","claude","copilot"]){
+  const f=lifecycle(provider),message="Generated late draft",v=f.view;
+  v.draft=message;
+  const pending=f.context.sendChat(f.selected,v,message,{draft:message,images:[]});
+  f.requests[0].reject(Error("Generated timeout"));await assert.rejects(pending,/timeout/);
+  const button=f.element("#chat-send");
+  const paint=()=>f.context.paintChatComposer(f.selected,v);
+  v.recoveryTicket={runId:randomUUID(),inputRevision:2};paint();assert(button.disabled);
+  v.recoveryTicket={runId:f.runId,inputRevision:2};paint();assert(!button.disabled);
+  assert.equal(f.requests.length,1);assert.equal(v.ticket,null);
+  assert(!f.element("#chat-status").classList.contains("chat-status-error"));
+  v.draft+=" edited";paint();assert(button.disabled);
+  v.draft=message;v.images=[{reference:"generated"}];paint();assert(button.disabled);
+  v.images=[];v.terminalPrompt={kind:"approval",text:"Generated approval"};paint();assert(button.disabled);
+  v.terminalPrompt=null;
+  const submit=f.context.sendChat(f.selected,v,message,{draft:message,images:[]});
+  assert.equal(f.requests[1].action,"submit_draft");assert.equal(f.requests[1].args.inputRevision,2);
+  assert(button.disabled);
+  f.requests[1].reject(Error("Generated run change"));await assert.rejects(submit,/run change/);
+  assert.equal(v.draft,message);assert.equal(v.recoveryTicket,null);assert(button.disabled);
+ }
+});

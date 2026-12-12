@@ -14,6 +14,7 @@ use std::{
 };
 
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const RECENT_LOG_BYTES: u64 = 256 * 1024;
 const MAX_TURNS: usize = 60;
 const MAX_STEPS: usize = 50;
 const MAX_TEXT_CHARS: usize = 24_000;
@@ -278,9 +279,10 @@ fn apply_provider_event(
     }
 }
 
-fn parse_log(data: &[u8], start: u64, provider: &str) -> VecDeque<Turn> {
+fn parse_log_window(data: &[u8], start: u64, provider: &str) -> (VecDeque<Turn>, bool) {
     let mut turns = VecDeque::new();
     let mut turn = Turn::default();
+    let mut independent_from = None;
     let mut lines = data.split_inclusive(|&byte| byte == b'\n');
     let mut position = start;
     if start != 0 {
@@ -289,10 +291,54 @@ fn parse_log(data: &[u8], start: u64, provider: &str) -> VecDeque<Turn> {
     for line in lines.take_while(|line| line.ends_with(b"\n")) {
         let line_position = position;
         position += line.len() as u64;
+        let closed = !turn.prompt.is_empty()
+            && !turn.prompt_from_item
+            && matches!(turn.state, "completed" | "interrupted");
         apply_log_line(line, line_position, provider, &mut turns, &mut turn);
+        // Claude and Copilot start fresh at a user message. Codex may emit
+        // the same prompt twice, so require a closed turn followed by a
+        // fresh task before trusting a short read.
+        if independent_from.is_none() {
+            if provider != "codex" && !turn.prompt.is_empty() {
+                independent_from = Some(turn.position);
+            } else if closed && turn.prompt.is_empty() && !turn.id.is_empty() {
+                independent_from = Some(position);
+            }
+        }
     }
     append_turn(&mut turns, &mut turn);
-    turns
+    let complete = turns.len() == MAX_TURNS
+        && independent_from.is_some_and(|boundary| turns[0].position >= boundary);
+    (turns, complete)
+}
+
+fn parse_log(data: &[u8], start: u64, provider: &str) -> VecDeque<Turn> {
+    parse_log_window(data, start, provider).0
+}
+
+fn recent_turns(file: &mut (impl Read + Seek), len: u64, provider: &str) -> Result<VecDeque<Turn>> {
+    // Use the same snapshot end for both reads. Sparse histories, long
+    // tool calls and ambiguous boundaries keep the original full window.
+    let mut bytes = Vec::new();
+    if len > RECENT_LOG_BYTES * 2 {
+        let start = len - RECENT_LOG_BYTES;
+        file.seek(SeekFrom::Start(start))?;
+        bytes.resize(RECENT_LOG_BYTES as usize, 0);
+        file.read_exact(&mut bytes)?;
+        let (turns, complete) = parse_log_window(&bytes, start, provider);
+        if complete {
+            return Ok(turns);
+        }
+    }
+    let start = len.saturating_sub(MAX_LOG_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    // Reuse the tail so even a sparse history reads at most MAX_LOG_BYTES.
+    let tail = bytes.len();
+    let size = (len - start) as usize;
+    bytes.resize(size, 0);
+    bytes.copy_within(..tail, size - tail);
+    file.read_exact(&mut bytes[..size - tail])?;
+    Ok(parse_log(&bytes, start, provider))
 }
 
 const MAX_LOG_LINE: usize = 2 * 1024 * 1024;
@@ -623,6 +669,7 @@ fn interaction(core: &Core, session: &Value, args: &Value) -> Value {
     let terminal = terminal::chat_state(core, session, args["terminalOutput"] == true);
     json!({
         "conversationId":session["conversationId"],"ticket":terminal.ticket,
+        "recoveryTicket":terminal.recovery_ticket,
         "mismatch":terminal.mismatch,"liveApprovalMode":terminal.approval_mode,
         "terminalPrompt":terminal.prompt,"terminalOutput":terminal.output,"terminalRunId":terminal.run_id,
         "terminalControl":terminal.control,
@@ -668,11 +715,11 @@ fn read_turns(
     result["found"] = json!(true);
     result["turns"] = Value::Null;
     if previous.as_str() != Some(&revision) {
-        let start = stat.len().saturating_sub(MAX_LOG_BYTES);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(stat.len() - start).read_to_end(&mut bytes)?;
-        result["turns"] = json!(parse_log(&bytes, start, string(session, "provider")?));
+        result["turns"] = json!(recent_turns(
+            &mut file,
+            stat.len(),
+            string(session, "provider")?
+        )?);
     }
     Ok(())
 }
@@ -691,6 +738,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
         "read" => read(core, &session, args),
         "interaction" => Ok(interaction(core, &session, args)),
         "send" => terminal::send_chat(core, args),
+        "submit_draft" => terminal::submit_recovered_draft(core, args),
         "answer_prompt" => terminal::answer_chat_prompt(core, args),
         "prompt_key" => terminal::chat_prompt_key(core,args),
         "image_reference" => file_reference(&session, string(args, "path")?, true),
@@ -817,6 +865,77 @@ pub(crate) fn file_reference(session: &Value, path: &str, image_only: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_history_preserves_positions_and_falls_back_for_sparse_tails() {
+        struct Measured<'a> {
+            input: std::io::Cursor<&'a [u8]>,
+            bytes: usize,
+        }
+        impl Read for Measured<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.input.read(out)?;
+                self.bytes += count;
+                Ok(count)
+            }
+        }
+        impl Seek for Measured<'_> {
+            fn seek(&mut self, offset: SeekFrom) -> std::io::Result<u64> {
+                self.input.seek(offset)
+            }
+        }
+        for provider in ["codex", "claude", "copilot"] {
+            let mut bytes = vec![b'x'; MAX_LOG_BYTES as usize + 5];
+            bytes.push(b'\n');
+            for i in 0..100 {
+                let prompt = format!("Generated prompt {i}");
+                let answer = format!("Generated response {i}");
+                let rows = match provider {
+                    "codex" => vec![
+                        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":i.to_string()}}),
+                        json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}}),
+                        json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":answer}}),
+                    ],
+                    "claude" => vec![
+                        json!({"type":"user","message":{"content":prompt}}),
+                        json!({"type":"assistant","message":{"content":answer,"stop_reason":"end_turn"}}),
+                    ],
+                    _ => vec![
+                        json!({"type":"user.message","data":{"content":prompt}}),
+                        json!({"type":"assistant.message","data":{"content":answer}}),
+                        json!({"type":"assistant.turn_end"}),
+                    ],
+                };
+                for row in rows {
+                    serde_json::to_writer(&mut bytes, &row).unwrap();
+                    bytes.push(b'\n');
+                }
+            }
+            for dense in [true, false] {
+                if !dense {
+                    bytes.extend(vec![b'y'; RECENT_LOG_BYTES as usize + 1]);
+                    bytes.push(b'\n');
+                }
+                bytes.extend_from_slice(b"unfinished");
+                let len = bytes.len() as u64;
+                let start = len - MAX_LOG_BYTES;
+                let expected = parse_log(&bytes[start as usize..], start, provider);
+                let mut input = Measured {
+                    input: std::io::Cursor::new(&bytes),
+                    bytes: 0,
+                };
+                let actual = recent_turns(&mut input, len, provider).unwrap();
+                assert_eq!(actual.len(), MAX_TURNS);
+                assert_eq!(actual[0].prompt, "Generated prompt 40");
+                assert_eq!(json!(actual), json!(expected));
+                if dense {
+                    assert_eq!(input.bytes as u64, RECENT_LOG_BYTES);
+                } else {
+                    assert_eq!(input.bytes as u64, MAX_LOG_BYTES);
+                }
+            }
+        }
+    }
 
     #[test]
     fn notifications_retain_large_turns_and_wait_for_a_complete_record() {

@@ -3,6 +3,87 @@ const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 
+// Render-only benchmark. Use identity and content checks, not device-dependent timing thresholds.
+async function measureNavigation(ui) {
+  return ui.evaluate(() => {
+    const providers = ["codex","claude","copilot"];
+    const projects = Array.from({length:40},(_,i)=>({id:"generated-"+i,name:"Generated "+i,sessionFolders:[]}));
+    const sessions = projects.flatMap(p=>Array.from({length:150},(_,i)=>({
+      id:p.id+"-"+i,projectId:p.id,name:"Generated session "+i,provider:providers[i%3]
+    })));
+    const previous = {db,projectId,focusId,folderId,shownChatId};
+    const chat = $("#chat-view");
+    const hidden = chat.hidden;
+    const key = folderLayoutKey(projects.at(-1).id,null);
+    const median = run => {
+      const samples=[];
+      for(let i=0;i<9;i++) {
+        const before=performance.now();
+        run(i);
+        void document.body.offsetHeight;
+        samples.push(performance.now()-before);
+      }
+      return Number(samples.sort((a,b)=>a-b)[4].toFixed(2));
+    };
+    try {
+      db={...db,projects,sessions,active:[]};
+      projectId=projects.at(-1).id;
+      folderId=null;
+      expandedSessionFolders.add(key);
+      const sidebarMs=median(i=>{
+        focusId=sessions.at(-1-i).id;
+        renderProjectRail();
+        renderSessionList();
+        renderSessionTabs();
+      });
+      const oldEntry = $("#project-sessions .session-entry");
+      const oldTab = $("#session-tabs .session-tab");
+      focusId=sessions.at(-1).id;
+      renderSessionList();
+      renderSessionTabs();
+      if (oldEntry !== $("#project-sessions .session-entry") || oldTab !== $("#session-tabs .session-tab"))
+        throw Error("Selection rebuilt unchanged sessions");
+      const lookupMs=median(()=>{for(const {id} of sessions.slice(-500))if(!session(id))throw Error("Missing session");});
+      shownChatId=focusId;
+      chat.hidden=false;
+      const view={turns:Array.from({length:60},(_,i)=>({
+        position:i,prompt:"Generated request "+i,answer:("Generated **answer** for "+i+"\n\n").repeat(20),
+        state:"completed",steps:Array.from({length:25},(_,j)=>({kind:"tool",text:"Generated step "+j}))
+      }))};
+      paintChatTurns(view,true);
+      const first=$("#chat-turns").firstElementChild;
+      const chatMs=median(i=>{
+        view.turns=structuredClone(view.turns);
+        view.turns.at(-1).answer+=" "+i;
+        paintChatTurns(view);
+      });
+      if (first!==$("#chat-turns").firstElementChild || $("#chat-turns details:not([open]) li"))
+        throw Error("Unchanged history was rebuilt or closed steps were eagerly rendered");
+      const details=first.querySelector("details");
+      details.open=true;
+      details.ontoggle();
+      if (details.querySelectorAll("li").length!==25) throw Error("Missing expanded steps");
+      view.turns[0].steps[0].text="Updated step";
+      paintChatTurns(view);
+      if ($("#chat-turns details[open] code")?.textContent!=="Updated step")
+        throw Error("Updated step not visible");
+      const second=$("#chat-turns").children[1];
+      view.turns.shift();
+      view.turns.push({position:60,prompt:"Generated request",state:"working"});
+      paintChatTurns(view);
+      if ($("#chat-turns").firstElementChild!==second || $("#chat-turns").children.length!==60)
+        throw Error("Incorrect history window after appending a message");
+      return {sidebarMs,lookupMs,chatMs};
+    } finally {
+      ({db,projectId,focusId,folderId,shownChatId}=previous);
+      expandedSessionFolders.delete(key);
+      chat.hidden=hidden;
+      $("#chat-turns").replaceChildren();
+      render();
+    }
+  });
+}
+
 module.exports = async ({start,stop,api,until,page,temporary,data,gitProject,url}) => {
   await start();
   const ui = page(), errors = [];
@@ -10,6 +91,7 @@ module.exports = async ({start,stop,api,until,page,temporary,data,gitProject,url
   ui.on("crash", () => errors.push("crash"));
   try {
     // Use the real app, a temporary profile, generated output and local HTTP only.
+    console.log("PASS navigation with 40 generated projects / 6000 sessions and 60 turns / 1500 steps",JSON.stringify(await measureNavigation(ui)));
     const providers = ["codex","claude","copilot"], projects = [], sessions = [];
     const transcripts = path.join(data,"transcripts");
     fs.mkdirSync(transcripts,{recursive:true});

@@ -69,9 +69,31 @@ const collapsedSessionFolders = new Set();
 const expandedSessionFolders = new Set();
 let previews = {};
 const ctx = () => ({ projectId, ...(focusId ? { sessionId: focusId } : {}) });
-const session = (id) => db.sessions.find((s) => s.id === id),
-  project = () => db.projects.find((p) => p.id === projectId),
-  active = (id) => db.active.some((a) => a.id === id);
+// Workspace snapshots replace the arrays as a unit. Keep only the current
+// snapshot's indexes, including sessions needed for history lookups.
+let indexedWorkspace;
+function workspaceIndex() {
+  if (indexedWorkspace?.source === db) return indexedWorkspace;
+  const projects = new Map(db.projects.map(p => [p.id, p]));
+  const sessions = new Map(), byProject = new Map();
+  const running = new Set(), activeIds = new Set(db.active.map(run => run.id));
+  for (const s of db.sessions) {
+    sessions.set(s.id, s);
+    if (!byProject.has(s.projectId))
+      byProject.set(s.projectId, { sessions: [], folders: new Map(), archived: new Set() });
+    const group = byProject.get(s.projectId);
+    const key = s.folderId || null;
+    if (s.archived) { group.archived.add(key); continue; }
+    if (activeIds.has(s.id)) running.add(s.projectId);
+    group.sessions.push(s);
+    if (!group.folders.has(key)) group.folders.set(key, []);
+    group.folders.get(key).push(s);
+  }
+  return indexedWorkspace = { source: db, projects, sessions, byProject, running, activeIds };
+}
+const session = (id) => workspaceIndex().sessions.get(id),
+  project = () => workspaceIndex().projects.get(projectId),
+  active = (id) => workspaceIndex().activeIds.has(id);
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -393,13 +415,13 @@ async function sync() {
   return db;
 }
 function visibleSessions() {
-  return projectSessions().filter((s) => (s.folderId || null) === folderId);
+  return folderMembers(folderId);
 }
 function projectSessions() {
-  return db.sessions.filter((s) => s.projectId === projectId && !s.archived);
+  return workspaceIndex().byProject.get(projectId)?.sessions || [];
 }
 function foldersFor(id) {
-  return db.projects.find((p) => p.id === id)?.sessionFolders || [];
+  return workspaceIndex().projects.get(id)?.sessionFolders || [];
 }
 function knownFolder(pid, id) {
   return foldersFor(pid).some((folder) => folder.id === id) ? id : null;
@@ -409,13 +431,14 @@ function folderOptions(pid) {
     ...foldersFor(pid).map((folder) => ({ id: folder.id, label: folder.name }))];
 }
 function sidebarFolders(pid) {
-  const visible = new Set();
-  const archived = new Set();
-  for (const s of db.sessions) {
-    if (s.projectId === pid) (s.archived ? archived : visible).add(s.folderId || "");
-  }
-  return folderOptions(pid).filter((folder) => visible.has(folder.id) ||
-    (!archived.has(folder.id) && (folder.id ? !foldersFor(pid).find(f=>f.id===folder.id)?.hidden : !db.projects.find(p=>p.id===pid)?.generalFolderHidden)));
+  const group = workspaceIndex().byProject.get(pid);
+  const show = (key, hidden) => group?.folders.has(key) || (!hidden && !group?.archived.has(key));
+  const folders = [];
+  if (show(null, workspaceIndex().projects.get(pid)?.generalFolderHidden))
+    folders.push({ id: "", label: tr("Genel") });
+  for (const folder of foldersFor(pid))
+    if (show(folder.id, folder.hidden)) folders.push({ id:folder.id, label:folder.name });
+  return folders;
 }
 function folderLayoutKey(project = projectId, folder = folderId) {
   return JSON.stringify([project, folder]);
@@ -431,6 +454,11 @@ function stateBadge(id) {
   n.dataset.state = s.key;
   n.append(el("i", "dot"), el("span", "", s.label));
   return n;
+}
+function refreshStateBadge(badge, id) {
+  const current = status(id);
+  if (badge.dataset.state !== current.key || badge.lastElementChild.textContent !== current.label)
+    badge.replaceWith(stateBadge(id));
 }
 function selectProject(id) {
   if (!db.projects.some((p) => p.id === id && !p.removed)) return;
@@ -462,6 +490,12 @@ function selectFolder(id) {
 }
 function clickSessionFolder(id) {
   const key = folderLayoutKey(projectId, id);
+  if (searchKey(sessionSearch.value)) {
+    if (filteredCollapsed.has(id)) filteredCollapsed.delete(id);
+    else filteredCollapsed.add(id);
+    renderSessionList();
+    return;
+  }
   if (!expandedSessionFolders.has(key)) {
     expandedSessionFolders.add(key);
     collapsedSessionFolders.delete(key);
@@ -530,12 +564,10 @@ function render() {
       : "Proje ekle, bir sağlayıcı seç ve ilk oturumunu başlat.");
   }
   $("#empty").style.marginTop = "100px";
-  const options = sessions.map((s) => ({
-    id: s.id,
-    label: names[s.provider] + " · " + s.name,
-  }));
   const bs = $("#browser-session");
-  bs.replaceChildren(...options.map((o) => new Option(o.label, o.id)));
+  if (bs.options.length !== sessions.length || sessions.some((s, i) =>
+    bs.options[i].value !== s.id || bs.options[i].textContent !== names[s.provider] + " · " + s.name))
+    bs.replaceChildren(...sessions.map(s => new Option(names[s.provider] + " · " + s.name, s.id)));
   bs.value = focusId || "";
   paintBrowserPermission();
   if (panel === "links") renderLinks();
@@ -552,16 +584,28 @@ function projectInitials(name) {
 function renderProjectRail() {
   const root = $("#project-switcher");
   const focused = root.contains(document.activeElement) ? document.activeElement.dataset.projectId : null;
-  const activeIds = new Set(db.active.map((run) => run.id));
-  const running = new Set(db.sessions.filter((s) => !s.archived && activeIds.has(s.id)).map((s) => s.projectId));
-  const entries = db.projects.filter((p) => !p.removed).map((p) => {
+  const { running } = workspaceIndex();
+  const projects = db.projects.filter(p => !p.removed);
+  const notices = notificationEntries();
+  const key = JSON.stringify([projects.map(p=>[p.id,p.name,running.has(p.id)]), notices.map(n=>[n.projectId,n.kind])]);
+  if (root.projectKey === key) {
+    if (root.dataset.selected !== (projectId || "")) {
+      root.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+      const selected = [...root.children].find(b => b.dataset.projectId === projectId);
+      selected?.setAttribute("aria-pressed", "true");
+      selected?.scrollIntoView({ block:"nearest" });
+      root.dataset.selected = projectId || "";
+    }
+    return;
+  }
+  const entries = projects.map((p) => {
     const live = running.has(p.id);
     const label = live ? p.name + " · " + tr("Açık oturum var") : p.name;
     const b = button(projectInitials(p.name), () => selectProject(p.id), "icon rail-project", label);
     b.dataset.projectId = p.id;
     b.dataset.color = String([...p.id].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 5);
     b.dataset.running = String(live);
-    const attention = notificationProjectBadge(p.id);
+    const attention = notificationProjectBadge(p.id, notices);
     if (attention) {
       b.append(attention.badge);
       b.title = label + " · " + attention.label;
@@ -571,29 +615,88 @@ function renderProjectRail() {
     return b;
   });
   root.replaceChildren(...entries);
+  root.projectKey = key;
   entries.find((b) => b.dataset.projectId === focused)?.focus({ preventScroll: true });
   if (root.dataset.selected !== projectId) {
     root.dataset.selected = projectId || "";
     entries.find((b) => b.dataset.projectId === projectId)?.scrollIntoView({ block: "nearest" });
   }
 }
+function searchKey(text) {
+  return text.trim().toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replaceAll("ı", "i");
+}
+function bindListSearch(control, refresh) {
+  control.oninput = refresh;
+  control.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === "Escape" && control.value) {
+      event.preventDefault();
+      event.stopPropagation();
+      control.value = "";
+      refresh();
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+}
+const sessionSearch = $("#session-search"), filteredCollapsed = new Set();
+bindListSearch(sessionSearch, () => {
+  filteredCollapsed.clear();
+  renderSessionList();
+  $("#project-sessions").scrollTop = 0;
+});
+
+// Only retain nodes for the current sidebar and tab strip. Selection and
+// activity changes should not rebuild every button or dismiss an open menu.
+const rowKey = s => [s.id, s.name, s.provider];
+function refreshSessionButtons(root, key, tabs) {
+  if (root.rowsKey !== key) return false;
+  for (const b of root.sessionButtons) {
+    const id = b.dataset.sessionId, selected = id === focusId;
+    const attr = tabs ? "aria-selected" : "aria-pressed";
+    if (b.getAttribute(attr) !== String(selected)) {
+      b.setAttribute(attr, String(selected));
+      if (tabs) b.tabIndex = selected ? 0 : -1;
+      else b.classList.toggle("active", selected);
+    }
+    refreshStateBadge(b.lastElementChild, id);
+  }
+  return true;
+}
 function renderSessionList() {
   const root = $("#project-sessions");
-  if (workspaceMenuAnchor && root.contains(workspaceMenuAnchor)) workspaceMenu.hidePopover();
   const focused = root.contains(document.activeElement) ? document.activeElement : null;
   const hasProject = !!project();
+  if (sessionSearch.dataset.projectId !== (projectId || "")) {
+    sessionSearch.dataset.projectId = projectId || "";
+    sessionSearch.value = "";
+    filteredCollapsed.clear();
+  }
+  sessionSearch.parentElement.hidden = !hasProject;
   $("#project-rules").hidden = $("#remove-project").hidden = $("#add-session-folder").hidden = !hasProject;
   if (!hasProject) {
+    root.rowsKey = null;
+    root.sessionButtons = [];
     root.replaceChildren(el("p", "help", tr("Bir proje seç.")));
     return;
   }
-  const sessions = projectSessions();
-  const members = new Map();
-  for (const s of sessions) {
-    const key = s.folderId || null;
-    if (!members.has(key)) members.set(key, []);
-    members.get(key).push(s);
+  const query = searchKey(sessionSearch.value);
+  const groups = [];
+  for (const folder of sidebarFolders(projectId)) {
+    const key = folder.id || null;
+    const members = folderMembers(key);
+    const match = !query || searchKey(folder.label).includes(query);
+    const entries = match ? members : members.filter(s => searchKey(s.name).includes(query));
+    if (!match && !entries.length) continue;
+    const expanded = query ? !filteredCollapsed.has(key) : expandedSessionFolders.has(folderLayoutKey(projectId, key));
+    groups.push({ folder, key, entries, expanded, total:members.length });
   }
+  const signature = JSON.stringify([projectId,folderId,!!query,groups.map(g =>
+    [g.key,g.folder.label,g.total,g.entries.length,g.expanded,g.expanded && g.entries.map(rowKey)])]);
+  if (refreshSessionButtons(root, signature, false)) return;
+  if (workspaceMenuAnchor && root.contains(workspaceMenuAnchor)) workspaceMenu.hidePopover();
   const entry = (s) => {
     const b = button("", () => selectSession(s.id), "session-entry" + (s.id === focusId ? " active" : ""), s.name);
     b.dataset.sessionId = s.id;
@@ -610,12 +713,9 @@ function renderSessionList() {
     row.append(b, options);
     return row;
   };
-  root.replaceChildren(...sidebarFolders(projectId).map((folder) => {
-    const key = folder.id || null;
-    const entries = members.get(key) || [];
-    const count = entries.length;
+  root.replaceChildren(...groups.map(({folder,key,entries,expanded,total}) => {
+    const count = entries.length === total ? total : entries.length + "/" + total;
     const selected = key === folderId;
-    const expanded = expandedSessionFolders.has(folderLayoutKey(projectId, key));
     const group = el("section", "session-folder");
     const row = el("div", "session-folder-row");
     const children = el("div", "session-folder-children");
@@ -634,7 +734,7 @@ function renderSessionList() {
       el("span", "folder-count", count),
     );
     row.append(choose);
-    if (selected) {
+    if (selected && entries.length === total) {
       if (key) {
         const menu = workspaceMenuButton(tr("Klasör ayarları"), () => folderMenu(key, folder.label), "icon quiet");
         menu.dataset.folderMenu = folder.id;
@@ -651,6 +751,9 @@ function renderSessionList() {
     group.append(row, children);
     return group;
   }));
+  if (query && !groups.length) root.append(el("p", "help", tr("Klasör veya oturum bulunamadı.")));
+  root.rowsKey = signature;
+  root.sessionButtons = root.querySelectorAll(".session-entry");
   if (focused) {
     const { sessionId, sessionOptions, folderId, folderMenu } = focused.dataset;
     [...root.querySelectorAll("button")].find((b) =>
@@ -665,7 +768,10 @@ function renderSessionList() {
 function renderSessionTabs() {
   const root = $("#session-tabs");
   const previousFocus = root.contains(document.activeElement) ? document.activeElement.dataset.sessionId : null;
-  const tabs = visibleSessions().map((s) => {
+  const sessions = visibleSessions();
+  const signature = JSON.stringify(sessions.map(rowKey));
+  const reused = refreshSessionButtons(root, signature, true);
+  const tabs = reused ? root.sessionButtons : sessions.map((s) => {
     const selected = s.id === focusId;
     const tab = button("", () => selectSession(s.id, true), "session-tab", s.name);
     tab.id = "session-tab-" + s.id;
@@ -679,7 +785,11 @@ function renderSessionTabs() {
     return tab;
   });
   $("#session-tabbar").hidden = !tabs.length;
-  root.replaceChildren(...tabs);
+  if (!reused) {
+    root.replaceChildren(...tabs);
+    root.rowsKey = signature;
+    root.sessionButtons = tabs;
+  }
   const selected = tabs.find((b) => b.dataset.sessionId === focusId);
   const viewport = $("#viewport");
   if (selected) {
@@ -723,7 +833,7 @@ function folderNameDialog(key = null, name = "") {
 }
 
 function folderMembers(key) {
-  return projectSessions().filter((s) => (s.folderId || null) === key);
+  return workspaceIndex().byProject.get(projectId)?.folders.get(key) || [];
 }
 
 function folderMenu(key, name) {
@@ -1366,8 +1476,9 @@ function renderCards() {
         addedShell = true;
       }
       previous.classList.toggle("focused", s.id === focusId);
-      previous.querySelector(".deferred-name").textContent = s.name;
-      previous.querySelector(".deferred-state").replaceChildren(stateBadge(s.id));
+      const title = previous.querySelector(".deferred-name");
+      if (title.textContent !== s.name) title.textContent = s.name;
+      refreshStateBadge(previous.querySelector(".deferred-state").firstElementChild, s.id);
       const box = terminalCardBox(s, index);
       Object.assign(previous.style, { left: box.x + "px", top: box.y + "px", width: box.width + "px", height: box.height + "px" });
       return;
@@ -2474,7 +2585,9 @@ async function showWorkflowTools(s) {
     const rest = {
       off: "REST yedeği kapalı. Ayarlar → Bağlantılar bölümünden açabilirsin.",
       standby: "MCP etkin. REST yedeği beklemede.",
-      available: "MCP bağlantısı yok. Kayıtlı servisler için REST komutu kullanılabilir. Sağlayıcı komut onayı isteyebilir.",
+      available: status.browserAccess
+        ? "MCP bağlantısı yok. Yerel komutla kayıtlı servislere ve bu oturumun dahili tarayıcısına erişilebilir. Sağlayıcı komut onayı isteyebilir."
+        : "MCP bağlantısı yok. Kayıtlı servisler için REST komutu kullanılabilir. Dahili tarayıcıda ajan erişimi kapalı.",
       unavailable: "REST bağlantı durumu doğrulanamadı."
     }[status.restFallback];
     if (rest) details.push(el("p","help",tr(rest)));
@@ -3771,6 +3884,20 @@ async function newSession(provider = "codex") {
   branchRefresh.setAttribute("aria-label", tr("Dal listesini yenile"));
   branchControls.append(branchChoice, branchRefresh);
   const branchField = field(tr("Git dalı · İsteğe bağlı"), branchControls);
+  const branchSearchBox = el("div", "list-search");
+  const branchSearch = input("", tr("Dal ara"));
+  branchSearch.id = "workspace-branch-search";
+  branchSearch.type = "search";
+  branchSearch.spellcheck = false;
+  branchSearch.autocomplete = "off";
+  branchSearch.setAttribute("aria-label", branchSearch.placeholder);
+  branchSearch.setAttribute("aria-controls", branchChoice.id);
+  branchSearchBox.append(branchSearch);
+  branchControls.before(branchSearchBox);
+  const branchEmpty = el("small", "help", tr("Eşleşen dal yok."));
+  branchEmpty.setAttribute("role", "status");
+  branchEmpty.hidden = true;
+  branchField.append(branchEmpty);
   branchField.hidden = true;
   const branchNote = el("p", "form-note");
   branchNote.hidden = true;
@@ -3779,14 +3906,49 @@ async function newSession(provider = "codex") {
       ? "Seçtiğin dalın kendi dosyaları açılır. Proje klasöründeki kaydedilmemiş değişiklikler bu dala kopyalanmaz."
       : "Boş bırakırsan mevcut çalışma durumundan otomatik bir dal oluşturulur. Uzak dallar son yerel kayda göredir; otomatik fetch veya push yapılmaz.");
   }
-  branchChoice.onchange = paintBranchNote;
+  function filterBranches() {
+    const previous = branchChoice.value;
+    const query = searchKey(branchSearch.value);
+    const options = [new Option(tr("Otomatik dal oluştur"), "")];
+    let hits = 0, retained = false;
+    for (const row of branchRows) {
+      const match = !query || row.search.includes(query);
+      if (match) hits++;
+      if (row.ref === previous) retained = true;
+      else if (!match) continue;
+      const option = new Option(row.label, row.ref);
+      option.disabled = row.localExists || row.inUse;
+      options.push(option);
+    }
+    // A filter or refresh must never silently switch an explicit choice to automatic.
+    if (previous && !retained) {
+      const stale = branchChoice.selectedOptions[0];
+      if (!stale.dataset.stale) stale.textContent += " · " + tr("Artık kullanılamıyor");
+      stale.dataset.stale = "true";
+      stale.disabled = true;
+      options.push(stale);
+    }
+    branchChoice.replaceChildren(...options);
+    branchChoice.value = previous;
+    branchEmpty.hidden = !query || hits > 0;
+  }
+  bindListSearch(branchSearch, filterBranches);
+  branchChoice.onchange = () => {
+    if (branchSearch.value) filterBranches();
+    paintBranchNote();
+  };
   async function paintWorkspace(reset = false) {
     const revision = ++workspaceRevision;
     const direct = workspaceMode.value === "direct";
-    if (reset) branchChoice.value = "";
+    if (reset) {
+      branchRows = [];
+      branchSearch.value = "";
+      branchChoice.value = "";
+      filterBranches();
+    }
     addonsBox.hidden = direct;
     branchField.hidden = branchNote.hidden = direct;
-    branchChoice.disabled = branchRefresh.disabled = true;
+    branchSearch.disabled = branchChoice.disabled = branchRefresh.disabled = true;
     setButtonLoading(branchRefresh, !direct);
     workspaceNote.textContent = direct
       ? tr("Dosyalar doğrudan proje klasöründe değişir. Oturuma özel eklentiler için ayrı çalışma alanını seç.")
@@ -3801,27 +3963,22 @@ async function newSession(provider = "codex") {
       const catalog = await api("git", "workspace_branches", { projectId:projects.value });
       if (revision !== workspaceRevision || !branchChoice.isConnected) return;
       branchField.hidden = branchNote.hidden = !catalog.available;
-      const previous = branchChoice.value, previousLabel = branchChoice.selectedOptions[0]?.textContent;
-      branchRows = catalog.branches || [];
-      const choices = [new Option(tr("Otomatik dal oluştur"), "")];
-      for (const row of branchRows) {
-        const option = new Option(row.name + (row.remote ? " · " + tr("Uzak dal") : "")
-          + (row.localExists ? " · " + tr("Yerel dalı seç") : row.inUse ? " · " + tr("Kullanımda") : ""), row.ref);
-        option.disabled = row.localExists || row.inUse;
-        choices.push(option);
-      }
-      if (previous && !branchRows.some(row=>row.ref===previous)) {
-        const removed = new Option(previousLabel + " · " + tr("Artık kullanılamıyor"), previous);
-        removed.disabled = true; choices.push(removed);
-      }
-      branchChoice.replaceChildren(...choices);
-      branchChoice.value = previous;
-      branchChoice.disabled = !catalog.available;
+      branchRows = (catalog.branches || []).map(row => ({
+        ...row,
+        search: searchKey(row.name + " " + row.ref),
+        label: row.name + (row.remote ? " · " + tr("Uzak dal") : "")
+          + (row.localExists ? " · " + tr("Yerel dalı seç") : row.inUse ? " · " + tr("Kullanımda") : ""),
+      }));
+      filterBranches();
+      branchSearch.disabled = branchChoice.disabled = !catalog.available;
       branchRefresh.disabled = false;
       paintBranchNote();
     } catch (e) {
       if (revision !== workspaceRevision) return;
-      branchField.hidden = false; branchNote.hidden = false;
+      branchField.hidden = branchNote.hidden = direct;
+      if (direct) return;
+      branchRows = [];
+      filterBranches();
       branchRefresh.disabled = false;
       branchNote.textContent = tr("Dal listesi alınamadı. Otomatik dalı kullanabilir veya listeyi yenileyebilirsin.");
       branchChoice.disabled = !!branchChoice.value;
