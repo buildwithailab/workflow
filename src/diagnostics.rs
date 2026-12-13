@@ -283,6 +283,7 @@ fn provider(value: &str) -> Option<&'static str> {
         "codex" => Some("codex"),
         "claude" => Some("claude"),
         "copilot" => Some("copilot"),
+        "gemini" => Some("gemini"),
         _ => None,
     }
 }

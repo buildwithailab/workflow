@@ -52,7 +52,7 @@ fn root(profile: &Profile, core: &Core) -> Result<Option<PathBuf>> {
     if !path.is_absolute() { bail!(ERROR); }
     // Named account parents are owned by Workflow; do not cross a replaced
     // accounts bucket into a different user's configuration.
-    if profile.directory.is_some() && !checked(&core.directory,&path)? { return Ok(None); }
+    if (profile.directory.is_some() || path.starts_with(&core.directory)) && !checked(&core.directory,&path)? { return Ok(None); }
     let meta=match fs::symlink_metadata(&path) {
         Ok(m)=>m, Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
         Err(_)=>bail!(ERROR),
@@ -139,6 +139,39 @@ fn validate_log(binding:&Binding,path:&Path)->Result<()> {
     if !fs::symlink_metadata(path).context(ERROR)?.is_file()
         || !crate::history::matches_bound_log(path,&binding.session,&binding.thread) {bail!(ERROR);}
     Ok(())
+}
+
+// History display tolerates unreadable entries and truncates large scans.
+// Deletion must distinguish a missing log from an incomplete or ambiguous scan.
+fn gemini_log(binding: &Binding, deadline: Instant) -> Result<Option<PathBuf>> {
+    uuid(&binding.thread)?;
+    let tmp = binding.root.join("tmp");
+    if !checked(&binding.root, &tmp)? { return Ok(None); }
+    let suffix = format!("-{}.jsonl", &binding.thread[..8]);
+    let mut found = None;
+    for bucket in fs::read_dir(&tmp).context(ERROR)? {
+        remaining(deadline)?;
+        let dir = bucket.context(ERROR)?.path();
+        if !checked(&binding.root, &dir)? { bail!(ERROR); }
+        if !fs::symlink_metadata(&dir).context(ERROR)?.is_dir() { continue; }
+        let chats = dir.join("chats");
+        if !checked(&binding.root, &chats)? { continue; }
+        for entry in fs::read_dir(chats).context(ERROR)? {
+            remaining(deadline)?;
+            let file = entry.context(ERROR)?.path();
+            let name = file.file_name().and_then(|n| n.to_str()).context(ERROR)?;
+            if !name.starts_with("session-") || !name.ends_with(&suffix) { continue; }
+            if !checked(&binding.root, &file)? || !fs::symlink_metadata(&file).context(ERROR)?.is_file() {
+                bail!(ERROR);
+            }
+            // Two distinct UUIDs can share a short filename suffix.
+            let id = crate::history::gemini_log_id(&file).context(ERROR)?;
+            if id != binding.thread { continue; }
+            validate_log(binding, &file)?;
+            if found.replace(file).is_some() { bail!(ERROR); }
+        }
+    }
+    Ok(found)
 }
 
 // Claude's official delete_session contract removes exactly this JSONL and
@@ -380,7 +413,7 @@ pub(crate) fn remove(core:&Core,sessions:&[Value])->Result<()> {
     for session in sessions {
         let Some(thread)=session["conversationId"].as_str().filter(|s|!s.is_empty()) else{continue;};
         uuid(thread)?;
-        let provider=string(session,"provider")?;if !["codex","claude","copilot"].contains(&provider){bail!(ERROR);}
+        let provider=string(session,"provider")?;if !["codex","claude","copilot","gemini"].contains(&provider){bail!(ERROR);}
         for other in db["sessions"].as_array().context(ERROR)? {
             if !selected.contains(other["id"].as_str().unwrap_or_default()) && other["provider"]==provider
                 && account(other)==account(session) && other["conversationId"]==thread {return Err(shared_rejection());}
@@ -422,6 +455,14 @@ pub(crate) fn remove(core:&Core,sessions:&[Value])->Result<()> {
         };
         protect(&BTreeSet::from([binding.thread.clone()]),None)?;
         if binding.provider=="claude" {return claude(binding,deadline);}
+        if binding.provider=="gemini" {
+            let Some(path) = gemini_log(binding, deadline)? else { return Ok(()); };
+            protect(&BTreeSet::from([binding.thread.clone()]),None)?;
+            remaining(deadline)?;
+            validate_log(binding, &path)?;
+            fs::remove_file(path).context(ERROR)?;
+            return Ok(());
+        }
         let profile=Profile::for_history(core,&binding.provider,&binding.session["accountId"])?;
         let custom=core.db.lock().unwrap()["providers"][&binding.provider]["executable"].as_str().map(str::to_owned);
         let exe=crate::terminal::executable(&binding.provider,custom.as_deref()).context(ERROR)?;

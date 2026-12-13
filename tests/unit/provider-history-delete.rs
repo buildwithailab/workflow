@@ -35,6 +35,34 @@ impl<F:FnMut(&str,Value)->Result<Value>> Requests for Fake<F> {
 fn deadline()->Instant{Instant::now()+TIME}
 
 #[test]
+fn gemini_history_requires_unique_id_and_matching_project() {
+    let f = Fixture::new("gemini");
+    let chats = f.root.join("tmp/generated/chats");
+    fs::create_dir_all(&chats).unwrap();
+    let marker = chats.parent().unwrap().join(".project_root");
+    let id = &f.binding.thread;
+    let short = &id[..8];
+    let file = chats.join(format!("session-one-{short}.jsonl"));
+    let other = chats.join(format!("session-two-{short}.jsonl"));
+    let row = |key: &str| json!({"kind":"main","sessionId":key}).to_string();
+    assert!(gemini_log(&f.binding, deadline()).unwrap().is_none());
+    fs::write(&file, row(id)).unwrap();
+    assert!(gemini_log(&f.binding, deadline()).is_err());
+    fs::write(&marker, f.root.to_str().unwrap()).unwrap();
+    assert!(gemini_log(&f.binding, deadline()).is_err());
+    fs::write(&marker, f.binding.session["directory"].as_str().unwrap()).unwrap();
+    fs::copy(&file, &other).unwrap();
+    assert!(gemini_log(&f.binding, deadline()).is_err());
+    fs::write(&other, "{").unwrap();
+    assert!(gemini_log(&f.binding, deadline()).is_err());
+    let peer = format!("{}{}", short, &uuid::Uuid::new_v4().to_string()[8..]);
+    fs::write(&other, row(&peer)).unwrap();
+    assert_eq!(gemini_log(&f.binding, deadline()).unwrap().as_ref(), Some(&file));
+    assert!(gemini_log(&f.binding, Instant::now()).is_err());
+    assert!(file.exists() && other.exists());
+}
+
+#[test]
 fn claude_exact_jsonl_subagents_peer_and_retry() {
     let f=Fixture::new("claude");let file=f.log(&f.binding.thread);
     let peer=f.log(&uuid::Uuid::new_v4().to_string());let bytes=fs::read(&peer).unwrap();

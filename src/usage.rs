@@ -521,6 +521,7 @@ fn probe_identity(core: &Core, provider: &str, profile: &Profile) -> Result<Opti
         "codex" => codex_rpc(core, &exe, profile)?
             .request("account/read", json!({"refreshToken":false}))?,
         "claude" => claude_status(&exe, profile)?,
+        "gemini" => return Ok(None),
         _ => copilot_rpc(core, &exe, profile)?.request("auth.getStatus", json!({}))?,
     };
     Ok(identity(provider, &auth))
@@ -563,6 +564,7 @@ pub(crate) fn custom_connection(core:&Core,provider:&str,profile:&Profile)->Resu
     let auth=match provider {
         "codex"=>codex_rpc(core,&exe,profile)?.request("account/read",json!({"refreshToken":false}))?,
         "claude"=>claude_status(&exe,profile)?,
+        "gemini"=>return Ok(("unknown".into(),None)),
         _=>copilot_rpc(core,&exe,profile)?.request("auth.getStatus",json!({}))?,
     };
     let connected=match provider {"codex"=>!auth["account"].is_null(),"claude"=>auth["loggedIn"]==true,_=>auth["isAuthenticated"]==true};
@@ -584,6 +586,7 @@ pub fn read(core: &Arc<Core>, args: &Value) -> Result<Value> {
     let result = match provider {
         "codex" => codex(core, &exe, &profile),
         "claude" => claude(&exe, &profile),
+        "gemini" => Ok(status("unavailable", "Workflow ayrı bir Gemini profili kullanır. Hesap için /auth, kullanım için /stats yaz.")),
         _ => copilot(core, &exe, &profile),
     };
     // Return normalized limits only. Never expose credentials or raw provider errors via IPC.

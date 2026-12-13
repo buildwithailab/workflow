@@ -29,7 +29,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
       assert(last.equal,label);return last;
     }
     const expectedLines=new Map();
-    for(const pressure of [false,true])for(const provider of ['codex','claude','copilot']){
+    for(const pressure of [false,true])for(const provider of ['codex','claude','copilot','gemini']){
       const directory=path.join(temporary,'geometry-'+provider+(pressure?'-pressure':''));fs.mkdirSync(directory);
       fs.writeFileSync(path.join(directory,'source.txt'),'Generated terminal geometry project.\n');
       // Raw interactive providers redraw after PTY resize; canonical echo is not a TUI.
@@ -74,7 +74,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
       await api('terminal','stop',{id:session.id,runId:run.runId});
       console.log('PASS '+provider+(pressure?' bounded-screen':' raw-stream')+' long typing/paste, wrapped input, renderer recreation, resize, cursor and exact single submission');
     }
-    for(const screenOnly of [false,true])for(const provider of ['codex','claude','copilot']){
+    for(const screenOnly of [false,true])for(const provider of ['codex','claude','copilot','gemini']){
       const directory=path.join(temporary,'redraw-'+provider+(screenOnly?'-screen':''));fs.mkdirSync(directory);
       for(const marker of ['chat-terminal-fixture','terminal-redraw-fixture'])fs.writeFileSync(path.join(directory,marker),'');
       const project=await api('app','add_project',{directory});
@@ -105,7 +105,13 @@ module.exports=async function({start,stop,api,until,page,temporary}){
         console.log('PASS '+provider+' slow rendering: '+paint.frames+' observed paints, zero blank frames, '+paint.updates+' visible updates');
       }
       fs.writeFileSync(path.join(directory,'redraw-release'),'');
-      await until(async()=>Buffer.from((await api('terminal','attach',{id:current.id,screenOnly:true})).data,'base64').toString().includes('REDRAW-DONE'),provider+' redraw completed');
+      // ConPTY can deliver the draft and the final footer in separate reads.
+      // Comparing the two parsers before the last row arrives races the fixture.
+      await until(async()=>{
+        const frame=await api('terminal','attach',{id:current.id,screenOnly:true});
+        const text=Buffer.from(frame.data,'base64').toString();
+        return text.includes('REDRAW-DONE') && text.includes('FTR '+provider+' DONE');
+      },provider+' final draft and footer received');
       const result=await aligned(current.id,provider+' cursor-relative footer redraw');
       await until(()=>window.evaluate(id=>window.workflow.views.get(id).host.querySelector('.xterm-rows')?.textContent.includes('REDRAW-DONE'),current.id),provider+' final redraw is visibly painted');
       assert.equal(result.actual.lines.filter(line=>line.includes('FTR '+provider)).length,1,'old footer is erased instead of accumulating');

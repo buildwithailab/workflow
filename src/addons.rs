@@ -408,6 +408,7 @@ pub fn prepare(core: &Core, session: &Value) -> Result<()> {
     let prefix = match provider {
         "claude" => ".claude/skills",
         "copilot" => ".github/skills",
+        "gemini" => ".gemini/skills",
         _ => ".agents/skills",
     };
     let mut desired = std::collections::HashMap::<String, Vec<u8>>::new();

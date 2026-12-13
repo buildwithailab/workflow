@@ -222,6 +222,12 @@ fn endpoints(provider: &str, inherit_parent: bool) -> Result<Vec<String>> {
             "https://console.anthropic.com/",
             "https://api.anthropic.com/",
         ],
+        "gemini" => &[
+            "https://accounts.google.com/",
+            "https://oauth2.googleapis.com/token",
+            "https://generativelanguage.googleapis.com/",
+            "https://cloudcode-pa.googleapis.com/",
+        ],
         "copilot" => &[
             "https://github.com/login/oauth/access_token",
             "https://api.github.com/",
@@ -236,6 +242,7 @@ fn endpoints(provider: &str, inherit_parent: bool) -> Result<Vec<String>> {
     let variables: &[&str] = match provider {
         "codex" => &["OPENAI_BASE_URL"],
         "claude" => &["ANTHROPIC_BASE_URL"],
+        "gemini" => &["GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"],
         _ => &["COPILOT_GH_HOST", "GH_HOST", "COPILOT_PROVIDER_BASE_URL"],
     };
     for name in variables {

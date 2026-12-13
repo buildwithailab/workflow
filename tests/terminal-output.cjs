@@ -26,7 +26,7 @@ function fixture(provider) {
     session: () => selected, active: () => db.active.length > 0, activity: new Map(),
     api: async (domain, action, args) => { calls.push({ domain, action, args }); return read(args); },
     atob: text => Buffer.from(text, 'base64').toString('binary'), Uint8Array, TextDecoder, TextEncoder,
-    setTimeout,
+    setTimeout, clearTimeout,
     tr: text => text, fitOne() {}, detectActivity() {}, sync: async () => {}, error: e => errors.push(e),
   });
   return { ...f, view, selected, views, chatViews, db, writes, calls, errors, setRead(fn) { read = fn; },
@@ -40,6 +40,15 @@ function fixture(provider) {
     },
   };
 }
+
+test('terminal disk history uses the latest repeated startup header', () => {
+  const history = fs.readFileSync(path.join(__dirname, '../ui/terminal-history.js'), 'utf8');
+  const anchor = vm.runInNewContext(history + '\n;historyAnchor');
+  const header = ['welcome', '', 'ready', 'workspace', ''];
+  const disk = [...header, 'previous', ...header, 'current'];
+  assert.equal(anchor(disk, header), 6);
+  assert.equal(anchor(disk, ['', '', '']), -1);
+});
 
 test('output flood remains bounded and recovers the current screen without provider input', async () => {
   for (const provider of ['codex', 'claude', 'copilot']) {

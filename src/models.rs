@@ -711,6 +711,11 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         let (exe, context) = catalog_context(core, &current, &profile)?;
         let models = core.model_catalog.load(&context, attempt > 0 || args["refresh"] == true, || {
         usage::require_account(core, provider, &profile)?;
+        if provider == "gemini" {
+            // Stable CLI routing aliases, not a claim of account entitlements.
+            return Ok([("auto","Auto"),("pro","Pro"),("flash","Flash"),("flash-lite","Flash Lite")]
+                .into_iter().map(|(id,name)| json!({"id":id,"name":name,"efforts":[],"defaultEffort":null})).collect());
+        }
         let mut rpc = Rpc::new(
             provider,
             &exe,
@@ -807,7 +812,7 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             .find(|m| m["id"] == model)
             .context("Model bu hesapta listelenmedi")?;
         let effort = args["effort"].as_str();
-        if matches!(provider, "codex" | "claude" | "copilot")
+        if matches!(provider, "codex" | "claude" | "copilot" | "gemini")
             && effort.is_some_and(|value| {
                 ![
                     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -829,6 +834,11 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             .get(sid)
             .cloned()
             .filter(|t| !t.exited.load(std::sync::atomic::Ordering::SeqCst));
+        if provider == "gemini" {
+            // Interactive /model opens a picker in some versions. Never type into a live draft.
+            if s["login"] == true || s["archived"] == true { bail!("Sohbet bu oturumda kullanılamıyor."); }
+            return core.update_session(sid, json!({"model":model,"effort":null}));
+        }
         if args["surface"] == "chat" {
             if provider != "codex" || s["login"] == true || s["archived"] == true {
                 bail!("Sohbet bu oturumda kullanılamıyor.");

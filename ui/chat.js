@@ -31,6 +31,7 @@ async function readChatInteraction() {
       || view.conversation !== update.conversationId
       || (session(id).conversationId || null) !== update.conversationId) return;
     view.mismatch = update.mismatch;
+    view.blocked = update.blocked;
     view.ticket = update.ticket;
     view.recoveryTicket = update.recoveryTicket;
     if (view.failedDraft && (view.ticket || view.failedDraft.runId !== update.terminalRunId)) {
@@ -47,6 +48,7 @@ async function readChatInteraction() {
     if (shownChatId === id && (view.readRevision || 0) === readRevision
       && view.bindingRevision === bindingRevision && (view.promptRevision || 0) === promptRevision) {
       view.ticket = null;
+      view.blocked = null;
       view.recoveryTicket = null;
       view.terminalPrompt = null;
       view.terminalControl = null;
@@ -65,7 +67,7 @@ async function readChatInteraction() {
 
 function selectedChatSession() {
   const selected = session(focusId);
-  return selected && ["codex", "claude", "copilot"].includes(selected.provider) && !selected.login && !selected.archived ? selected : null;
+  return selected && ["codex", "claude", "copilot", "gemini"].includes(selected.provider) && !selected.login && !selected.archived ? selected : null;
 }
 
 function chatView(id) {
@@ -112,6 +114,8 @@ function renderChatView() {
   scheduleNotificationContext();
   if (switched) {
     disposeChatPromptPreview();
+    $("#chat-history").replaceChildren();
+    $("#chat-history-status").hidden = $("#chat-latest").hidden = true;
     if (!next) $("#chat-turns").replaceChildren();
     clearTimeout(chatPollTimer);
     chatPollTimer = undefined;
@@ -124,6 +128,7 @@ function renderChatView() {
     else if (id !== next) {
       syncChatBinding(owner, view);
       view.readRevision = (view.readRevision || 0) + 1;
+      resetChatHistory(view);
       // Preserve drafts, attachments and answers; release inactive transcripts.
       if (view.turns.length || view.revision || view.terminalOutput) {
         view.turns = [];
@@ -158,6 +163,8 @@ function syncChatBinding(selected, view) {
     if (!view.sending) Promise.all(images.map(image => discardScreenshot(selected.id, image))).catch(error);
   }
   view.conversation = conversation;
+  view.blocked = null;
+  resetChatHistory(view);
   view.revision = null;
   view.turns = [];
   view.ticket = null;
@@ -196,7 +203,7 @@ async function readChat() {
     if (Array.isArray(update.turns)) {
       const next = update.turns.at(-1);
       const changed = view.revision !== update.revision || view.turns.length !== update.turns.length;
-      view.turns = update.turns;
+      updateChatTail(view, update);
       view.revision = update.revision;
       const acknowledged = reconcileChatPrompt(view);
       if (shownChatId === id && (changed || acknowledged)) {
@@ -223,7 +230,7 @@ async function readChat() {
 
 function paintChatEmpty(view) {
   const empty = $("#chat-empty");
-  empty.hidden = view.turns.length > 0 || !!view.pending;
+  empty.hidden = view.turns.length > 0 || !!view.pending || !!view.before || !!$("#chat-history").firstChild;
   if (!empty.hidden) {
     empty.textContent = tr(view.mismatch
       ? "Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat."
@@ -251,7 +258,7 @@ function paintChatComposer(selected, chat) {
   const recovery = currentRun && !stopping && !prompt && recoverableChatDraft(chat);
   const ready = currentRun && !stopping && !prompt && (chat.ticket?.runId === runId || !!recovery);
   const terminalInputPending = terminal?.hasPendingInput();
-  const needsLink = selected.provider === "codex" && selected.workspaceKind === "direct" && !chat.conversation;
+  const needsLink = selected.workspaceKind === "direct" && !chat.conversation;
   $("#chat-bind").hidden = running || !needsLink;
   $("#chat-start").hidden = running;
   $("#chat-start").disabled = stopping || starting.has(id) || chat.sending || chat.applyingModel || chat.applyingApproval;
@@ -270,6 +277,9 @@ function paintChatComposer(selected, chat) {
     : chat.mismatch || needsLink ? "Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat."
     : !running ? "Mesaj göndermek için terminali başlat."
     : terminalInputPending ? "Terminal girdisi işleniyor…"
+    : !ready && currentRun && chat.blocked === "command" ? "Terminalde komut açık. İptal etmek için Terminal’de Esc tuşuna bas."
+    : !ready && currentRun && chat.blocked === "draft" ? "Terminalde bir taslak var. Devam etmek için taslağı tamamla veya temizle."
+    : !ready && currentRun && chat.blocked === "composer" ? "Giriş satırı henüz tanınmadı. Canlı terminal çıktısını kontrol edebilirsin."
     : !ready ? "Sağlayıcı henüz yeni mesaj almaya hazır değil."
     : ""));
   const status = $("#chat-status");
@@ -537,6 +547,7 @@ const approvalLabels = {
 };
 
 function approvalModes(provider) {
+  if (provider === "gemini") return ["default", "manual", "edits", "plan"];
   return provider === "claude" ? ["default", "manual", "auto", "edits", "plan"]
     : ["default", "manual", "auto"];
 }
@@ -875,9 +886,116 @@ function chatStepList(steps) {
   return list;
 }
 
-function paintChatTurns(view, initial = false) {
+// Older pages never participate in prompt matching or interactive questions.
+// Only the active view owns DOM pages. Offscreen pages keep their height and
+// byte range so that paging back down does not retain the entire transcript.
+let chatHistoryFrame = 0;
+function resetChatHistory(view, before = null) {
+  view.historyRequest = null;
+  view.historyError = false;
+  view.before = view.tailBefore = before;
+  if (shownChatId && chatViews.get(shownChatId) === view) {
+    $("#chat-history").replaceChildren();
+    $("#chat-history-status").hidden = true;
+  }
+}
+
+function historyBlock(view, entries, end) {
+  const node = el("div", "chat-history-page");
+  node.dataset.end = String(end);
+  node.dataset.from = String(entries[0].position);
+  paintChatTurns(view, false, { node, entries });
+  return node;
+}
+
+function updateChatTail(view, update) {
+  const previous = view.turns;
+  const first = update.turns[0]?.position;
+  const shift = first == null ? -1 : previous.findIndex(t => t.position === first);
   const scroll = $("#chat-scroll");
-  const turns = $("#chat-turns");
+  if (shift > 0 && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop >= 55) {
+    // New prompts push completed turns out of the live window. Keep the
+    // displaced prefix between the old pages and the new live window.
+    $("#chat-history").append(historyBlock(view, previous.slice(0, shift), first));
+  } else if (shift !== 0) {
+    resetChatHistory(view, update.before);
+  }
+  view.tailBefore = update.before ?? null;
+  view.turns = update.turns;
+}
+
+function scheduleChatHistory() {
+  if (chatHistoryFrame || !shownChatId || typeof requestAnimationFrame !== "function") return;
+  chatHistoryFrame = requestAnimationFrame(() => {
+    chatHistoryFrame = 0;
+    if (shownChatId) fillChatHistory(shownChatId).catch(error);
+  });
+}
+
+async function fillChatHistory(id) {
+  const view = chatViews.get(id);
+  const scroll = $("#chat-scroll");
+  const list = $("#chat-history");
+  const status = $("#chat-history-status");
+  if (!view || !scroll.clientHeight) return;
+  $("#chat-latest").hidden = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < scroll.clientHeight;
+  if (!view.conversation || view.historyRequest || view.historyError) return;
+  const bounds = scroll.getBoundingClientRect();
+  let restore = null;
+  for (const page of list.children) {
+    const rect = page.getBoundingClientRect();
+    const distance = Math.max(bounds.top - rect.bottom, rect.top - bounds.bottom);
+    if (page.firstChild && distance > bounds.height * 2 && !page.contains(document.activeElement)) {
+      page.style.height = rect.height + "px";
+      page.replaceChildren();
+    } else if (!page.firstChild && distance < bounds.height && (!restore || distance <= 0)) {
+      restore = page;
+    }
+  }
+  const before = restore ? Number(restore.dataset.end) : view.before;
+  if (!before || (!restore && scroll.scrollTop > 240)) return;
+  const conversationId = view.conversation;
+  const request = view.historyRequest = {};
+  const current = () => shownChatId === id && chatViews.get(id) === view
+    && view.historyRequest === request && session(id)?.conversationId === conversationId;
+  status.textContent = tr("Önceki mesajlar yükleniyor…");
+  status.disabled = true;
+  status.hidden = false;
+  try {
+    const result = await api("chat", "older", { id, conversationId, before });
+    if (!current()) return;
+    if (result.conversationId !== conversationId || (result.before != null && !(result.before < before)))
+      throw Error("Invalid history cursor");
+    const entries = restore ? result.turns.filter(t => t.position >= Number(restore.dataset.from)) : result.turns;
+    if (restore && entries[0]?.position !== Number(restore.dataset.from)) throw Error("History changed");
+    if (entries.length) {
+      const block = historyBlock(view, entries, before);
+      const prior = restore?.getBoundingClientRect();
+      const top = scroll.scrollTop;
+      if (restore) restore.replaceWith(block);
+      else list.prepend(block);
+      if (!prior || prior.bottom <= bounds.top)
+        scroll.scrollTop = top + block.getBoundingClientRect().height - (prior?.height || 0);
+    }
+    if (!restore) view.before = result.before;
+    paintChatEmpty(view);
+  } catch {
+    if (!current()) return;
+    view.historyError = true;
+    status.textContent = tr("Önceki mesajlar yüklenemedi. Tekrar dene");
+    status.disabled = false;
+  } finally {
+    if (current()) {
+      view.historyRequest = null;
+      status.hidden = !view.historyError;
+      scheduleChatHistory();
+    }
+  }
+}
+
+function paintChatTurns(view, initial = false, page = null) {
+  const scroll = $("#chat-scroll");
+  const turns = page?.node || $("#chat-turns");
   const opened = new Set(initial ? [] : [...turns.querySelectorAll("details[open]")].map(node => node.dataset.turn));
   const follow = initial || scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 55;
   const history = new Map();
@@ -913,7 +1031,7 @@ function paintChatTurns(view, initial = false) {
       const answer = el("div", "chat-answer");
       const provider = session(shownChatId)?.provider;
       const questionKey = `${shownChatId}:${view.conversation}:${entry.position}:${entry.answer}`;
-      const question = !view.pending && view.answeredQuestionKey !== questionKey
+      const question = !page && !view.pending && view.answeredQuestionKey !== questionKey
         && entry === view.turns.at(-1) && entry.state === "completed"
         ? chatReplyQuestion(entry.answer) : null;
       answer.append(el("strong", "chat-answer-name", `${icons[provider]} ${names[provider]}`));
@@ -935,13 +1053,13 @@ function paintChatTurns(view, initial = false) {
       turn.append(answer);
     } else if (entry.state === "interrupted") {
       turn.append(el("p", "help", tr("Yanıt kesildi.")));
-    } else if (entry.state === "working") {
+    } else if (!page && entry.state === "working") {
       turn.append(el("p", "help", tr(active(shownChatId) ? "Yanıt bekleniyor…" : "Bu istek için yanıt kaydedilmedi.")));
     }
     return turn;
   };
-  const nodes = view.turns.map(draw);
-  if (view.pending) nodes.push(draw({ prompt: view.pending.text, state: "working" }, view.turns.length));
+  const nodes = (page?.entries || view.turns).map(draw);
+  if (!page && view.pending) nodes.push(draw({ prompt: view.pending.text, state: "working" }, view.turns.length));
   const keep = new Set(nodes);
   for (const node of [...turns.children]) if (!keep.has(node)) node.remove();
   nodes.forEach((node,i) => {
@@ -949,8 +1067,10 @@ function paintChatTurns(view, initial = false) {
     if (!current) turns.append(node);
     else if (current !== node) turns.insertBefore(node, current);
   });
+  if (page) return;
   paintChatEmpty(view);
   if (follow) scroll.scrollTop = scroll.scrollHeight;
+  scheduleChatHistory();
 }
 
 function chatReplyQuestion(answer) {
@@ -1197,6 +1317,20 @@ async function stopChatSession() {
 }
 
 function initChatControls() {
+  const scroll = $("#chat-scroll");
+  scroll.addEventListener("scroll", scheduleChatHistory, { passive: true });
+  $("#chat-history-status").onclick = () => {
+    const view = chatViews.get(shownChatId);
+    if (view) view.historyError = false;
+    $("#chat-history-status").hidden = true;
+    scheduleChatHistory();
+  };
+  $("#chat-latest").onclick = () => {
+    const view = chatViews.get(shownChatId);
+    if (view) resetChatHistory(view, view.tailBefore);
+    scroll.scrollTop = scroll.scrollHeight;
+    scheduleChatHistory();
+  };
   $("#session-terminal-view").onclick = () => setChatView(false);
   $("#session-chat-view").onclick = () => setChatView(true);
   $("#chat-answer-terminal").onclick = () => {

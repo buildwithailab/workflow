@@ -135,6 +135,7 @@ pub fn options() -> Value {
     return json!({
         "codex":[{"id":"npm","command":"npm install --global --prefix ~/.local @openai/codex","available":npm}],
         "claude":[{"id":"npm","command":"npm install --global --prefix ~/.local @anthropic-ai/claude-code","available":npm}],
+        "gemini":[{"id":"npm","command":"npm install --global --prefix ~/.local @google/gemini-cli","available":npm}],
         "copilot":[{"id":"npm","command":"npm install --global --prefix ~/.local @github/copilot","available":npm}]
     });
     #[cfg(not(target_os = "macos"))]
@@ -143,6 +144,7 @@ pub fn options() -> Value {
             {"id":"npm","command":"npm.cmd install -g @openai/codex","available":npm},
             winget_option("OpenAI.Codex", winget)
         ],
+        "gemini":[{"id":"npm","command":"npm.cmd install -g @google/gemini-cli","available":npm}],
         "claude":[winget_option("Anthropic.ClaudeCode", winget)],
         "copilot":[
             {"id":"npm","command":"npm.cmd install -g @github/copilot","available":npm},
@@ -161,7 +163,7 @@ pub fn install(core: &Core, args: &Value) -> Result<Value> {
     {
         if method != "npm" { bail!("Kurulum yöntemi geçersiz."); }
         let package = match provider {
-            "codex" => "@openai/codex", "claude" => "@anthropic-ai/claude-code", "copilot" => "@github/copilot",
+            "codex" => "@openai/codex", "claude" => "@anthropic-ai/claude-code", "copilot" => "@github/copilot", "gemini" => "@google/gemini-cli",
             _ => bail!("Sağlayıcı desteklenmiyor."),
         };
         let _guard = core.operations.lock().unwrap();
@@ -172,10 +174,12 @@ pub fn install(core: &Core, args: &Value) -> Result<Value> {
     {
     let _guard = core.operations.lock().unwrap();
     let output = match (provider, method) {
-        ("codex" | "copilot", "npm") => {
+        ("codex" | "copilot" | "gemini", "npm") => {
             let npm = npm_for_install().context("npm ve Node.js 22+ gerekli.")?;
             let arguments = if provider == "codex" {
                 "install -g '@openai/codex'"
+            } else if provider == "gemini" {
+                "install -g '@google/gemini-cli'"
             } else {
                 "install -g '@github/copilot'"
             };

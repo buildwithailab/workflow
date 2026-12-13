@@ -133,7 +133,7 @@
             aria-controls="providers-section"
             aria-expanded="false"
           >
-            <span>Sağlayıcılar</span><span class="badge" id="provider-count">0/3</span>
+            <span>Sağlayıcılar</span><span class="badge" id="provider-count">0/4</span>
           </button>
           <div class="view-switch">
             <button id="view-map" class="selected" title="Çalışma haritası">
@@ -216,8 +216,11 @@
             <p>Proje ekle, bir sağlayıcı seç ve ilk oturumunu başlat.</p>
           </div>
           <section id="chat-view" aria-label="Sohbet" hidden>
+            <button id="chat-history-status" type="button" aria-live="polite" hidden></button>
+            <button id="chat-latest" type="button" title="Son mesaja git" aria-label="Son mesaja git" hidden>↓</button>
             <div id="chat-scroll">
               <div id="chat-empty" class="help" hidden></div>
+              <div id="chat-history"></div>
               <div id="chat-turns"></div>
             </div>
             <form id="chat-composer">
@@ -561,6 +564,7 @@
     <script src="atlassian.js"></script>
     <script src="database.js"></script>
     <script src="sidebar-tools.js"></script>
+    <script src="terminal-history.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

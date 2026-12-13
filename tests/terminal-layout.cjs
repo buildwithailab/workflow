@@ -52,6 +52,21 @@ test('resize failures release serialization and allow an explicit retry',async()
   f.fitOne(f.view);await tick();assert.equal(f.calls.length,2);const retry=f.view.resizeWork;
   f.pending.shift().resolve(true);await retry;
 });
+test('a late native resize cannot become the applied size of a reattached terminal',async()=>{
+  for (const provider of ['codex','claude','copilot']) {
+    const f=fixture(provider);
+    f.view.attachGeneration=1;
+    f.fitOne(f.view);await tick();
+    f.view.chatOnly=true;f.view.attachGeneration++;f.view.resizeTarget=null;
+    f.pending.shift().resolve();await tick();
+    assert.equal(f.view.resizeApplied,undefined);
+    f.view.chatOnly=false;f.view.attachGeneration++;
+    f.fitOne(f.view);await tick();
+    assert.equal(f.calls.length,2);
+    f.pending.shift().resolve();await tick();
+    assert.equal(f.view.resizeApplied.cols,80);
+  }
+});
 test('byte-boundary geometry preserves long UTF-8 output and waits for each parse',async()=>{
   const f=fixture('codex'),trace=[],parts=[],bytes=Buffer.from('x'.repeat(120)+'ığşİ😀'+'y'.repeat(200));
   const term={cols:80,rows:24,resize(cols,rows){this.cols=cols;this.rows=rows;trace.push(['size',cols,rows]);}};

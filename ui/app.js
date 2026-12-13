@@ -10,8 +10,9 @@ const names = {
     codex: "Codex",
     claude: "Claude Code",
     copilot: "GitHub Copilot",
+    gemini: "Gemini CLI",
   },
-  icons = { codex: "⌘", claude: "✳", copilot: "⌥" };
+  icons = { codex: "⌘", claude: "✳", copilot: "⌥", gemini: "✦" };
 let db = {
     projects: [],
     sessions: [],
@@ -1138,6 +1139,7 @@ function renderProviderCards() {
       actions.append(button(label, () => openProviderLogin(id)));
     }
     const manage = button(tr("Hesaplar"), () => openProviderAccounts(id));
+    manage.hidden = id === "gemini";
     manage.disabled = !p?.installed;
     actions.append(
       manage,
@@ -1412,12 +1414,14 @@ function terminalMountPlan(sessions, selected, kind, position, viewport, rectang
 function disposeTerminalView(id, keepCard = false) {
   const v = views.get(id);
   if (!v) return;
+  v.closeHistory?.();
   if (v.subscription && v.runId) api("terminal", "detach", { id, runId: v.runId, subscription: v.subscription }).catch(() => {});
   v.attachGeneration = (v.attachGeneration || 0) + 1;
   v.queue.length = 0;
   v.queuedBytes = 0;
   clearTimeout(v.activityTimer);
   clearTimeout(v.resizeTimer);
+  clearTimeout(v.inputPaintTimer);
   v.observer.disconnect();
   v.releaseTheme();
   v.term.dispose();
@@ -1880,12 +1884,24 @@ function createCard(s, index) {
     childAgents: new Set(),
     observedModel: null,
   };
-  term.onWriteParsed(() => observeTerminal(s.id, v));
+  if (!s.login) bindTerminalHistory(v, s.id);
+  term.onWriteParsed(() => {
+    observeTerminal(s.id, v);
+    if (!v.inputPaintPending || v.replaying || v.chatOnly) return;
+    // Render the final wrapped draft once after a burst of cursor moves.
+    // Repaint existing cells only. Never replay input or scroll the viewport.
+    clearTimeout(v.inputPaintTimer);
+    v.inputPaintTimer = setTimeout(() => {
+      v.inputPaintPending = false;
+      if (views.get(s.id) === v && v.ready && !v.chatOnly && !v.replaying && !v.card.hidden)
+        term.refresh(0, term.rows - 1);
+    }, 110);
+  });
   const sendInput = async (data) => {
     const runId = v.runId;
     await v.resizeWork;
     if (
-      v.replaying ||
+      v.replaying || v.holder.inert ||
       !active(s.id) ||
       !v.runId || v.runId !== runId || views.get(s.id) !== v ||
       /^\x1b\[[?0-9;]*[Rc]$/.test(data)
@@ -1896,10 +1912,11 @@ function createCard(s, index) {
     else if (data.startsWith("\x1b[200~") && data.endsWith("\x1b[201~"))
       v.inputDraft += data.slice(6, -6);
     else if (!/^[\x00-\x1f\x7f]/.test(data)) v.inputDraft += data;
+    if (data !== "\x1b[I" && data !== "\x1b[O") v.inputPaintPending = true;
     return api("terminal", "write", { id: s.id, runId: v.runId, data });
   };
   const clipboard = terminalClipboard(term, host, () =>
-    views.get(s.id) === v && !v.chatOnly && v.ready && !v.replaying && active(s.id) ? v.runId : null,
+    views.get(s.id) === v && !v.chatOnly && !v.holder.inert && v.ready && !v.replaying && active(s.id) ? v.runId : null,
     sendInput, s.login ? null : s.id,
   );
   v.hasPendingInput = clipboard.hasPendingInput;
@@ -2121,6 +2138,7 @@ function drainTerminalPackets(v) {
 // Chat reads the native PTY parser. It needs the run identity but no xterm
 // replay or output subscription. Keep pending input and view state intact.
 function pauseTerminalDisplay(v, id) {
+  v.closeHistory?.();
   const runId = db.active.find(r => r.id === id)?.runId || null;
   if (v.chatOnly && v.runId === runId) return;
   if (v.subscription && v.runId)
@@ -2129,6 +2147,9 @@ function pauseTerminalDisplay(v, id) {
   v.chatOnly = true;
   v.subscription = null;
   v.resizeTarget = null;
+  v.resizeApplied = null;
+  v.inputPaintPending = false;
+  clearTimeout(v.inputPaintTimer);
   v.outputBusy = v.needsSnapshot = v.attachFailed = v.replaying = false;
   v.queue.length = v.queuedBytes = 0;
   bindTerminalActivity(id, v, runId);
@@ -2139,6 +2160,7 @@ function pauseTerminalDisplay(v, id) {
 
 async function attach(v, s, screenOnly = false, expanded = false) {
   if (!s || views.get(s.id) !== v) return;
+  v.closeHistory?.();
   if (s.id === focusId && !s.login && chatViews.get(s.id)?.open) return pauseTerminalDisplay(v, s.id);
   v.chatOnly = false;
   if (!v.term.element) v.term.open(v.holder);
@@ -2185,6 +2207,7 @@ async function attach(v, s, screenOnly = false, expanded = false) {
   v.frame = snapshot.frame;
   v.seq = snapshot.seq || 0;
   v.normalizedScreen = snapshot.screen === true;
+  v.resizeApplied = null;
   v.term.reset();
   const bytes = decode(snapshot.data || "");
   v.hasOutput = bytes.length > 0;
@@ -2350,11 +2373,11 @@ function observeTerminal(id, v) {
   const footer = rows
     .reverse()
     .find((l) =>
-      /^\s*(?:gpt[- .]|claude[- ]|sonnet\b|opus\b|haiku\b|model:)/i.test(l),
+      /^\s*(?:gpt[- .]|gemini-|claude[- ]|sonnet\b|opus\b|haiku\b|model:)/i.test(l),
     );
   if (footer) {
     const m = footer.match(
-      /(?:gpt[-\w.]+|claude[-\w.]+|(?:Sonnet|Opus|Haiku)\s*[\d.]*)/i,
+      /(?:gpt[-\w.]+|gemini-[-\w.]+|claude[-\w.]+|(?:Sonnet|Opus|Haiku)\s*[\d.]*)/i,
     );
     if (m) {
       v.observedModel = m[0];
@@ -2383,6 +2406,7 @@ function revealTerminalFocus(v){
   const focused=document.activeElement;
   if(focused?.matches('input,textarea')&&!v.host.contains(focused)){v.focusRequested=false;return;}
   v.focusRequested=false;
+  v.closeHistory?.();
   v.term.refresh(0,v.term.rows-1);v.term.focus();
 }
 function fitOne(v) {
@@ -2403,25 +2427,28 @@ function fitOne(v) {
     if (v.resizeWork || (v.resizeApplied?.runId === target.runId
       && v.resizeApplied.cols === cols && v.resizeApplied.rows === rows)) return;
     const id = v.card.dataset.id;
-    const current = run => views.get(id) === v && v.runId === run && active(id);
+    const generation = v.attachGeneration;
+    const current = run => views.get(id) === v && !v.chatOnly && v.runId === run && active(id);
+    const sameDisplay = run => current(run) && generation === v.attachGeneration;
     // Only one native resize is in flight. A newer target replaces a queued
     // target, so a slow response cannot leave the provider at an older width.
     v.resizeWork = (async () => {
-      while (v.resizeTarget && current(v.resizeTarget.runId)) {
+      while (v.resizeTarget && sameDisplay(v.resizeTarget.runId)) {
         const next = v.resizeTarget;
         if (v.resizeApplied?.runId === next.runId && v.resizeApplied.cols === next.cols && v.resizeApplied.rows === next.rows) break;
         const previous = terminalResizeRequests.get(id) || Promise.resolve();
-        const request = previous.catch(() => {}).then(() => current(next.runId)
+        const request = previous.catch(() => {}).then(() => sameDisplay(next.runId)
           ? api("terminal", "resize", { id, ...next }) : null);
         terminalResizeRequests.set(id, request);
         try { await request; }
         finally { if (terminalResizeRequests.get(id) === request) terminalResizeRequests.delete(id); }
-        if (!current(next.runId)) return;
+        if (!sameDisplay(next.runId)) return;
         v.resizeApplied = next;
       }
     })().finally(() => {
       v.resizeWork = null;
-      if (v.resizeTarget?.runId !== target.runId && current(v.resizeTarget?.runId)) fitOne(v);
+      if ((generation !== v.attachGeneration || v.resizeTarget?.runId !== target.runId)
+        && current(v.resizeTarget?.runId)) fitOne(v);
       if(v.focusRequested)revealTerminalFocus(v);
     });
     v.resizeWork.catch(() => {});
@@ -2723,7 +2750,9 @@ async function openModels(id) {
   const loadState = el("p", "help", tr("Model listesi yükleniyor…"));
   loadState.setAttribute("role", "status");
   const refresh = button(tr("Model listesini yenile"), () => load(true));
-  const approvalHelp = el("p", "help", tr(s.provider === "copilot"
+  const approvalHelp = el("p", "help", tr(s.provider === "gemini"
+    ? "Gemini CLI model ve onay seçimlerini bir sonraki başlangıçta uygular."
+    : s.provider === "copilot"
     ? "Copilot düşünme seviyesi sonraki başlangıçta uygulanır. Onay seviyesi, çalışan oturum girişe hazırken değiştirilebilir."
     : !active(id) ? "Seçimin bu oturumun sonraki başlangıcında kullanılır."
     : s.provider === "claude" ? "Onay ve düşünme seviyesi terminalin bir sonraki başlangıcında uygulanır."
@@ -2782,6 +2811,7 @@ async function openModels(id) {
           effort: ["codex", "claude", "copilot"].includes(s.provider) ? selectedEffort : null,
           runId: v?.runId, seq: v?.seq });
         modelEdited = false;
+        if (s.provider === "gemini" && active(id)) toast(tr("Gemini CLI model ve onay seçimlerini bir sonraki başlangıçta uygular."));
         if (s.provider === "claude" && active(id))
           toast(tr("Claude Code düşünme seviyesi terminalin bir sonraki başlangıcında uygulanır; açık terminal yeniden başlatılmaz."));
         if (s.provider === "copilot" && active(id))
@@ -3705,7 +3735,8 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
   const notice = el(
     "p",
     "form-note",
-    accountId === defaultAccount
+    provider === "gemini" ? tr("Workflow ayrı bir Gemini profili kullanır. Hesap için /auth, kullanım için /stats yaz.")
+      : accountId === defaultAccount
       ? tr("Bu giriş Workflow’daki tüm projelerde kullanılabilir.")
       : tr("Sağlayıcının giriş ekranında bu profile bağlamak istediğin hesabı seç."),
   );

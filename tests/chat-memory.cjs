@@ -14,11 +14,12 @@ function fixture(provider) {
   function element(selector) {
     if (!nodes.has(selector)) nodes.set(selector, {
       classList: { toggle() {} }, setAttribute() {}, hidePopover() {}, replaceChildren() {},
+      children: [], getBoundingClientRect: () => ({ top: 0, bottom: 480, height: 480 }),
     });
     return nodes.get(selector);
   }
   const context = vm.createContext({
-    $: element, focusId: selected.id, session: id => id === selected.id ? selected : null,
+    $: element, tr: text => text, focusId: selected.id, session: id => id === selected.id ? selected : null,
     active: () => true, setTimeout: () => 1, clearTimeout() {},
     renderVerificationView() {}, scheduleNotificationContext() {},
     api(domain, action, args) {
@@ -60,6 +61,38 @@ test("the first pending transcript and interaction cannot populate a hidden or r
       assert.equal(view.revision, null, provider);
       assert.equal(view.terminalOutput, null, provider);
     }
+  }
+});
+
+test("older page requests are serialized, ignore stale responses and stop on invalid cursors", async () => {
+  for (const provider of providers) {
+    const { context, view, selected, requests, open } = fixture(provider);
+    Object.assign(context.$("#chat-scroll"), { scrollTop: 40, clientHeight: 480, scrollHeight: 1900 });
+    view.before = 200;
+    const inFlight = context.fillChatHistory(selected.id);
+    await context.fillChatHistory(selected.id);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].action, "older");
+    assert.equal(requests[0].args.before, 200);
+    open(false);
+    open(true);
+    view.before = 300;
+    requests[0].resolve({ conversationId: selected.conversationId, before: 100, turns: [] });
+    await inFlight;
+    assert.equal(view.before, 300);
+    const failed = context.fillChatHistory(selected.id);
+    requests[1].resolve({ conversationId: selected.conversationId, before: 300, turns: [] });
+    await failed;
+    assert(view.historyError);
+    assert.equal(context.$("#chat-history-status").disabled, false);
+    await context.fillChatHistory(selected.id);
+    assert.equal(requests.length, 2, "no automatic retry loop");
+    view.historyError = false;
+    const final = context.fillChatHistory(selected.id);
+    requests[2].resolve({ conversationId: selected.conversationId, before: null, turns: [] });
+    await final;
+    assert.equal(view.before, null);
+    assert.equal(context.$("#chat-history-status").hidden, true);
   }
 });
 

@@ -130,7 +130,7 @@ fn source_digest(root: &std::path::Path) -> Result<String> {
 fn binding(core: &Core, sid: &str) -> Result<Value> {
     let session = core.session(sid)?;
     if session["archived"] == true || session["login"] == true
-        || !matches!(session["provider"].as_str(), Some("codex" | "claude" | "copilot"))
+        || !matches!(session["provider"].as_str(), Some("codex" | "claude" | "copilot" | "gemini"))
     {
         bail!("Doğrulama bu oturumda kullanılamıyor.");
     }

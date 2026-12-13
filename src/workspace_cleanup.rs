@@ -559,7 +559,7 @@ fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan>
     let mut named_accounts = Vec::new();
     {
         let db = core.db.lock().unwrap();
-        for provider in ["codex", "claude", "copilot"] {
+        for provider in ["codex", "claude", "copilot", "gemini"] {
             if let Some(accounts) = db["providers"][provider]["accounts"].as_object() {
                 named_accounts.extend(accounts.keys().map(|id| (provider, id.clone())));
             }
@@ -602,7 +602,7 @@ fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan>
     }
     let mut accounts = vec![core.directory.join("accounts")];
     accounts.push(github_config_directory(|key| std::env::var_os(key), &crate::core::home()));
-    for provider in ["codex", "claude", "copilot"] {
+    for provider in ["codex", "claude", "copilot", "gemini"] {
         accounts.push(
             crate::accounts::Profile::for_history(core, provider, &Value::Null)?.config_dir(),
         );

@@ -250,6 +250,13 @@ MCP only: for explicit Bitbucket pushes use bitbucket_git_push on the current br
                 external_path(&path).to_string_lossy().into_owned(),
             ]);
         }
+        "gemini" => {
+            // Keep project instructions outside the checkout, in a dedicated directory.
+            let path = session_file(core, session, "gemini/GEMINI.md", &shared)?;
+            let folder = external_path(path.parent().unwrap());
+            if folder.to_string_lossy().contains(',') { bail!("Gemini CLI talimat klasörü yolunda virgül kullanılamıyor."); }
+            launch.arguments.extend(["--include-directories".into(), folder.to_string_lossy().into_owned()]);
+        }
         "copilot" => {
             // External AGENTS.md files can be scoped to their own directory by Copilot.
             // A documented instruction file explicitly covers the current project's files.

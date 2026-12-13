@@ -9,6 +9,7 @@ pub struct Profile {
     provider: String,
     pub id: String,
     pub directory: Option<PathBuf>,
+    gemini_home: Option<PathBuf>,
     identity: Option<String>,
 }
 
@@ -39,6 +40,7 @@ impl Profile {
             "codex" => "CODEX_HOME",
             "claude" => "CLAUDE_CONFIG_DIR",
             "copilot" => "COPILOT_HOME",
+            "gemini" => "GEMINI_CLI_HOME",
             _ => bail!("Sağlayıcı geçersiz"),
         };
         let id = if value.is_null() {
@@ -51,9 +53,11 @@ impl Profile {
                 provider: provider.into(),
                 id: id.into(),
                 directory: None,
+                gemini_home: (provider == "gemini").then(|| data.join("accounts").join(variable).join(DEFAULT)),
                 identity: None,
             });
         }
+        if provider == "gemini" { bail!("Gemini CLI hesaplarını /auth ile yönet."); }
         uuid::Uuid::parse_str(id).context("Hesap seçimi geçersiz")?;
         let entry = &db["providers"][provider]["accounts"][id];
         if !entry.is_object() {
@@ -67,6 +71,7 @@ impl Profile {
             provider: provider.into(),
             id: id.into(),
             directory: Some(directory),
+            gemini_home: None,
             identity: entry["identity"].as_str().map(str::to_owned),
         })
     }
@@ -75,11 +80,13 @@ impl Profile {
         match self.provider.as_str() {
             "codex" => "CODEX_HOME",
             "claude" => "CLAUDE_CONFIG_DIR",
+            "gemini" => "GEMINI_CLI_HOME",
             _ => "COPILOT_HOME",
         }
     }
 
     pub fn config_dir(&self) -> PathBuf {
+        if let Some(root) = &self.gemini_home { return root.join(".gemini"); }
         self.directory.clone().unwrap_or_else(|| {
             std::env::var_os(self.variable())
                 .map(PathBuf::from)
@@ -124,6 +131,7 @@ impl Profile {
     }
 
     fn env(&self, mut set: impl FnMut(&str, Option<&std::path::Path>)) {
+        if let Some(root) = &self.gemini_home { set("GEMINI_CLI_HOME", Some(root)); }
         if let Some(directory) = &self.directory {
             for key in self.credentials() {
                 set(key, None);
@@ -257,6 +265,7 @@ pub fn set_removed(core: &Core, args: &Value, removed: bool) -> Result<Value> {
 pub fn add(core: &Core, args: &Value) -> Result<Value> {
     let provider = string(args, "provider")?;
     Profile::get(core, provider, &Value::Null)?;
+    if provider == "gemini" { bail!("Gemini CLI hesaplarını /auth ile yönet."); }
     let name = string(args, "name")?.trim();
     if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
         bail!("Hesap için 1–60 karakterlik bir ad gir.");

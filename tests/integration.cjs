@@ -100,6 +100,7 @@ async function start(missingProviders = "", profile = data, environment = {}) {
     CODEX_HOME: path.join(profile, "test-codex-home"),
     CLAUDE_CONFIG_DIR: path.join(profile, "test-claude-home"),
     COPILOT_HOME: path.join(profile, "test-copilot-home"),
+    GEMINI_CLI_HOME: path.join(profile, "test-gemini-home"),
     WORKFLOW_TEST_MODE: "1",
     WORKFLOW_TEST_PROVIDER: fixtureExe,
     WORKFLOW_TEST_RPC_EXE: exe,
@@ -2754,7 +2755,7 @@ async function testTerminalMemory() {
   const sessions = [];
   const transcriptFolder = path.join(profile, "transcripts");
   fs.mkdirSync(transcriptFolder, { recursive: true });
-  for (const provider of ["codex", "claude", "copilot"]) {
+  for (const provider of ["codex", "claude", "copilot", "gemini"]) {
     const s = await api("app", "create_session", { projectId: p.id, provider, workspaceMode: "direct", tools: false });
     sessions.push(s);
     const file = path.join(transcriptFolder, s.id + ".ansi");
@@ -2782,6 +2783,38 @@ async function testTerminalMemory() {
     window.workflow.selectProject(alternate);
     window.workflow.selectProject(project);
   }, { project: p.id, alternate: alternate.id });
+  // Scrolling a peer's history must not redirect the next key to its PTY.
+  const [focusOwner, peerCard] = sessions;
+  await page.evaluate(id => { setMode("grid"); window.workflow.selectSession(id, true); }, focusOwner.id);
+  await until(() => page.evaluate(ids => ids.every(id => {
+    const v = views.get(id);
+    return v?.ready && !v.outputBusy && !v.queue.length && !v.earlier.hidden;
+  }), [focusOwner.id, peerCard.id]), "two terminal cards ready");
+  for (const delayed of [false, true]) {
+    const id = delayed ? focusOwner.id : peerCard.id;
+    await page.evaluate(({ownerId, id, delayed}) => {
+      const v = views.get(id);
+      views.get(ownerId).term.focus();
+      v.term.scrollToTop();
+      v.host.dispatchEvent(new WheelEvent("wheel", {deltaY:-120, bubbles:true, cancelable:true}));
+      if (delayed) {
+        const field = document.createElement("input");
+        field.id = "history-focus-check";
+        document.body.append(field);
+        field.focus();
+      }
+    }, {ownerId:focusOwner.id, id, delayed});
+    const reader = page.locator(".terminal-reader");
+    await until(() => reader.isVisible(), "reader without focus transfer");
+    const retained = () => page.evaluate(({ownerId, delayed}) => focusId === ownerId && (delayed
+      ? document.activeElement.id === "history-focus-check" : views.get(ownerId).host.contains(document.activeElement)),
+      {ownerId:focusOwner.id, delayed});
+    assert(await retained(), "reading another card or a delayed page cannot take focus");
+    await reader.evaluate(node => node.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape",bubbles:true})));
+    assert(await retained(), "dismissing history cannot redirect input");
+    await page.evaluate(() => document.querySelector("#history-focus-check")?.remove());
+  }
+  await page.evaluate(() => setMode("focus"));
   for (const s of sessions) {
     await page.evaluate(id=>window.workflow.selectSession(id,true),s.id);
     await until(()=>page.evaluate(id=>{
@@ -2793,6 +2826,33 @@ async function testTerminalMemory() {
     }, s.id);
     assert.equal(archived.scrollback, 2000);
     assert(archived.lines <= archived.rows + archived.scrollback);
+    const pageBack = async (live) => {
+      const previous = await page.evaluate(id => {
+        const v=views.get(id);
+        v.term.scrollToTop();
+        const r=v.host.getBoundingClientRect();
+        return {x:r.left+r.width/2,y:r.top+r.height/2,run:v.runId,subscription:v.subscription};
+      },s.id);
+      await page.mouse.move(previous.x,previous.y);
+      await page.mouse.wheel(0,-450);
+      const box = page.locator('.terminal-reader');
+      await until(()=>box.isVisible(),"inline scrollback " + s.provider);
+      const list=box.locator('.terminal-reader-pages');
+      for(let n=0;n<4;n++) {
+        await list.evaluate(node=>node.scrollTop=0);
+        await until(()=>list.evaluate(node=>node.scrollTop>100),"read older window "+n);
+        assert(await list.locator('pre').count()<=3);
+      }
+      await page.keyboard.press("Escape");
+      await until(async()=>!(await box.count()),"return from history");
+      assert(await page.evaluate(({id,previous})=>{
+        const v=views.get(id);
+        return !v.holder.inert && v.runId===previous.run && v.subscription===previous.subscription;
+      },{id:s.id,previous}));
+      assert.equal(!!previous.run,live);
+      await page.evaluate(id=>views.get(id).term.scrollToBottom(),s.id);
+    };
+    await pageBack(false);
     const run = await api("terminal", "start", { id: s.id });
     await page.evaluate(async id => { await window.workflow.refresh(); await attach(window.workflow.views.get(id), session(id)); }, s.id);
     await until(async () => Buffer.from((await api("terminal", "attach", { id: s.id, screenOnly: true })).data, "base64").toString().includes("Ready"), "fixture ready " + s.provider);
@@ -2810,6 +2870,7 @@ async function testTerminalMemory() {
     const initial = await scroll();
     assert.equal(initial.run,run.runId);
     assert(initial.base > 100 && initial.base <= 2000);
+    await pageBack(true);
     const position = await page.evaluate(id => {
       const r = views.get(id).host.getBoundingClientRect();
       return [r.left + r.width/2,r.top + r.height/2];
@@ -2866,7 +2927,7 @@ async function testTerminalMemory() {
   }
   await page.evaluate(id => window.workflow.selectProject(id), alternate.id);
   assert.equal(await page.evaluate(() => window.workflow.views.size), 0, "off-project renderers are released without deleting sessions");
-  assert.equal((await api("app", "state")).sessions.filter(s => s.projectId === p.id).length, 3);
+  assert.equal((await api("app", "state")).sessions.filter(s => s.projectId === p.id).length, 4);
   // Distribution acceptance also exercises the embedded browser with no user data.
   const owner = sessions[0];
   await page.evaluate(async ({ project, id }) => {
@@ -2901,7 +2962,7 @@ async function testTerminalMemory() {
   await start("", profile);
   assert.equal((await api("app", "state")).active.length, 0, "reopen never starts providers");
   await stop();
-  console.log("PASS bounded 96-MiB archived replay, output flood recovery, input and lifecycle for three controlled provider fixtures, browser actions and element selection; not signed-in provider acceptance");
+  console.log("PASS bounded 96-MiB archived replay, output flood recovery, input and lifecycle for four controlled provider fixtures, browser actions and element selection; not signed-in provider acceptance");
 }
 
 async function test() {
@@ -3075,8 +3136,9 @@ async function test() {
     await require("./chat-draft-verification.cjs")({start,stop,api,until,sleep,page:()=>page,temporary,data});
     return;
   }
-  if (process.env.WORKFLOW_TEST_CHAT_PRESENTATION_ONLY === "1") {
-    await require("./chat-presentation-integration.cjs")({start,stop,api,until,page:()=>page,temporary,data});
+  if (process.env.WORKFLOW_TEST_CHAT_PRESENTATION_ONLY === "1" || process.env.WORKFLOW_TEST_CHAT_HISTORY_ONLY === "1") {
+    await require("./chat-presentation-integration.cjs")({start,stop,api,until,page:()=>page,temporary,data,
+      historyOnly:process.env.WORKFLOW_TEST_CHAT_HISTORY_ONLY === "1"});
     return;
   }
   if (process.env.WORKFLOW_TEST_MODEL_CONTEXT_ONLY === "1") {

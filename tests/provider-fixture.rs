@@ -31,6 +31,7 @@ fn main() -> io::Result<()> {
     let variable = match provider.as_str() {
         "codex" => "CODEX_HOME",
         "claude" => "CLAUDE_CONFIG_DIR",
+        "gemini" => "GEMINI_CLI_HOME",
         _ => "COPILOT_HOME",
     };
     let profile = env::var_os(variable).map(PathBuf::from).filter(|p| {
@@ -247,6 +248,12 @@ fn chat_terminal(provider: &str) -> io::Result<()> {
         "Interactive · Manual Approval"
     };
     let show = |draft: &str, footer: &str| {
+        if provider == "gemini" {
+            let text = if draft.is_empty() { "  Type your message or @path/to/file" } else { draft };
+            let row = 2 + draft.matches('\n').count();
+            print!("\x1b[?2004h\x1b[2J\x1b[H▄▄▄▄▄▄▄▄▄▄\r\n > {text}\r\n▀▀▀▀▀▀▀▀▀▀\r\nworkspace (/directory) sandbox /model\x1b[{row};4H");
+            return;
+        }
         print!("\x1b[?2004h\x1b[2J\x1b[H{history}─────────\r\n❯ {draft}\r\n─────────\r\n{footer}");
     };
     if native {

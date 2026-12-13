@@ -42,6 +42,7 @@ pub(crate) fn sensitive_name(path: &Path) -> bool {
         ".workflow",
         ".claude",
         ".copilot",
+        ".gemini",
         "sessions",
         "profiles",
     ];
@@ -62,6 +63,8 @@ pub(crate) fn sensitive_name(path: &Path) -> bool {
             "web.config"
                 | "auth.json"
                 | ".credentials.json"
+                | "oauth_creds.json"
+                | "google_accounts.json"
                 | ".npmrc"
                 | ".netrc"
                 | "cookies"

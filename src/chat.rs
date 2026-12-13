@@ -178,18 +178,18 @@ fn apply_provider_event(
 ) {
     let kind = entry["type"].as_str().unwrap_or_default();
     let is_claude = provider == "claude";
-    let message = if is_claude {
+    let is_gemini = provider == "gemini";
+    if is_gemini && !matches!(kind, "user" | "gemini" | "error") { return; }
+    let message = if is_gemini { entry } else if is_claude {
         &entry["message"]
     } else {
         &entry["data"]
     };
     let text = || {
-        message["content"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| message_text(message))
+        if is_gemini { return crate::history::gemini_text(entry); }
+        message["content"].as_str().map(str::to_owned).unwrap_or_else(|| message_text(message))
     };
-    if (is_claude && kind == "user") || (!is_claude && kind == "user.message") {
+    if ((is_claude || is_gemini) && kind == "user") || (!is_claude && kind == "user.message") {
         let prompt = text();
         if prompt.trim().is_empty()
             || (is_claude
@@ -227,7 +227,11 @@ fn apply_provider_event(
         };
         turn.step(kind, name);
     };
-    if is_claude && kind == "assistant" {
+    if is_gemini && kind == "gemini" {
+        for call in entry["toolCalls"].as_array().into_iter().flatten() {
+            if let Some(name) = call["name"].as_str() { tool(name, call["id"].as_str()); }
+        }
+    } else if is_claude && kind == "assistant" {
         for part in message["content"].as_array().into_iter().flatten() {
             if part["type"] == "tool_use" {
                 if let Some(name) = part["name"].as_str() {
@@ -240,7 +244,7 @@ fn apply_provider_event(
             tool(name, message["toolCallId"].as_str());
         }
     }
-    if kind == "assistant" || kind == "assistant.message" {
+    if kind == "assistant" || kind == "assistant.message" || is_gemini && kind == "gemini" {
         let answer = text();
         if !answer.trim().is_empty() {
             if is_claude
@@ -257,7 +261,7 @@ fn apply_provider_event(
     let api_error = entry["isApiErrorMessage"] == true
         || message["isApiErrorMessage"] == true
         || kind == "assistant" && (!entry["error"].is_null() || !message["error"].is_null());
-    if api_error
+    if api_error || is_gemini && kind == "error"
         || matches!(kind, "session.error" | "assistant.turn_cancelled" | "abort")
         || is_claude
             && matches!(
@@ -267,7 +271,8 @@ fn apply_provider_event(
     {
         turn.finish("interrupted", None);
     } else if !turn.answer.is_empty()
-        && (matches!(kind, "assistant.turn_end" | "session.idle")
+        && (is_gemini && !entry["toolCalls"].as_array().is_some_and(|calls| !calls.is_empty())
+            || matches!(kind, "assistant.turn_end" | "session.idle")
             || kind == "system" && entry["subtype"] == "turn_duration"
             || is_claude
                 && matches!(
@@ -342,6 +347,40 @@ fn recent_turns(file: &mut (impl Read + Seek), len: u64, provider: &str) -> Resu
 }
 
 const MAX_LOG_LINE: usize = 2 * 1024 * 1024;
+
+// Positions are byte offsets of the first user record, including Codex's
+// response_item when it precedes a duplicate user_message. Read strictly
+// before it so an appended answer cannot move the boundary between pages.
+fn history_page(file: &mut (impl Read + Seek), end: u64, provider: &str) -> Result<Value> {
+    let turns = recent_turns(file, end, provider)?;
+    let before = if turns.len() < MAX_TURNS && end <= MAX_LOG_BYTES {
+        None
+    } else if let Some(first) = turns.front() {
+        (first.position > 0).then_some(first.position)
+    } else {
+        // A long tool-only region may contain no prompt. Overlap the discarded
+        // partial line on the next bounded read, without an unbounded scan.
+        end.checked_sub(MAX_LOG_BYTES - MAX_LOG_LINE as u64 - 1)
+    };
+    Ok(json!({"turns":turns,"before":before}))
+}
+
+fn older(core: &Core, session: &Value, args: &Value) -> Result<Value> {
+    let thread = string(session, "conversationId")?;
+    if args["conversationId"] != thread {
+        bail!("Konuşma değişti.");
+    }
+    let path = locate_log(core, session, thread)?.ok_or_else(|| anyhow::anyhow!("Sohbet kaydı yüklenemedi."))?;
+    let mut file = File::open(path)?;
+    let end = args["before"].as_u64().filter(|n| *n > 0)
+        .ok_or_else(|| anyhow::anyhow!("Sohbet kaydı yüklenemedi."))?;
+    if end > file.metadata()?.len() {
+        bail!("Konuşma değişti.");
+    }
+    let mut page = history_page(&mut file, end, string(session, "provider")?)?;
+    page["conversationId"] = json!(thread);
+    Ok(page)
+}
 
 fn apply_log_line(
     line: &[u8],
@@ -670,6 +709,7 @@ fn interaction(core: &Core, session: &Value, args: &Value) -> Value {
     json!({
         "conversationId":session["conversationId"],"ticket":terminal.ticket,
         "recoveryTicket":terminal.recovery_ticket,
+        "blocked":terminal.blocked,
         "mismatch":terminal.mismatch,"liveApprovalMode":terminal.approval_mode,
         "terminalPrompt":terminal.prompt,"terminalOutput":terminal.output,"terminalRunId":terminal.run_id,
         "terminalControl":terminal.control,
@@ -715,11 +755,9 @@ fn read_turns(
     result["found"] = json!(true);
     result["turns"] = Value::Null;
     if previous.as_str() != Some(&revision) {
-        result["turns"] = json!(recent_turns(
-            &mut file,
-            stat.len(),
-            string(session, "provider")?
-        )?);
+        let mut page = history_page(&mut file, stat.len(), string(session, "provider")?)?;
+        result["turns"] = page["turns"].take();
+        result["before"] = page["before"].take();
     }
     Ok(())
 }
@@ -728,7 +766,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
     let session = core.session(string(args, "id")?)?;
     if !matches!(
         session["provider"].as_str(),
-        Some("codex" | "claude" | "copilot")
+        Some("codex" | "claude" | "copilot" | "gemini")
     ) || session["login"] == true
         || session["archived"] == true
     {
@@ -736,6 +774,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
     }
     match action {
         "read" => read(core, &session, args),
+        "older" => older(core, &session, args),
         "interaction" => Ok(interaction(core, &session, args)),
         "send" => terminal::send_chat(core, args),
         "submit_draft" => terminal::submit_recovered_draft(core, args),
@@ -769,6 +808,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
             let provider = string(&session, "provider")?;
             match (provider, mode) {
                 ("codex", "default" | "manual" | "auto")
+                | ("gemini", "default" | "manual" | "edits" | "plan")
                 | ("claude", "default" | "manual" | "auto" | "edits" | "plan") => {}
                 ("copilot", "manual" | "auto") => {
                     terminal::apply_copilot_approval(core, args, mode)?
@@ -910,6 +950,20 @@ mod tests {
                     serde_json::to_writer(&mut bytes, &row).unwrap();
                     bytes.push(b'\n');
                 }
+            }
+            let mut log = std::io::Cursor::new(bytes[MAX_LOG_BYTES as usize + 6..].to_vec());
+            let end = log.get_ref().len() as u64;
+            let tail = history_page(&mut log, end, provider).unwrap();
+            let before = tail["before"].as_u64().unwrap();
+            log.get_mut().extend_from_slice(b"unfinished");
+            let page = history_page(&mut log, before, provider).unwrap();
+            assert!(page["before"].is_null());
+            let joined = page["turns"].as_array().unwrap().iter()
+                .chain(tail["turns"].as_array().unwrap()).collect::<Vec<_>>();
+            assert_eq!(joined.len(), 100);
+            for (index, entry) in joined.iter().enumerate() {
+                assert_eq!(entry["prompt"], format!("Generated prompt {index}"));
+                assert_eq!(entry["answer"], format!("Generated response {index}"));
             }
             for dense in [true, false] {
                 if !dense {

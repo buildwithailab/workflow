@@ -2,6 +2,11 @@
 
 // Turkish source text is the default. Translate only messages authored by Workflow.
 const english = {
+  "Geçmişin başı": "Start of history",
+  "Workflow ayrı bir Gemini profili kullanır. Hesap için /auth, kullanım için /stats yaz.": "Workflow uses a separate Gemini profile. Type /auth to manage sign-in or /stats to check usage.",
+  "Gemini CLI talimat klasörü yolunda virgül kullanılamıyor.": "The Gemini CLI instructions path cannot contain a comma.",
+  "Gemini CLI hesaplarını /auth ile yönet.": "Manage Gemini CLI accounts with /auth.",
+  "Gemini CLI model ve onay seçimlerini bir sonraki başlangıçta uygular.": "Gemini CLI applies model and approval changes on the next start.",
   "Klasör veya oturum ara": "Search folders or sessions",
   "Klasör veya oturum bulunamadı.": "No matching folders or sessions.",
   "Dal ara": "Search branches",
@@ -1085,6 +1090,12 @@ const english = {
   "Canlı Terminal çıktısını göster": "Show live Terminal output",
   "Canlı Terminal çıktısını gizle": "Hide live Terminal output",
   "Sağlayıcı henüz yeni mesaj almaya hazır değil.": "The provider is not ready to receive a new message.",
+  "Son mesaja git": "Jump to latest message",
+  "Terminalde komut açık. İptal etmek için Terminal’de Esc tuşuna bas.": "A command is open in Terminal. Press Esc there to cancel.",
+  "Terminalde bir taslak var. Devam etmek için taslağı tamamla veya temizle.": "Finish or clear the draft in Terminal to continue.",
+  "Giriş satırı henüz tanınmadı. Canlı terminal çıktısını kontrol edebilirsin.": "The input prompt hasn't been recognized yet. You can check the live terminal output.",
+  "Önceki mesajlar yükleniyor…": "Loading earlier messages…",
+  "Önceki mesajlar yüklenemedi. Tekrar dene": "Could not load earlier messages. Retry",
   "Oturum geçmişine dön": "Back to session history",
   "Açık oturumlar": "Open sessions",
   "Kapalı oturumlar": "Closed sessions",

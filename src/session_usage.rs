@@ -40,7 +40,7 @@ impl Window {
             used_percent: used.zip(limit).map(|(u, l)| 100.0 * u as f64 / l as f64),
             source: (used.is_some() || limit.is_some()).then_some(source),
             basis: used.map(|_| {
-                if source == "assistant.usage" {
+                if matches!(source,"assistant.usage" | "gemini.tokens") {
                     "last-request-input"
                 } else {
                     "context-window"
@@ -189,6 +189,17 @@ fn apply(reading: &mut Reading, provider: &str, thread: &str, line: &[u8]) {
     }
     // Deserialize measurements only. Tool arguments or assistant text can
     // occupy most of the read budget in one otherwise valid native record.
+    if provider == "gemini" && kind == "gemini" {
+        // A per-request total cannot stand in for a conversation total.
+        #[derive(Deserialize)]
+        struct GeminiUsage { input: Option<u64> }
+        #[derive(Deserialize)]
+        struct GeminiTurn { tokens: Option<GeminiUsage> }
+        let used = serde_json::from_slice::<GeminiTurn>(line).ok().and_then(|t| t.tokens)
+            .and_then(|t| t.input).filter(|&n| n > 0 && n <= MAX_COUNT);
+        reading.context = Window::new(used, None, "gemini.tokens");
+        return;
+    }
     if provider == "claude" && kind == "assistant" {
         if header.error == Some(true) {
             return;
@@ -486,7 +497,7 @@ fn find_file(
     }
     // Revert can leave several immutable rollouts with the same thread ID.
     // The filesystem cannot select the active one (Codex's state DB does).
-    let suffix = format!("-{thread}");
+    let suffix = format!("-{}", if provider == "gemini" {thread.get(..8)?} else {thread});
     let mut candidate = None;
     for (index, entry) in ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -511,6 +522,14 @@ fn find_file(
         else {
             continue;
         };
+        if provider == "gemini" {
+            if stem.starts_with("session-") && stem.ends_with(&suffix) && name.ends_with(".jsonl")
+                && entry.path().parent().and_then(Path::file_name).is_some_and(|n| n == "chats") {
+                if candidate.is_some() { return None; }
+                candidate = Some(entry.into_path());
+            }
+            continue;
+        }
         let reverted = stem.rsplit_once('_').is_some_and(|(original, rollout)| {
             original.ends_with(&suffix) && uuid::Uuid::parse_str(rollout).is_ok()
         });
@@ -538,6 +557,7 @@ pub(crate) fn snapshot(core: &Arc<Core>, sid: &str) -> Result<Value> {
         "claude" => "projects",
         "codex" => "sessions",
         "copilot" => "session-state",
+        "gemini" => "tmp",
         _ => return Ok(empty()),
     };
     let profile = Profile::for_history(core, provider, &session["accountId"])?;

@@ -19,6 +19,7 @@ fn logs(provider: &str, profile: &Profile) -> Vec<PathBuf> {
     let root = profile.config_dir().join(match provider {
         "codex" => "sessions",
         "claude" => "projects",
+        "gemini" => "tmp",
         _ => "session-state",
     });
     if !root.exists() {
@@ -34,6 +35,8 @@ fn logs(provider: &str, profile: &Profile) -> Vec<PathBuf> {
     {
         if e.file_type().is_some_and(|t| t.is_file())
             && e.path().extension().is_some_and(|x| x == "jsonl")
+            && (provider != "gemini" || e.path().parent().and_then(Path::file_name).is_some_and(|n| n == "chats")
+                && e.file_name().to_str().is_some_and(|n| n.starts_with("session-")))
         {
             out.push(e.path().to_path_buf());
             if out.len() >= 15000 {
@@ -46,6 +49,12 @@ fn logs(provider: &str, profile: &Profile) -> Vec<PathBuf> {
 fn metadata(file: &Path, provider: &str) -> Option<Value> {
     let f = fs::File::open(file).ok()?;
     read_metadata(&f, file, provider)
+}
+
+pub(crate) fn gemini_log_id(file: &Path) -> Option<String> {
+    let entry = metadata(file, "gemini")?;
+    let id = entry["id"].as_str()?;
+    (uuid::Uuid::parse_str(id).ok()?.to_string() == id).then(|| id.to_owned())
 }
 
 fn read_metadata(f: &fs::File, file: &Path, provider: &str) -> Option<Value> {
@@ -68,6 +77,19 @@ fn read_metadata(f: &fs::File, file: &Path, provider: &str) -> Option<Value> {
             return Some(
                 json!({"id":v["payload"]["id"],"cwd":v["payload"]["cwd"],"createdAt":v["payload"]["timestamp"],"file":file}),
             );
+        }
+        if provider == "gemini" {
+            let thread = v["sessionId"].as_str()?;
+            uuid::Uuid::parse_str(thread).ok()?;
+            if v["kind"] != "main" || file.parent()?.file_name()? != "chats"
+                || !file.file_stem()?.to_str()?.ends_with(&format!("-{}", thread.get(..8)?)) { return None; }
+            let marker = file.parent()?.parent()?.join(".project_root");
+            let meta = fs::symlink_metadata(&marker).ok()?;
+            if !meta.is_file() || is_link(&meta) || meta.len() > 32768 { return None; }
+            let mut cwd = String::new();
+            fs::File::open(marker).ok()?.take(32769).read_to_string(&mut cwd).ok()?;
+            if cwd.len() > 32768 || !Path::new(cwd.trim_end()).is_absolute() { return None; }
+            return Some(json!({"id":thread,"cwd":cwd.trim_end(),"createdAt":v["startTime"],"file":file}));
         }
         if provider == "copilot" && v["type"] == "session.start" {
             let cwd = v["data"]["context"]["cwd"]
@@ -150,7 +172,7 @@ fn find_bound_log(
     provider: &str,
     thread: &str,
 ) -> Option<PathBuf> {
-    let suffix = format!("-{thread}");
+    let suffix = format!("-{}", if provider == "gemini" {thread.get(..8)?} else {thread});
     let named = |path: &Path| {
         path.file_stem()
             .and_then(|name| name.to_str())
@@ -247,10 +269,27 @@ pub fn discover(core: &Core, id: &str) -> Result<Option<String>> {
         None
     })
 }
+// Gemini stores session instructions and model-only parts alongside visible
+// turns. Do not render them as prompts in either history reader.
+pub(crate) fn gemini_text(entry: &Value) -> String {
+    let content = entry.get("displayContent").filter(|v| !v.is_null()).unwrap_or(&entry["content"]);
+    let visible = |part: &&str| !part.trim_start().starts_with("<session_context>");
+    if let Some(text) = content.as_str() {
+        return if visible(&text) { text.to_owned() } else { String::new() };
+    }
+    content.as_array().into_iter().flatten().filter(|p| p["thought"] != true)
+        .filter_map(|p| p["text"].as_str()).filter(visible).collect::<Vec<_>>().join("\n")
+}
+
 fn message(line: &[u8], provider: &str) -> Option<(&'static str, String)> {
     let v: Value = serde_json::from_slice(line).ok()?;
     if v["isSidechain"] == true || !v["agentId"].is_null() {
         return None;
+    }
+    if provider == "gemini" {
+        let role = match v["type"].as_str()? { "user" => "user", "gemini" => "assistant", _ => return None };
+        let text = gemini_text(&v);
+        return (!text.trim().is_empty()).then_some((role,text));
     }
     let item = if v["type"] == "response_item" {
         &v["payload"]

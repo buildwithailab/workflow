@@ -192,6 +192,7 @@ pub fn configuration(
     let file = folder.join(format!("{sid}.json"));
     let lease = json!({"sessionId":sid,"runId":run_id,"endpoint":*core.endpoint.lock().unwrap(),"token":token});
     atomic(&file, &serde_json::to_vec(&lease)?)?;
+    if provider == "gemini" { return Ok(Vec::new()); }
     let executable = std::env::current_exe()?;
     let argv = vec!["mcp".to_string(), file.to_string_lossy().to_string()];
     let config = provider_config(provider, &executable, &argv);
@@ -253,8 +254,52 @@ fn saved_copilot_preference(core: &Core, session: &Value, out: &mut Value) {
     if let Some(disabled)=read() {out["copilotSavedDisabled"]=json!(disabled);}
 }
 
+// This is the Workflow-owned Gemini user profile, never the system settings
+// or the user's standalone CLI configuration. Keep concurrent leases separate.
+pub(crate) fn gemini_profile(core: &Core, cmd: &mut portable_pty::CommandBuilder, sid: Option<&str>) -> Result<()> {
+    let path = safe_path(&core.directory, "accounts/GEMINI_CLI_HOME/default/.gemini/settings.json")?;
+    let exe = std::env::current_exe()?;
+    let config = provider_config("gemini", external_path(&exe), &["mcp".into(), "${WORKFLOW_GEMINI_LEASE}".into()]);
+    if !path.try_exists()? {
+        atomic(&path, &serde_json::to_vec_pretty(&config)?)?;
+    } else if fs::metadata(&path)?.len() <= 1024 * 1024 {
+        let bytes = fs::read(&path)?;
+        if let Ok(mut saved) = serde_json::from_slice::<Value>(&bytes) {
+            if refresh_gemini_command(&mut saved, &config) && fs::read(&path)? == bytes {
+                atomic(&path, &serde_json::to_vec_pretty(&saved)?)?;
+            }
+        }
+    }
+    if let Some(id) = sid {
+        let lease = safe_path(&core.directory, &format!("leases/{id}.json"))?;
+        cmd.env("WORKFLOW_GEMINI_LEASE", external_path(&lease));
+        cmd.env("WORKFLOW_GEMINI_EXCLUDED", "workflow-disabled-placeholder");
+    } else {
+        cmd.env_remove("WORKFLOW_GEMINI_LEASE");
+        cmd.env("WORKFLOW_GEMINI_EXCLUDED", "workflow");
+    }
+    Ok(())
+}
+
+// Only relocate an unmodified Workflow server definition. Leave user-managed
+// servers, CLI sign-in settings and explicit exclusions untouched.
+fn refresh_gemini_command(saved: &mut Value, config: &Value) -> bool {
+    let expected = &config["mcpServers"]["workflow"];
+    let Some(server) = saved.pointer_mut("/mcpServers/workflow") else { return false; };
+    if server.as_object().map(|s| s.len()) != Some(3) || server["args"] != expected["args"]
+        || server["trust"] != false || !server["command"].is_string()
+        || server["command"] == expected["command"] { return false; }
+    server["command"] = expected["command"].clone();
+    true
+}
+
 fn provider_config(provider: &str, executable: &std::path::Path, argv: &[String]) -> Value {
     let mut server = json!({"command":executable,"args":argv});
+    if provider == "gemini" {
+        server["trust"] = json!(false);
+        return json!({"mcpServers":{"workflow":server},"context":{"loadMemoryFromIncludeDirectories":true},
+            "mcp":{"excluded":["${WORKFLOW_GEMINI_EXCLUDED}"]}});
+    }
     if provider == "copilot" {
         server["type"] = json!("local");
         server["tools"] = json!(["*"]);
@@ -589,6 +634,23 @@ async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, arg
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relocated_gemini_preserves_auth_and_custom_servers() {
+        let make = |path: &str| provider_config("gemini", std::path::Path::new(path),
+            &["mcp".into(), "${WORKFLOW_GEMINI_LEASE}".into()]);
+        let mut settings = make("previous");
+        settings["security"] = json!({"login":"generated"});
+        settings["mcpServers"]["other"] = json!({"command":"other"});
+        let mut expected = settings.clone();
+        expected["mcpServers"]["workflow"]["command"] = json!("current");
+        assert!(refresh_gemini_command(&mut settings, &make("current")));
+        assert_eq!(settings, expected);
+        assert!(!refresh_gemini_command(&mut settings, &expected));
+        settings["mcpServers"]["workflow"]["args"] = json!(["custom"]);
+        assert!(!refresh_gemini_command(&mut settings, &make("next")));
+        assert_eq!(settings["mcpServers"]["workflow"]["command"], "current");
+    }
+
     #[test]
     fn accepted_connection_waits_for_delayed_and_fragmented_request() {
         for fragmented in [false, true] {

@@ -378,7 +378,16 @@ impl TerminalInput {
         if self.ordinary_draft
             && self.ordinary_clear_revision==Some(self.revision)
             && native_prompt_ready(screen,provider)
-        {self.ordinary_draft=false;self.ordinary_chars=0;self.ordinary_clear_revision=None;}
+            && terminal_prompt(screen, provider).is_none()
+            && wrapped_question_preview(screen, provider).is_none()
+        {
+            self.ordinary_draft = false;
+            self.ordinary_chars = 0;
+            self.ordinary_clear_revision = None;
+            // Up and slash arm the command guard. A confirmed deletion of
+            // that visible draft ends it, but never clears thread_uncertain.
+            self.terminal_slash = false;
+        }
     }
 
     fn records_message_submission(&mut self, screen: &vt100::Screen, provider: &str, data: &[u8]) -> bool {
@@ -727,7 +736,7 @@ pub fn executable(provider: &str, custom: Option<&str>) -> Option<PathBuf> {
         return Some(path);
     }
     #[cfg(windows)]
-    if provider == "copilot" {
+    if matches!(provider, "copilot" | "gemini") {
         return crate::provider_setup::npm_prefix()
             .and_then(|prefix| executable_in(&prefix, provider));
     }
@@ -811,6 +820,8 @@ pub(crate) fn codex_config_string(value: &str, windows_script: bool) -> String {
 }
 pub fn internal_variable(key: &str) -> bool {
     [
+        "GEMINI_CLI_IN_SHELL",
+        "GEMINI_CLI_NESTED_SESSION",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SSE_PORT",
@@ -844,7 +855,7 @@ fn provider_arguments(session: &Value, conversation: Option<&str>) -> Result<Vec
         } else {
             vec!["--resume".into(), conversation.to_string()]
         };
-    } else if provider == "claude" || provider == "copilot" {
+    } else if matches!(provider, "claude" | "copilot" | "gemini") {
         args.extend(["--session-id".into(), session_id.to_string()]);
     }
     if let Some(model) = session["model"].as_str().filter(|s| !s.is_empty()) {
@@ -858,6 +869,10 @@ fn provider_arguments(session: &Value, conversation: Option<&str>) -> Result<Vec
         }
     }
     match (provider, session["approvalMode"].as_str()) {
+        ("gemini", Some(mode @ ("manual" | "edits" | "plan"))) => {
+            let value = match mode { "edits" => "auto_edit", "plan" => "plan", _ => "default" };
+            args.extend(["--approval-mode".into(), value.into()]);
+        }
         ("codex", Some(mode @ ("manual" | "auto"))) => {
             let reviewer = if mode == "auto" {
                 "auto_review"
@@ -1024,6 +1039,9 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "workflow");
+    if provider == "gemini" {
+        crate::mcp::gemini_profile(core, &mut cmd, tools.then_some(session_id))?;
+    }
     if tools {
         crate::rest_fallback::configure(core, &run_id, &mut cmd)?;
     }
@@ -1143,6 +1161,7 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
 
 fn login_arguments(provider: &str) -> Vec<String> {
     match provider {
+        "gemini" => Vec::new(),
         "claude" => vec!["auth".into(), "login".into()],
         _ => vec!["login".into()],
     }
@@ -1468,7 +1487,7 @@ pub fn login(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     let mut current = core.login_terminal.lock().unwrap();
     if action == "start" {
         let provider = string(args, "provider")?;
-        if !["codex", "claude", "copilot"].contains(&provider) {
+        if !["codex", "claude", "copilot", "gemini"].contains(&provider) {
             bail!("Sağlayıcı geçersiz")
         }
         if current
@@ -1507,7 +1526,12 @@ pub fn login(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         let mut cmd = command(&exe, &arguments);
         profile.apply_pty(&mut cmd);
         network.apply_pty(&mut cmd);
-        cmd.cwd(&core.directory);
+        if provider == "gemini" {
+            crate::mcp::gemini_profile(core, &mut cmd, None)?;
+            let login = crate::core::safe_path(&core.directory,"login/gemini")?;
+            fs::create_dir_all(&login)?;
+            cmd.cwd(crate::core::external_path(&login));
+        } else { cmd.cwd(&core.directory); }
         cmd.env("TERM", "xterm-256color");
         let (terminal, mut child, reader) = spawn_terminal(cmd, id(), provider)?;
         crate::diagnostics::provider_event(provider,terminal.pid,None,false);
@@ -1690,7 +1714,71 @@ fn terminal_submits_message(screen: &vt100::Screen, provider: &str, data: &[u8],
     })
 }
 
+// Gemini draws a hollow editor between block borders. The cursor must still
+// belong to that editor. Its placeholder also appears during generation.
+fn gemini_draft(screen: &vt100::Screen) -> Option<String> {
+    gemini_composer_frame(screen).map(|(draft, _)| draft)
+}
+
+fn gemini_composer_frame(screen: &vt100::Screen) -> Option<(String, usize)> {
+    if !screen.bracketed_paste() { return None; }
+    let rows = screen.rows(0, screen.size().1).collect::<Vec<_>>();
+    let (row, col) = screen.cursor_position();
+    let (height, width) = screen.size();
+    // After resume ConPTY can park the hardware cursor in the bottom
+    // right cell. Gemini then draws a single inverse cell as its caret.
+    // Only accept it inside the bottom editor frame, never in scrollback.
+    let (cursor, col) = if row + 1 == height && col + 1 == width {
+        let bottom = rows.iter().rposition(|line| {
+            let line = line.trim_start();
+            line.starts_with("▀▀▀▀▀") || line.starts_with("─────")
+        })?;
+        let top = rows[..bottom].iter().rposition(|line| {
+            let line = line.trim_start();
+            line.starts_with("▄▄▄▄▄") || line.starts_with("─────")
+        })?;
+        let mut caret = None;
+        for y in top + 1..bottom {
+            for x in 0..width {
+                if screen.cell(y as u16, x).is_some_and(|cell| cell.inverse())
+                    && caret.replace((y, x)).is_some()
+                { return None; }
+            }
+        }
+        caret?
+    } else {
+        (usize::from(row), col)
+    };
+    // ConPTY also represents the high-contrast block frame as horizontal rules.
+    let start = (0..cursor).rev().find(|&i| {
+        let line = rows[i].trim_start();
+        line.starts_with("▄▄▄▄▄") || line.starts_with("─────")
+    })? + 1;
+    let bottom = if rows[start-1].trim_start().starts_with("▄▄▄▄▄") { "▀▀▀▀▀" } else { "─────" };
+    let end = (cursor+1..rows.len()).find(|&i| rows[i].trim_start().starts_with(bottom))?;
+    let footer = rows[end+1..].join(" ").to_ascii_lowercase();
+    let activity = rows[start.saturating_sub(5)..start].join(" ").to_ascii_lowercase();
+    if !(footer.contains("/model") || footer.contains("sandbox") && footer.contains("/directory"))
+        || question_overlay(&footer) || ["esc to cancel","esc to interrupt","waiting for","enter to confirm"]
+            .iter().any(|s| activity.contains(s) || footer.contains(s)) { return None; }
+    let first = rows[start].trim_start().strip_prefix('>')?;
+    let mut text = first.trim().to_owned();
+    for row in &rows[start+1..end] { text.push('\n'); text.push_str(row.trim()); }
+    if col <= 4 && start == cursor && end == start+1
+        && text == "Type your message or @path/to/file" { text.clear(); }
+    Some((text, end))
+}
+
+fn submitted_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
+    match provider {
+        "codex" => codex_composer_text(screen),
+        "gemini" => gemini_draft(screen),
+        _ => provider_composer(screen).map(|(text, _)| text.trim().to_owned()),
+    }
+}
+
 fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
+    if provider == "gemini" { return gemini_draft(screen); }
     if provider == "codex" {
         if !screen.bracketed_paste() || !codex_composer_unblocked(screen) { return None; }
         let rows = screen.rows(0, screen.size().1).collect::<Vec<_>>();
@@ -1712,6 +1800,7 @@ fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<Str
 }
 
 fn native_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
+    if provider == "gemini" { return gemini_draft(screen).is_some_and(|d| d.is_empty()); }
     if provider == "codex" {
         return codex_prompt_ready(screen);
     }
@@ -1778,7 +1867,8 @@ fn provider_composer_frame(screen: &vt100::Screen) -> Option<(String, String, us
             return None;
         }
         let end = (start + 1..lines.len()).find(|&index| divider(&lines[index]))?;
-        let footer = screen_text(screen, end + 1).replace('\n', " ").to_ascii_lowercase();
+        let footer = screen_text(screen, end + 1)
+            .split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         if question_overlay(&footer) {
             return None;
         }
@@ -2454,6 +2544,10 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     // composer, whether empty or filled. Otherwise pasting reactivates old menus.
     if provider == "codex" && codex_editable_composer(screen) {
         display_start = usize::from(screen.cursor_position().0) + 1;
+    } else if provider == "gemini" {
+        if let Some((_, frame_end)) = gemini_composer_frame(screen) {
+            display_start = frame_end + 1;
+        }
     } else if provider != "codex" && terminal_composer_draft(screen, provider).is_some() {
         // Ignore old dialogs above the input while still checking for overlays
         // drawn below an otherwise recognizable native composer.
@@ -2592,6 +2686,7 @@ fn wrapped_question_preview(screen: &vt100::Screen, provider: &str) -> Option<Te
 
 #[derive(Default)]
 pub(crate) struct ChatTerminalState {
+    pub blocked: Option<&'static str>,
     pub ticket: Value,
     pub recovery_ticket: Value,
     pub mismatch: bool,
@@ -2785,6 +2880,18 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
         && recoverable_composer(&input, screen.screen(), &terminal.provider)
     {
         state.recovery_ticket = json!({"runId":terminal.run_id,"inputRevision":input.revision});
+    } else if !raw_prompt_visible {
+        state.blocked = Some(if !chat_is_bound(session) {
+            "unbound"
+        } else if input.chat_pasting || input.chat_pending {
+            "pending"
+        } else if input.terminal_slash {
+            "command"
+        } else if input.ordinary_draft {
+            "draft"
+        } else {
+            "composer"
+        });
     }
     state
 }
@@ -3601,6 +3708,9 @@ fn submit_chat_draft(
                     && terminal_composer_draft(screen.screen(), &current.provider)
                         .is_some_and(|draft| draft.trim() == text.trim())
                     && wrapped_question_preview(screen.screen(), &current.provider).is_none()
+            } else if current.provider == "gemini" {
+                sequence > pasted_sequence && gemini_draft(screen.screen()).is_some_and(|draft|
+                    draft.split_whitespace().eq(text.split_whitespace()))
             } else if current.provider == "codex" {
                 codex_draft_visible(screen.screen(), text, indent)
             } else {
@@ -3736,23 +3846,22 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             let _guard = core.operations.lock().unwrap();
             let terminal = get(core, args)?;
             let data = string(args, "data")?.as_bytes();
-            if matches!(terminal.provider.as_str(), "codex" | "claude" | "copilot") {
+            if matches!(terminal.provider.as_str(), "codex" | "claude" | "copilot" | "gemini") {
                 let screen = terminal.screen.lock().unwrap();
                 if terminal.exited.load(Ordering::SeqCst) {
                     bail!("Oturum kapalı");
+                }
+                // Focus reports are terminal protocol, not edits. In particular,
+                // switching to Chat must not supersede a pending clear echo.
+                if matches!(data, b"\x1b[I" | b"\x1b[O") {
+                    terminal.input.lock().unwrap().write_bytes(data)?;
+                    return Ok(json!(true));
                 }
                 let composer_empty = provider_prompt_ready(screen.screen(), &terminal.provider);
                 let visible_draft = data
                     .iter()
                     .any(|byte| matches!(byte, b'\r' | b'\n'))
-                    .then(|| {
-                        if terminal.provider == "codex" {
-                            codex_composer_text(screen.screen())
-                        } else {
-                            provider_composer(screen.screen())
-                                .map(|(text, _)| text.trim().to_owned())
-                        }
-                    })
+                    .then(|| submitted_draft(screen.screen(), &terminal.provider))
                     .flatten();
                 let mut input = terminal.input.lock().unwrap();
                 let owned_verification=input.verification_draft.as_ref().is_some_and(|draft|draft.revision==input.revision);
@@ -4569,6 +4678,54 @@ mod tests {
         }
     }
     #[test]
+    fn gemini_login_new_and_resume_are_non_prompting() {
+        let sid = id();
+        let old = id();
+        let session = json!({"id":sid,"provider":"gemini","model":"flash","approvalMode":"plan"});
+        assert_eq!(provider_arguments(&session, None).unwrap(),
+            ["--session-id",&sid,"--model","flash","--approval-mode","plan"]);
+        assert_eq!(provider_arguments(&session,Some(&old)).unwrap(),
+            ["--resume",&old,"--model","flash","--approval-mode","plan"]);
+        assert!(login_arguments("gemini").is_empty());
+    }
+
+    #[test]
+    fn gemini_resume_uses_a_single_visual_caret_when_conpty_parks_cursor() {
+        let caret = "\x1b[7m \x1b[27m";
+        for (status, input, ready) in [
+            ("Shift+Tab to accept edits", format!("{caret} Type your message or @path/to/file"), true),
+            ("", "  Type your message or @path/to/file".into(), false),
+            ("", format!("{caret}{caret} Type your message or @path/to/file"), false),
+            ("", format!("draft{caret}"), false),
+            ("Thinking... (esc to cancel)", format!("{caret} Type your message or @path/to/file"), false),
+        ] {
+            let mut parser = vt100::Parser::new(36,120,0);
+            parser.process(format!("\x1b[?2004h{status}\r\n──────────\r\n > {input}\r\n──────────\r\nworkspace (/directory) sandbox /model\x1b[36;120H").as_bytes());
+            assert_eq!(provider_prompt_ready(parser.screen(), "gemini"), ready);
+        }
+    }
+
+    #[test]
+    fn gemini_requires_editor_focus_and_rejects_busy_or_overlaid_prompts() {
+        let placeholder = "  Type your message or @path/to/file";
+        for (status, draft, position, ready) in [
+            ("Shift+Tab to accept edits",placeholder,"3;4",true),
+            ("Thinking... (esc to cancel, 4s)",placeholder,"3;4",false),
+            ("",placeholder,"7;1",false),
+            ("", "existing draft","3;15",false),
+            ("","Type your message or @path/to/file","3;40",false),
+        ] {
+            for (top,bottom) in [("▄▄▄▄▄▄▄▄▄","▀▀▀▀▀▀▀▀▀"),("─────────","─────────")] {
+            let mut parser = vt100::Parser::new(24,100,0);
+            parser.process(format!("\x1b[?2004h{status}\r\n{top}\r\n > {draft}\r\n{bottom}\r\nworkspace (/directory) sandbox /model\x1b[{position}H").as_bytes());
+            assert_eq!(provider_prompt_ready(parser.screen(),"gemini"),ready);
+            parser.process(b"\x1b[?2004l");
+            assert!(!provider_prompt_ready(parser.screen(),"gemini"));
+            }
+        }
+    }
+
+    #[test]
     fn claude_effort_is_scoped_to_new_and_resumed_provider_processes() {
         let session = json!({"id":"sample","provider":"claude","model":"sample-model","effort":"high"});
         for conversation in [None, Some("sample-conversation")] {
@@ -4691,6 +4848,28 @@ mod tests {
             show(&mut parser,"");
             input.reconcile_ordinary_draft(parser.screen(),provider);
             assert!(!input.ordinary_draft);
+            for recall in [b"\x1b[A".as_slice(), b"/"] {
+                input.records_message_submission(parser.screen(),provider,recall);
+                input.write_from_terminal(recall,true,None).unwrap();
+                assert!(input.terminal_slash);
+                show(&mut parser,"/help");
+                input.records_message_submission(parser.screen(),provider,b"\x15");
+                input.write_from_terminal(b"\x15",false,Some("/help")).unwrap();
+                input.reconcile_ordinary_draft(parser.screen(),provider);
+                assert!(input.terminal_slash);
+                show(&mut parser,"");
+                input.reconcile_ordinary_draft(parser.screen(),provider);
+                assert!(!input.terminal_slash && !input.ordinary_draft,"{provider}");
+            }
+        }
+    }
+
+    #[test]
+    fn copilot_padded_footer_still_requires_an_idle_empty_editor() {
+        for (draft, extra, ready) in [("", "", true), ("a", "", false), ("", "Esc   to interrupt", false)] {
+            let mut p = vt100::Parser::new(12, 80, 0);
+            p.process(format!("\x1b[?2004h─────────\r\n❯ {draft}\r\n─────────\r\nInteractive · Manual   \u{a0}Approval {extra}").as_bytes());
+            assert_eq!(native_prompt_ready(p.screen(), "copilot"), ready);
         }
     }
 
@@ -5197,6 +5376,20 @@ mod tests {
             recoverable_draft: None,
             verification_draft: None,
         };
+        // An ordinary draft can become a command after Home + slash.
+        let visible = |text: &str| {
+            let mut parser = vt100::Parser::new(24, 100, 0);
+            parser.process(format!("\x1b[?2004h──────────\r\n > {text}\r\n──────────\r\nworkspace (/directory) sandbox /model\x1b[2;5H").as_bytes());
+            submitted_draft(parser.screen(), "gemini")
+        };
+        assert_eq!(visible("ordinary input").as_deref(), Some("ordinary input"));
+        input.write_from_terminal(b"resume", true, None).unwrap();
+        input.write_from_terminal(b"\x1b[H", false, None).unwrap();
+        input.write_from_terminal(b"/", false, None).unwrap();
+        assert!(!input.terminal_slash);
+        input.write_from_terminal(b"\r", false, visible("/resume").as_deref()).unwrap();
+        assert!(input.thread_uncertain);
+        input.thread_uncertain = false;
         input.write_from_terminal(b"/", true, None).unwrap();
         input
             .write_from_terminal(b"\r", false, Some("/status"))

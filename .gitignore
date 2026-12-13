@@ -30,6 +30,9 @@
 .codex/
 .claude/
 .copilot/
+.gemini/
+oauth_creds.json
+google_accounts.json
 .workflow/
 .agentloom/
 .credentials.json

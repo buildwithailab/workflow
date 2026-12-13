@@ -69,7 +69,7 @@ function Assert-MacUpdatePackage([byte[]]$ArchiveBytes, [string]$Version, [strin
                 throw 'Application archive contains an unsafe or unexpected path.'
             }
             foreach ($part in $name.Split('/')) {
-                if ($part -match '^(?:\.env.*|\.git|\.codex|\.claude|\.copilot|accounts|profiles|sessions|transcripts|leases|ui-profile|browser-profiles|teams-profile|Cookies|Login Data|Local State|auth(?:-status)?\.json|(?:\.)?credentials(?:\..*)?\.json|workspace\.json|ready\.json)$' -or
+                if ($part -match '^(?:\.env.*|\.git|\.codex|\.claude|\.copilot|\.gemini|oauth_creds\.json|google_accounts\.json|accounts|profiles|sessions|transcripts|leases|ui-profile|browser-profiles|teams-profile|Cookies|Login Data|Local State|auth(?:-status)?\.json|(?:\.)?credentials(?:\..*)?\.json|workspace\.json|ready\.json)$' -or
                     $part -match '\.(?:pem|key|pfx|p12|log|jsonl|sqlite[^.]*|db(?:-wal|-shm)?)$') {
                     throw 'Application archive contains local data or credentials.'
                 }

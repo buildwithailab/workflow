@@ -213,6 +213,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 ("codex", "Codex"),
                 ("claude", "Claude Code"),
                 ("copilot", "GitHub Copilot"),
+                ("gemini", "Gemini CLI"),
             ] {
                 let exe = usage::executable(core, name);
                 providers.push(
@@ -223,7 +224,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         }
         "provider_path" => {
             let provider = string(args, "provider")?;
-            if !["codex", "claude", "copilot"].contains(&provider) {
+            if !["codex", "claude", "copilot", "gemini"].contains(&provider) {
                 bail!("Sağlayıcı geçersiz")
             }
             let exe = string(args, "path")?;

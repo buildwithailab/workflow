@@ -83,7 +83,7 @@ impl Template {
             if s.name.trim().is_empty()
                 || s.name.len() > 160
                 || !portable_text(&s.name)
-                || !["codex", "claude", "copilot"].contains(&s.provider.as_str())
+                || !["codex", "claude", "copilot", "gemini"].contains(&s.provider.as_str())
                 || !["direct", "isolated"].contains(&s.workspace_mode.as_str())
                 || s.model.as_ref().is_some_and(|v| {
                     v.len() > 128 || !portable_text(v) || v.chars().any(|c| c.is_control())
@@ -289,7 +289,7 @@ fn apply(core: &Core, args: &Value) -> Result<Value> {
     }
     for provider in providers {
         if !provider.as_str().is_some_and(|p| {
-            ["codex", "claude", "copilot"].contains(&p) && usage::executable(core, p).is_some()
+            ["codex", "claude", "copilot", "gemini"].contains(&p) && usage::executable(core, p).is_some()
         }) {
             bail!("Her oturum için kurulu bir sağlayıcı seç.");
         }
