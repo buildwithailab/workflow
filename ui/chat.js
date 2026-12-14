@@ -290,7 +290,8 @@ function paintChatComposer(selected, chat) {
   $("#chat-terminal-prompt").hidden = !prompt;
   const heading = prompt ? tr(prompt.kind === "approval" ? "Onayın bekleniyor" : "Yanıtın bekleniyor") : "";
   if (title.textContent !== heading) title.textContent = heading;
-  const promptBody = prompt?.kind === "approval" && prompt.menu ? prompt.menu.question || prompt.text : prompt?.text || "";
+  const command = prompt?.command;
+  const promptBody = command?.body ?? (prompt?.kind === "approval" && prompt.menu ? prompt.menu.question || prompt.text : prompt?.text || "");
   if (promptText.textContent !== promptBody) promptText.textContent = promptBody;
   const choiceArea = $("#chat-terminal-choices");
   const menu = prompt?.menu;
@@ -302,17 +303,35 @@ function paintChatComposer(selected, chat) {
   if (choiceArea.dataset.key !== renderKey) {
     choiceArea.dataset.key = renderKey;
     choiceArea.replaceChildren();
+    if (command) promptText.scrollTop = 0;
     if (menu && questionCard) {
       choiceArea.append(createChatQuestion(chat, choiceKey, menu.question,
         menu.choices.map((label, index) => ({ number: index + 1, label, description: menu.descriptions?.[index] || "" }))
           .filter(choice => choice.number !== menu.customChoice),
         response => answerTerminalChoice(id, choiceKey, response), !!menu.customChoice));
     } else if (control) {
-      for(const [key,label,title] of [['up','↑','Önceki seçenek'],['down','↓','Sonraki seçenek'],['confirm','Enter','Seçili seçeneği gönder'],['cancel','Esc','İptal']]){
-        const button=el('button','chat-prompt-key',label);button.type='button';button.title=tr(title);button.setAttribute('aria-label',tr(title));
-        button.onclick=event=>{if(event.detail>1)return;sendChatPromptKey(id,choiceKey,key).catch(error);};choiceArea.append(button);
+      const keys = [];
+      if (command) choiceArea.append(el("div", "chat-command-options", command.options));
+      if (command?.pageable) {
+        keys.push(["pageUp", "PgUp", "Komutun önceki sayfası"], ["pageDown", "PgDn", "Komutun sonraki sayfası"]);
       }
-      choiceArea.append(el('span','help',tr('Seçimi oklarla değiştirip Enter ile gönder.')));
+      keys.push(["up", "↑", "Önceki seçenek"], ["down", "↓", "Sonraki seçenek"],
+        ["confirm", "Enter", "Seçili seçeneği gönder"], ["cancel", "Esc", "İptal"]);
+      for (const [key, label, title] of keys) {
+        const button = el("button", "chat-prompt-key", label);
+        button.type = "button";
+        button.title = tr(title);
+        button.setAttribute("aria-label", tr(title));
+        if (command && key !== "cancel") button.dataset.commandKey = key;
+        button.onclick = event => {
+          if (event.detail > 1) return;
+          sendChatPromptKey(id, choiceKey, key).catch(error);
+        };
+        choiceArea.append(button);
+      }
+      choiceArea.append(command?.reviewRequired
+        ? el("span", "chat-review-hint", tr("Onay için önce PgDn ile komutun kalan satırlarını görüntüle."))
+        : el("span", "help", tr("Seçimi oklarla değiştirip Enter ile gönder.")));
     } else if (menu) {
       for (const [index, label] of menu.choices.entries()) {
         const button = el("button", "", `${index + 1} · ${label}`);
@@ -331,9 +350,12 @@ function paintChatComposer(selected, chat) {
     }
   }
   $("#chat-terminal-prompt").classList.toggle("question-card", !!questionCard);
-  promptText.hidden = !!questionCard||!!control;
-  paintChatPromptPreview(id,control);
+  promptText.hidden = !!questionCard || (!!control && !command);
+  paintChatPromptPreview(id, command ? null : control);
   choiceArea.hidden = !menu&&!control;
+  for (const button of choiceArea.querySelectorAll("[data-command-key]")) {
+    button.dataset.reviewRequired = String(!!control?.awaitingRedraw || !!command?.disabledKeys.includes(button.dataset.commandKey));
+  }
   updateQuestionControls(choiceArea, stopping || !!chat.answeringPrompt || !!terminalInputPending);
   for (const card of $("#chat-turns").querySelectorAll(".chat-question-card")) {
     updateQuestionControls(card, !ready || terminalInputPending || chat.sending || !!chat.pending || !!chat.loadError
@@ -369,7 +391,7 @@ function paintChatPromptPreview(id,control){
     host.setAttribute('aria-label',tr('Canlı izin ekranı'));
     $('#chat-terminal-prompt-text').after(host);
     const screen=control.screen;
-    const term=new Terminal({cols:screen.cols,rows:screen.rows,fontSize:12,lineHeight:1.25,fontFamily:'Consolas, Menlo, monospace',scrollback:0,disableStdin:true,cursorBlink:false,theme:workflowTheme.terminalTheme()});
+    const term=createWorkflowTerminal({cols:screen.cols,rows:screen.rows,fontSize:12,lineHeight:1.25,fontFamily:'Consolas, Menlo, monospace',scrollback:0,disableStdin:true,cursorBlink:false,theme:workflowTheme.terminalTheme()});
     term.open(content);
     chatPromptPreview={id,host,content,term,releaseTheme:workflowTheme.bindTerminal(term),latest:null,drawing:false,data:null};
   }
@@ -447,7 +469,7 @@ function updateQuestionControls(card, disabled) {
   card.dataset.disabled = String(!!disabled);
   for (const nested of card.querySelectorAll(".chat-question-card")) nested.dataset.disabled = String(!!disabled);
   for (const control of card.querySelectorAll("input, button")) {
-    control.disabled = !!disabled || (control.classList.contains("chat-custom-send")
+    control.disabled = !!disabled || control.dataset.reviewRequired === "true" || (control.classList.contains("chat-custom-send")
       && !card.querySelector(".chat-custom-input")?.value.trim()) || (control.classList.contains("chat-choice-send")
       && !card.querySelector('input[type="radio"]:checked'));
   }

@@ -22,6 +22,7 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
       const folder = path.join(temporary, provider + "-approval-project");
       fs.mkdirSync(folder);
       for (const marker of ["chat-terminal-fixture", "approval-permission-fixture", "approval-activity-redraw-fixture"]) fs.writeFileSync(path.join(folder, marker), "");
+      if (provider === "copilot") fs.writeFileSync(path.join(folder, "approval-queue-fixture"), "");
       if(keyboardFallback)fs.writeFileSync(path.join(folder,'approval-keyboard-fixture'),'');
       const project = await api("app", "add_project", { directory: folder });
       const session = await api("app", "create_session", { projectId: project.id, provider, workspaceMode: "isolated", tools: false });
@@ -177,6 +178,60 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
         const live = await api("chat", "interaction", { id });
         assert(attached.pid === pid && attached.runId === runId && live.conversationId === conversationId, "same process and bound conversation");
         assert.equal(await input.inputValue(), draft, "answer preserves the separate composer draft");
+      }
+      if (provider === "copilot") {
+        const offset = wire().length;
+        signal("open-queue");
+        const first = await until(async () => {
+          const current = await prompt();
+          return current?.kind === "approval" && current.menu?.question.includes("sample-5") && current.menu;
+        }, "complete Copilot command with queue counter");
+        await card.getByRole("button", { name: "1 · Yes", exact: true }).click();
+        const keyButton = name => card.getByRole("button", { name, exact: true });
+        const enter = keyButton("Submit selected option");
+        const next = keyButton("Next command page");
+        const previous = keyButton("Previous command page");
+        for (const round of [6, 7]) {
+          const pageText = index => card.locator("pre").filter({hasText: "sample-" + round + "-" + index});
+          await pageText(0).waitFor();
+          const state = await api("chat", "interaction", {id});
+          assert(state.terminalPrompt.command.reviewRequired && state.terminalControl);
+          assert(await enter.isDisabled(), "cannot approve an unread command");
+          assert(await previous.isDisabled(), "first page cannot navigate backwards");
+          const key = keyPress => api("chat", "prompt_key", {id,runId,...state.terminalControl,keyPress});
+          await rejectPrompt(answer(first, 1), /Soru değişti/);
+          await rejectPrompt(key("confirm"), /kalan satırlarını/);
+          await next.click();
+          await pageText(1).waitFor();
+          assert(await next.isDisabled(), "last page cannot navigate forwards");
+          await rejectPrompt(key("pageDown"), /Soru değişti/);
+          if (round === 6) {
+            await previous.click();
+            await pageText(0).waitFor();
+            await next.click();
+            await pageText(1).waitFor();
+          } else {
+            await keyButton("Next option").click();
+            const pending = await until(async () => {
+              const current = (await api("chat", "interaction", {id})).terminalControl;
+              return current?.awaitingRedraw && current;
+            }, "navigation is awaiting the Copilot redraw");
+            await rejectPrompt(api("chat", "prompt_key", {id, runId, ...pending, keyPress:"confirm"}), /Soru değişti/);
+            await rejectPrompt(api("chat", "prompt_key", {id, runId, ...pending, keyPress:"down"}), /Soru değişti/);
+            await until(() => enter.isDisabled(), "previous selection cannot be confirmed before redraw");
+            signal("release-queue-redraw");
+            await card.locator(".chat-command-options").filter({hasText:"❯ 2."}).waitFor();
+            await keyButton("Next option").click();
+            await card.locator(".chat-command-options").filter({hasText:"❯ 3."}).waitFor();
+          }
+          await enter.click();
+        }
+        await card.waitFor({state: "hidden"});
+        assert.deepEqual([5, 6, 7].map(decision), ["1","1","3"]);
+        assert.equal(wire().slice(offset), "\r\x1b[6~\x1b[5~\x1b[6~\r\x1b[6~\x1b[B\x1b[B\r");
+        assert.equal((await api("chat", "interaction", {id})).conversationId, conversationId);
+        assert.equal(await input.inputValue(), draft);
+        console.log("PASS consecutive Copilot commands, review gates, pagination, denial and stale input");
       }
       await api("terminal", "stop", { id, runId });
       console.log("PASS " + provider + " Chat approval for once, scoped consent and denial with exact PTY input and guarded target changes");

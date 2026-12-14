@@ -96,7 +96,7 @@ function page(h){const p=h.page();p.evaluate=(fn,arg)=>h.eval(`(${fn.toString()}
 async function approvals(inlineDiff=false){
   const h=new Native(inlineDiff?"inline diff":"approval",inlineDiff);
   await require("./chat-approvals.cjs")({start:()=>h.start(),stop:()=>h.stop(),api:(...a)=>h.api(...a),until,sleep,page:()=>page(h),temporary:h.directory,data:h.data,inlineDiff,
-    rejectPrompt:(pending,pattern)=>assert.rejects(pending,error=>error.nativeAction==="chat.answer_prompt"&&pattern.test(error.message))});
+    rejectPrompt:(pending,pattern)=>assert.rejects(pending,error=>["chat.answer_prompt","chat.prompt_key"].includes(error.nativeAction)&&pattern.test(error.message))});
   checks+=3;console.log("PASS native "+(inlineDiff?"inline diff":"command target")+" identity with all three controlled providers");
 }
 async function delivery(){

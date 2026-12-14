@@ -1823,9 +1823,12 @@ function createCard(s, index) {
     if (v.ready && !active(s.id) && !starting.has(s.id)) attach(v, session(s.id)).catch(error);
   }, "card-summary");
   earlier.hidden = recent.hidden = true;
-  foot.append(path, account, earlier, recent, newSessionUsageButton(s.id), summary);
+  const reviewHint = el("span", "card-review-hint", tr("Onaydan önce PgDn veya Boşluk ile komutun tamamını görüntüle."));
+  reviewHint.hidden = true;
+  reviewHint.title = reviewHint.textContent;
+  foot.append(reviewHint, path, account, earlier, recent, newSessionUsageButton(s.id), summary);
   card.append(host, foot);
-  const term = new Terminal({
+  const term = createWorkflowTerminal({
       cols: 120,
       rows: 36,
       fontFamily: 'Consolas, "Cascadia Code", monospace',
@@ -1843,7 +1846,7 @@ function createCard(s, index) {
   holder.style.cssText = "position:absolute;inset:9px 3px 3px 10px";
   host.prepend(holder);
   const v = {
-    earlier, recent, holder,
+    earlier, recent, holder, reviewHint,
     releaseTheme: workflowTheme.bindTerminal(term),
     card,
     head,
@@ -1999,7 +2002,7 @@ function showTerminalOutput(v) {
   nav.append(newer, count, older);
   box.append(nav, host);
   modal(tr("Önceki çıktı") + " · " + session(id).name, box);
-  const term = new Terminal({
+  const term = createWorkflowTerminal({
     disableStdin:true, cursorBlink:false, scrollback:2000, fontSize:13,
     fontFamily:v.term.options.fontFamily, theme:workflowTheme.terminalTheme(),
   });
@@ -2257,6 +2260,7 @@ async function acknowledgeTerminalOutput(v, packet) {
 function bindTerminalActivity(id, v, runId) {
   if (v.runId === runId) return;
   v.nativeActivity = null;
+  if (v.reviewHint) v.reviewHint.hidden = true;
   v.activityText = "";
   activity.delete(id);
 }
@@ -2317,6 +2321,7 @@ function terminalPacket(p) {
 function detectActivity(id, v) {
   const text = v.activityText.slice(-2200);
   const current = v.nativeActivity?.runId === v.runId ? v.nativeActivity : null;
+  if (v.reviewHint) v.reviewHint.hidden = !current?.reviewRequired;
   let s;
   if (current?.promptKind === "approval" || current?.promptKind === "question")
     s = { key: "permission", label: tr(current.promptKind === "question" ? "Yanıt bekliyor" : "İzin bekliyor") };
@@ -2497,7 +2502,12 @@ async function toggleTerminal(id) {
   renderCards();
   if (shownChatId === id) paintChatComposer(session(id), chatView(id));
   try {
-    const snapshot = await api("terminal", "start", { id });
+    // Start the provider at the actual card size. A default-width first paint
+    // arriving after the first resize leaves pieces of the old prompt behind.
+    const view = views.get(id);
+    const size = view && !view.chatOnly && !view.card.hidden && view.host.clientWidth && view.host.clientHeight
+      ? view.fit.proposeDimensions() : null;
+    const snapshot = await api("terminal", "start", { id, cols: size?.cols, rows: size?.rows });
     await sync();
     const v = views.get(id);
     if (v) await attach(v, session(id));
@@ -3751,7 +3761,7 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
   let ended = false;
   let since = 0;
   let normalizedScreen = false;
-  const term = new Terminal({
+  const term = createWorkflowTerminal({
     cols: 120,
     rows: 36,
     cursorBlink: true,
@@ -6420,6 +6430,30 @@ function scheduleViewport() {
   return request.promise;
 }
 
+// xterm's default width table predates newer emoji. A one-cell difference
+// shifts cursor-relative TUI redraws even with the exact same PTY byte stream.
+let terminalUnicode;
+function configureTerminalWidths(ranges) {
+  const widths = new Uint8Array(0x110000).fill(1);
+  for (const [first, end, width] of ranges) widths.fill(width, first, end);
+  terminalUnicode = {
+    version: "workflow-vt",
+    wcwidth: cp => widths[cp] ?? 1,
+    charProperties(cp, previous) {
+      // xterm packs width in bits 1..2 and the combining flag in bit 0.
+      const width = widths[cp] ?? 1, prior = (previous >>> 1) & 3;
+      return width === 0 && prior ? (prior << 1) | 1 : width << 1;
+    },
+  };
+}
+function createWorkflowTerminal(options) {
+  const term = new Terminal({ ...options, allowProposedApi: true });
+  term.unicode.register(terminalUnicode);
+  term.unicode.activeVersion = terminalUnicode.version;
+  term.options.allowProposedApi = false;
+  return term;
+}
+
 async function initialize() {
   try {
     const saved = JSON.parse(
@@ -6465,6 +6499,7 @@ async function initialize() {
     for (const [id, height] of Object.entries(sections))
       if ($("#" + id)) $("#" + id).style.height = height;
   } catch {}
+  configureTerminalWidths(await api("terminal", "widths"));
   await listen("notification-session", ({ payload }) =>
     selectSession(payload, true),
   );

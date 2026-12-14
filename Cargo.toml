@@ -1,6 +1,6 @@
 [package]
 name = "workflow"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2021"
 description = "Local agent workbench"
 license = "MIT"
@@ -45,6 +45,7 @@ dunce = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "native-tls", "system-proxy"] }
 
 unicode-normalization = "0.1"
+unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tiberius = { version = "0.12.3", default-features = false, features = ["winauth"] }

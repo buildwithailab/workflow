@@ -782,6 +782,57 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
         }
         io::stdout().flush()?;
     }
+    if provider == "copilot" && env::current_dir()?.join("approval-queue-fixture").is_file() {
+        wait_for("open-queue")?;
+        // Consecutive permissions replace each other without an idle prompt.
+        for round in 5..=7 {
+            let mut page = 0;
+            let mut choice = 1;
+            loop {
+                print!("\x1b[?2004h\x1b[2J\x1b[H");
+                if round != 6 {
+                    if round < 7 { print!("Permission request ({} remaining)\r\n", 7 - round); }
+                    print!("╭────────────────────────────╮\r\n│ Sample {round} │\r\n│ ─────────── │\r\n");
+                }
+                if round == 5 {
+                    print!("│ ╭────────╮ │\r\n│ │ echo sample-{round} │ │\r\n│ ╰────────╯ │\r\n");
+                } else {
+                    let status = if page == 0 {
+                        "↓ 1 more line below · pgdn/space to view before approving"
+                    } else { "↑ 1 line above · pgup to scroll up" };
+                    print!("│ │ echo sample-{round}-{page} │ │\r\n│ {status} │\r\n");
+                }
+                print!("│ Do you want to run this command? │\r\n");
+                for (i, label) in ["Yes", "Yes, remember for this session", "No (Esc)"].iter().enumerate() {
+                    if round == 7 && choice != i + 1 { continue; }
+                    let marker = if choice == i + 1 { '❯' } else { ' ' };
+                    print!("│ {marker} {}. {label} │\r\n", i + 1);
+                }
+                let scroll = if round == 5 { "" } else { "pgup/pgdn to scroll · " };
+                print!("│ ↑/↓ to navigate · {scroll}enter to select · esc to cancel │\r\n╰────────────────────────────╯");
+                io::stdout().flush()?;
+                match byte()? {
+                    b'\r' if round == 5 || page == 1 => {
+                        fs::write(path(&format!("decision-{round}")), choice.to_string())?;
+                        break;
+                    }
+                    b'\x1b' if byte()? == b'[' => match byte()? {
+                        b'A' if choice > 1 => choice -= 1,
+                        b'B' if choice < 3 => {
+                            choice += 1;
+                            if round == 7 && choice == 2 { wait_for("release-queue-redraw")?; }
+                        },
+                        b'5' if byte()? == b'~' => page = 0,
+                        b'6' if byte()? == b'~' => page = 1,
+                        _ => return Err(io::Error::other("unexpected approval navigation")),
+                    },
+                    _ => return Err(io::Error::other("unexpected input before command review")),
+                }
+            }
+        }
+        print!("\x1b[2J\x1b[H─────────\r\n❯ \r\n─────────\r\nInteractive · Manual Approval");
+        io::stdout().flush()?;
+    }
     while receiver.recv().is_ok() {}
     Ok(())
 }
@@ -976,6 +1027,7 @@ fn layout_terminal(provider:&str)->io::Result<()> {
     let(tx,rx)=std::sync::mpsc::sync_channel(8);
     std::thread::spawn(move||{let mut input=io::stdin().lock();loop{let mut packet=[0;1024];match input.read(&mut packet){Ok(0)=>break,Ok(n)=>if tx.send(packet[..n].to_vec()).is_err(){break},Err(e)if e.kind()==io::ErrorKind::Interrupted=>continue,Err(_)=>break}}});
     let mut draft=Vec::<u8>::new();let mut pending=Vec::<u8>::new();let mut previous=None;let mut dirty=true;
+    let mut torn = false;
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(12)){
             Ok(bytes)=>{pending.extend(bytes);while !pending.is_empty(){
@@ -1002,6 +1054,21 @@ fn layout_terminal(provider:&str)->io::Result<()> {
         }
         let size=layout_terminal_size()?;
         if (dirty||previous!=Some(size))&&std::str::from_utf8(&draft).is_ok(){
+            // Leave a torn composer on screen until the PTY requests a redraw.
+            if cfg!(windows) && provider == "claude" && draft == b"start " && !torn {
+                torn = true;
+                let border = "─".repeat(size.0.into());
+                let mode = "  auto mode on (shift+tab to cycle)";
+                if env::current_dir()?.join("terminal-memory-fixture").is_file() {
+                    print!("\x1b[?2004h\x1b[2J\x1b[HGenerated split\r\n❯ old\r\n❯ start \r\n{border}\r\n{mode}\r\n{mode}");
+                } else {
+                    print!("\x1b[?2004h\x1b[2J\x1b[HGenerated split\r\n{border}\r\n───\r\n❯ start \r\n{border}\r\n───\r\n{mode}");
+                }
+                io::stdout().flush()?;
+                previous = Some(size);
+                dirty = false;
+                continue;
+            }
             // A real raw TUI redraws on terminal resize; canonical echo does not.
             print!("\x1b[?2004h\x1b[2J\x1b[HReady > {}",std::str::from_utf8(&draft).unwrap());io::stdout().flush()?;previous=Some(size);dirty=false;
         }

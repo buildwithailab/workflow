@@ -10,7 +10,7 @@ function historyRows(term) {
 }
 
 async function decodeHistoryWindow(packet, cols, rows) {
-  const replay = new Terminal({ cols: packet.cols || cols, rows: packet.rows || rows,
+  const replay = createWorkflowTerminal({ cols: packet.cols || cols, rows: packet.rows || rows,
     scrollback: 2000, disableStdin: true, cursorBlink: false });
   try {
     if (!packet.data) return [];

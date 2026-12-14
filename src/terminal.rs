@@ -306,6 +306,8 @@ pub struct LiveTerminal {
     display_history: Mutex<DisplayHistory>,
     // Byte positions tie viewport changes to the output that used that size.
     geometry: Mutex<VecDeque<(u64, u16, u16)>>,
+    // A fit request owns its new size even when it equals a temporary redraw.
+    viewport_revision: std::sync::atomic::AtomicU64,
     submitted: std::sync::atomic::AtomicU64,
     prompt_answers: std::sync::atomic::AtomicU64,
     unbound_finished: std::sync::atomic::AtomicU64,
@@ -331,6 +333,8 @@ struct TerminalInput {
     terminal_slash: bool,
     thread_uncertain: bool,
     answered_prompt: Option<AnsweredPrompt>,
+    // The input revision advances before the provider draws its new selection.
+    pending_command_navigation: Option<String>,
     ordinary_draft: bool,
     ordinary_chars: usize,
     ordinary_clear_revision: Option<u64>,
@@ -363,6 +367,7 @@ impl AnsweredPrompt {
             .menu
             .as_ref()
             .is_some_and(|menu| menu.key == self.key)
+            || (prompt.command.is_some() && prompt.menu.is_none() && self.key == prompt_keyboard_key(prompt))
             || self.question_context.as_ref().is_some_and(|context| {
                 prompt.kind == "question"
                     && custom_prompt_context(&prompt.text, self.custom_choice) == *context
@@ -926,7 +931,7 @@ fn is_codex_mcp_bootstrap_error(bytes: &[u8]) -> bool {
         && output.ends_with("expected a sequence\nin `mcp_servers.workflow.args`")
 }
 
-pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -> Result<Value> {
+fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>, size: (u16, u16)) -> Result<Value> {
     let initial = core.session(session_id)?;
     if let Some(t) = core.terms.lock().unwrap().get(session_id) {
         if !t.exited.load(Ordering::SeqCst) { return Ok(t.snapshot()); }
@@ -1060,7 +1065,7 @@ pub fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>) -
     if let Some((ticket, remember)) = review {
         crate::sharing::reviews::accept(core, &session, ticket, remember)?;
     }
-    let (t, mut child, reader) = spawn_terminal(cmd, run_id.clone(), provider)?;
+    let (t, mut child, reader) = spawn_terminal(cmd, run_id.clone(), provider, size)?;
     *t.chat_thread.lock().unwrap() = conversation.clone().or_else(|| {
         (provider != "codex" && session["login"] != true).then(|| session_id.to_owned())
     });
@@ -1177,7 +1182,7 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
     command.cwd(crate::core::external_path(directory));command.env("TERM","xterm-256color");
     if provider=="claude" {command.env("CLAUDE_CODE_SKIP_PROMPT_HISTORY","1");}
     reserved.check()?;
-    let(terminal,mut child,reader)=spawn_terminal(command,id(),provider)?;
+    let(terminal,mut child,reader)=spawn_terminal(command,id(),provider,(INITIAL_ROWS, INITIAL_COLS))?;
     if let Err(error)=reserved.attach(terminal.clone()){let _=child.wait();return Err(error);}
     let output=read_terminal(core.clone(),terminal.clone(),reader,None);
     let result=(||->Result<String>{
@@ -1264,6 +1269,7 @@ fn spawn_terminal(
     mut cmd: CommandBuilder,
     run_id: String,
     provider: &str,
+    (rows, cols): (u16, u16),
 ) -> Result<SpawnedTerminal> {
     for key in std::env::vars_os().map(|(k, _)| k) {
         let k = key.to_string_lossy();
@@ -1272,8 +1278,8 @@ fn spawn_terminal(
         }
     }
     let pair = native_pty_system().openpty(PtySize {
-        rows: 36,
-        cols: 120,
+        rows,
+        cols,
         pixel_width: 0,
         pixel_height: 0,
     })?;
@@ -1321,7 +1327,8 @@ fn spawn_terminal(
         history: Mutex::new(vec![]),
         seq: Mutex::new(0),
         display: Mutex::new(DisplayStream::default()),
-        geometry: Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
+        geometry: Mutex::new(VecDeque::from([(0, rows, cols)])),
+        viewport_revision: Default::default(),
         input: Mutex::new(TerminalInput {
             writer,
             revision: 0,
@@ -1330,6 +1337,7 @@ fn spawn_terminal(
             terminal_slash: false,
             thread_uncertain: false,
             answered_prompt: None,
+            pending_command_navigation: None,
             ordinary_draft: false,
             ordinary_chars: 0,
             ordinary_clear_revision: None,
@@ -1339,7 +1347,7 @@ fn spawn_terminal(
         chat_thread: Mutex::new(None),
         provider: provider.to_owned(),
         master: Mutex::new(Some(pair.master)),
-        screen: Mutex::new(vt100::Parser::new(36, 120, SCROLL_CAPTURE_ROWS)),
+        screen: Mutex::new(vt100::Parser::new(rows, cols, SCROLL_CAPTURE_ROWS)),
         display_history: Mutex::default(),
         #[cfg(not(target_os = "macos"))]
         killer: Mutex::new(child.clone_killer()),
@@ -1367,6 +1375,7 @@ fn read_terminal(
         let mut guard = OscGuard::default();
         let mut query = Vec::<u8>::new();
         let mut completion = CodexCompletion::default();
+        let mut last_redraw: Option<(u64, Instant)> = None;
         loop {
             let received = reader.read(&mut buffer).unwrap_or(0);
             if received > 0 {
@@ -1427,10 +1436,27 @@ fn read_terminal(
                     }
                     input.chat_pending = false;
                     input.reconcile_ordinary_draft(parser.screen(),&tt.provider);
+                    if let Some(sid) = &session_id {
+                        if cfg!(windows) && tt.provider == "claude" && !input.chat_pasting
+                            && last_redraw.is_none_or(|(rev, at)| rev != input.revision && at.elapsed() >= Duration::from_secs(3))
+                            && damaged_editor(parser.screen())
+                        {
+                            last_redraw = Some((input.revision, Instant::now()));
+                            schedule_editor_redraw(&tt, &core, sid, *seq + n as u64, input.revision, parser.screen().size());
+                        }
+                    }
+                    if let Some(previous) = &input.pending_command_navigation {
+                        if terminal_prompt(parser.screen(), &tt.provider).is_some_and(|p|
+                            (p.command.is_some() || p.menu.is_some()) && prompt_keyboard_key(&p) != *previous)
+                            || provider_prompt_ready(parser.screen(), &tt.provider)
+                        {
+                            input.pending_command_navigation = None;
+                        }
+                    }
                     if let Some(answered) = &input.answered_prompt {
                         let different_menu = !input.chat_pasting
                             && terminal_prompt(parser.screen(), &tt.provider).is_some_and(
-                                |prompt| prompt.menu.is_some() && !answered.matches(&prompt),
+                                |prompt| (prompt.menu.is_some() || prompt.command.is_some()) && !answered.matches(&prompt),
                             );
                         if different_menu
                             || provider_prompt_ready(parser.screen(), &tt.provider)
@@ -1533,7 +1559,7 @@ pub fn login(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             cmd.cwd(crate::core::external_path(&login));
         } else { cmd.cwd(&core.directory); }
         cmd.env("TERM", "xterm-256color");
-        let (terminal, mut child, reader) = spawn_terminal(cmd, id(), provider)?;
+        let (terminal, mut child, reader) = spawn_terminal(cmd, id(), provider, (INITIAL_ROWS, INITIAL_COLS))?;
         crate::diagnostics::provider_event(provider,terminal.pid,None,false);
         let output = read_terminal(core.clone(), terminal.clone(), reader, None);
         let finished = terminal.clone();
@@ -1600,15 +1626,52 @@ pub fn get(core: &Core, args: &Value) -> Result<Arc<LiveTerminal>> {
     };
     Ok(t)
 }
-fn resize_terminal(t: &LiveTerminal, args: &Value) -> Result<Value> {
-    resize_terminal_if(t,args,None)
+// vt100 0.16.2 truncates a row without clearing a wide glyph's first
+// cell. The next overwrite then indexes a missing continuation and panics
+// while the PTY reader owns both the screen and the stream lock.
+fn resize_screen(screen: &mut vt100::Screen, rows: u16, cols: u16) {
+    let (height, width) = screen.size();
+    if cols < width {
+        // Use a scratch decoder, never the PTY stream. Its UTF-8/CSI decoder
+        // may be midway through a sequence. DEC 47 switches grids without
+        // clearing them or overwriting the provider's saved cursor (1049).
+        let mut local = vt100::Parser::new(1, 1, 0);
+        std::mem::swap(screen, local.screen_mut());
+        for _ in 0..2 {
+            let (y, x) = local.screen().cursor_position();
+            let mut touched = false;
+            for row in 0..height.min(rows) {
+                if local.screen().cell(row, cols - 1).is_some_and(|c| c.is_wide()) {
+                    // Absolute row/column addressing also works with a scroll region.
+                    local.process(format!("\x1b[{}d\x1b[{cols}G\x1b[X", row + 1).as_bytes());
+                    touched = true;
+                }
+            }
+            if touched {
+                local.process(format!("\x1b[{}d\x1b[{}G", y + 1, x + 1).as_bytes());
+            }
+            local.process(if local.screen().alternate_screen() { b"\x1b[?47l" } else { b"\x1b[?47h" });
+        }
+        std::mem::swap(screen, local.screen_mut());
+    }
+    screen.set_size(rows, cols);
 }
-fn resize_terminal_if(t: &LiveTerminal, args: &Value, expected: Option<(u16,u16)>) -> Result<Value> {
+
+fn terminal_size(args: &Value) -> (u16, u16) {
+    let rows = args["rows"].as_u64().unwrap_or(INITIAL_ROWS.into()).clamp(5, 300);
+    let cols = args["cols"].as_u64().unwrap_or(INITIAL_COLS.into()).clamp(20, 500);
+    (rows as u16, cols as u16)
+}
+
+fn resize_terminal(t: &LiveTerminal, args: &Value) -> Result<Value> {
     let seq = t.seq.lock().unwrap();
-    if expected.is_some_and(|size|t.screen.lock().unwrap().screen().size()!=size) {return Ok(json!(false));}
-    let cols = args["cols"].as_u64().unwrap_or(120).clamp(20, 500) as u16;
-    let rows = args["rows"].as_u64().unwrap_or(36).clamp(5, 300) as u16;
-    if t.screen.lock().unwrap().screen().size() == (rows,cols) { return Ok(json!(true)); }
+    apply_resize(t, &seq, terminal_size(args))?;
+    t.viewport_revision.fetch_add(1, Ordering::Relaxed);
+    Ok(json!(true))
+}
+
+fn apply_resize(t: &LiveTerminal, seq: &std::sync::MutexGuard<'_, u64>, (rows, cols): (u16,u16)) -> Result<()> {
+    if t.screen.lock().unwrap().screen().size() == (rows,cols) { return Ok(()); }
     t.master
         .lock()
         .unwrap()
@@ -1620,10 +1683,10 @@ fn resize_terminal_if(t: &LiveTerminal, args: &Value, expected: Option<(u16,u16)
             pixel_width: 0,
             pixel_height: 0,
         })?;
-    t.screen.lock().unwrap().screen_mut().set_size(rows, cols);
-    t.remember_geometry(*seq, rows, cols);
+    resize_screen(t.screen.lock().unwrap().screen_mut(), rows, cols);
+    t.remember_geometry(**seq, rows, cols);
     t.display.lock().unwrap().dirty = true;
-    Ok(json!(true))
+    Ok(())
 }
 
 const CODEX_EMPTY_PROMPT: &str = "Ask Codex to do anything";
@@ -1684,11 +1747,12 @@ fn codex_editable_composer(screen: &vt100::Screen) -> bool {
 
 // Status observes the same current-screen prompts as Chat, without reading
 // transcripts or granting permission to send input.
-fn terminal_activity(screen: &vt100::Screen, provider: &str) -> (Option<&'static str>, bool) {
+fn terminal_activity(screen: &vt100::Screen, provider: &str) -> (Option<&'static str>, bool, bool) {
     let prompt = terminal_prompt(screen, provider)
         .or_else(|| wrapped_question_preview(screen, provider));
     let ready = prompt.is_none() && native_prompt_ready(screen, provider);
-    (prompt.map(|prompt| prompt.kind), ready)
+    let review = prompt.as_ref().and_then(|p| p.command.as_ref()).is_some_and(|c| c.review_required);
+    (prompt.map(|prompt| prompt.kind), ready, review)
 }
 
 fn provider_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
@@ -1849,6 +1913,96 @@ fn dim_composer_hint(screen: &vt100::Screen, start: usize, end: usize, left: u16
     count > 4
 }
 
+// A ConPTY repaint may straddle a resize and leave the prompt between
+// fragments of a wider divider, or draw two copies of the same mode footer.
+// Inspect only the last composer, never arbitrary matching words in history.
+fn torn_claude_frame(lines: &[String], width: usize) -> bool {
+    if width < 20 { return false; }
+    let Some(end) = lines.iter().rposition(|l| !l.trim().is_empty()) else { return false; };
+    let tail = &lines[end.saturating_sub(11)..=end];
+    let Some(prompt) = tail.iter().rposition(|line| line.trim_start().starts_with('❯')) else { return false; };
+    let Some(bottom) = (prompt+1..tail.len()).find(|&i| tail[i].trim().starts_with("────────")) else { return false; };
+    let footer = &tail[bottom+1..];
+    let mode = |line: &str| line.contains("shift+tab to cycle") || line.contains("mode on")
+        || line.contains("accept edits on") || line.contains("for shortcuts") || line.contains("/effort");
+    if !footer.iter().any(|s| mode(s)) { return false; }
+    let rule = |s: &str| !s.is_empty() && s.chars().all(|c| c == '─');
+    let full = |s: &str| s.ends_with("────────") && s.chars().count() >= width.saturating_sub(3);
+    let split = |i: usize| {
+        i > 0 && tail.get(i).is_some_and(|s| rule(s.trim()) && s.trim().chars().count() < width / 2)
+            && full(tail[i-1].trim())
+    };
+    if prompt > 0 && split(prompt-1) && split(bottom+1) { return true; }
+    let duplicate = footer.windows(2).any(|pair| mode(pair[0].trim())
+        && pair[0].trim() == pair[1].trim());
+    duplicate && tail[..prompt].iter().any(|s| s.trim_start().starts_with('❯'))
+        && (prompt == 0 || !full(tail[prompt-1].trim()))
+}
+
+fn damaged_editor(screen: &vt100::Screen) -> bool {
+    if !screen.bracketed_paste() || screen.alternate_screen() { return false; }
+    // A newly opened terminal may have many blank rows below its prompt.
+    // Avoid materializing long output when there is no prompt on this screen.
+    if !(0..screen.size().0).any(|row| (0..4).any(|col| {
+        screen.cell(row, col).is_some_and(|cell| cell.contents() == "❯")
+    })) { return false; }
+    let cols = screen.size().1;
+    let lines = screen.rows(0, cols).collect::<Vec<_>>();
+    torn_claude_frame(&lines, usize::from(cols))
+}
+
+// Coalesce partial frames. At most one resize pulse per input revision, and
+// only for the same quiet, still-damaged live editor. Never synthesize keys.
+fn schedule_editor_redraw(t: &Arc<LiveTerminal>, core: &Arc<Core>, sid: &str, mut seq: u64, mut revision: u64, size: (u16, u16)) {
+    let owner = Arc::downgrade(core);
+    let sid = sid.to_owned();
+    let weak = Arc::downgrade(t);
+    let _ = std::thread::Builder::new().name("terminal-redraw".into()).spawn(move || {
+        let Some(expanded) = redraw_size(size) else { return; };
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(450));
+            let Some(t) = weak.upgrade() else { return; };
+            let current = t.seq.lock().unwrap();
+            if t.exited.load(Ordering::SeqCst) { return; }
+            if *current != seq {
+                seq = *current;
+                revision = t.input.lock().unwrap().revision;
+                continue;
+            }
+            {
+                let parser = t.screen.lock().unwrap();
+                let screen = parser.screen();
+                let input = t.input.lock().unwrap();
+                if input.revision != revision || input.chat_pasting || input.chat_pending
+                    || input.terminal_slash || input.thread_uncertain
+                    || screen.size() != size || !damaged_editor(screen)
+                    || terminal_prompt(screen, "claude").is_some()
+                    || wrapped_question_preview(screen, "claude").is_some()
+                { return; }
+            }
+            if apply_resize(&t, &current, expanded).is_err() { return; }
+            let viewport_revision = t.viewport_revision.load(Ordering::Relaxed);
+            drop(current);
+            let restore = ChatDraftGeometry { terminal: t.clone(), original: size, expanded, viewport_revision };
+            std::thread::sleep(Duration::from_millis(180));
+            drop(restore);
+            let Some(core) = owner.upgrade() else { return; };
+            let latest = t.seq.lock().unwrap();
+            if let Some(mut packet) = t.display_packet(*latest) {
+                packet["id"] = json!(sid);
+                core.emit("terminal", packet);
+            }
+            break;
+        }
+    });
+}
+
+fn redraw_size((rows, cols): (u16, u16)) -> Option<(u16, u16)> {
+    if cols < 500 { Some((rows, cols + 1)) }
+    else if rows < 300 { Some((rows + 1, cols)) }
+    else { None }
+}
+
 fn provider_composer(screen: &vt100::Screen) -> Option<(String, String)> {
     provider_composer_frame(screen).map(|(text,footer,_)|(text,footer))
 }
@@ -1860,6 +2014,7 @@ fn provider_composer_frame(screen: &vt100::Screen) -> Option<(String, String, us
     // These renderers draw a cursor independently from the terminal's hardware cursor.
     // Identify their composer by its framing lines and provider-specific footer.
     let lines = screen.rows(0, screen.size().1).collect::<Vec<_>>();
+    if torn_claude_frame(&lines, usize::from(screen.size().1)) { return None; }
     let divider = |line: &str| line.trim_start().starts_with("─────");
     (1..lines.len()).rev().find_map(|start| {
         lines[start].trim_start().strip_prefix('❯')?;
@@ -1976,6 +2131,8 @@ pub(crate) struct TerminalPrompt {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     menu: Option<TerminalMenu>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<CopilotCommand>,
     #[serde(skip)]
     first_row: usize,
     #[serde(skip)]
@@ -2376,7 +2533,7 @@ fn codex_mcp_prompt(screen: &vt100::Screen, rows: &[String], start: usize, end: 
         question: rows[header..question_end].join("\n").trim().to_owned(), custom_choice:None,
         context: question_context(&rows[header..end].join("\n")), input_revision:0,
     });
-    Some(TerminalPrompt {kind:"approval",text:rows[header..end].join("\n").trim().to_owned(),menu,first_row:header,end_row:end})
+    Some(TerminalPrompt {command:None,kind:"approval",text:rows[header..end].join("\n").trim().to_owned(),menu,first_row:header,end_row:end})
 }
 
 fn native_approval_heading(line:&str,provider:&str)->bool {
@@ -2389,6 +2546,7 @@ fn native_approval_heading(line:&str,provider:&str)->bool {
                 || line=="permission request" || line=="approval required",
             "copilot"=>line=="approval required" || line=="this command requires approval" || line=="permission request"
                 || line=="do you want to proceed?" || line=="would you like to run the following command?"
+                || line=="do you want to run this command?"
                 || line=="do you want to approve this tool?" || line=="do you want to allow this tool?",
             _=>false,
         }
@@ -2483,7 +2641,96 @@ fn full_native_question(screen:&vt100::Screen,provider:&str,rows:&[String],start
     while footer_start>first && screen.row_wrapped((footer_start-1) as u16) {footer_start-=1;}
     let footer=screen_text(screen,footer_start).trim_end().lines().map(str::trim).collect::<Vec<_>>().join(" | ").to_ascii_lowercase();
     let menu=terminal_menu(&lines,&footer,"question",provider)?;
-    Some(TerminalPrompt {kind:"question",text,menu:Some(menu),first_row:first,end_row:end})
+    Some(TerminalPrompt {command:None,kind:"question",text,menu:Some(menu),first_row:first,end_row:end})
+}
+
+// Copilot draws the queue count outside the dialog and drops it on the last
+// request. In compact mode only the highlighted choice is rendered. A paged
+// command must be reviewed in the CLI itself, one user gesture per page.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotCommand {
+    body: String,
+    options: String,
+    pageable: bool,
+    review_required: bool,
+    disabled_keys: Vec<&'static str>,
+}
+
+fn copilot_command_permission(rows: &[String], start: usize, end: usize) -> Option<TerminalPrompt> {
+    let visible = rows.get(start..end)?;
+    let edge = |line: &str, left: char, right: char| {
+        line.trim().strip_prefix(left).and_then(|s| s.strip_suffix(right))
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == '─'))
+    };
+    if !edge(visible.last()?, '╰', '╯') { return None; }
+    let top = visible.iter().rposition(|line| edge(line, '╭', '╮'));
+    // A short viewport can scroll the outer top border off the screen. Only
+    // recover explicitly paginated frames, never infer a one-click approval.
+    let frame_start = top.map_or(0, |i| i + 1);
+    let frame = visible[frame_start..visible.len()-1].iter()
+        .map(|line| line.trim().strip_prefix('│')?.strip_suffix('│').map(str::trim))
+        .collect::<Option<Vec<_>>>()?;
+    let heading = frame.iter().rposition(|line| line.eq_ignore_ascii_case("Do you want to run this command?"))?;
+    let footer = frame[heading+1..].iter().position(|line| question_footer(line))? + heading + 1;
+    let hints = frame[footer..].join(" ").to_ascii_lowercase();
+    if !hints.starts_with("↑/↓ to navigate") || !hints.contains("· enter to select")
+        || !hints.ends_with("esc to cancel") { return None; }
+    let items = &frame[heading+1..footer];
+    if items.iter().filter(|line| menu_line(line).is_some_and(|(_,_,focus)| focus)).count() != 1 {
+        return None;
+    }
+    let content = &frame[..heading];
+    let first = content.iter().position(|line| line.starts_with('│') || edge(line, '╭', '╮'))?;
+    // Read review status only outside the command frame, including narrow wrapped hints.
+    let last_code = content.iter().rposition(|s| s.starts_with('│') || edge(s, '╰', '╯'))?;
+    let status = content[last_code+1..].join(" ").trim().to_ascii_lowercase();
+    let pageable = hints.contains("pgup/pgdn to scroll") || status.contains("pgdn/space");
+    let review_required = pageable && !(status.starts_with('↑') && status.ends_with("pgup to scroll up"));
+    let (number, label, _) = items.iter().filter_map(|line| menu_line(line)).find(|item| item.2)?;
+    // Do not wait for a redraw from a navigation key that cannot move.
+    let mut disabled_keys = Vec::new();
+    if number == 1 { disabled_keys.push("up"); }
+    if label == "No" || label.starts_with("No ") || label.starts_with("No,") { disabled_keys.push("down"); }
+    if pageable && status.starts_with('↓') { disabled_keys.push("pageUp"); }
+    if pageable && !review_required { disabled_keys.push("pageDown"); }
+    if review_required { disabled_keys.push("confirm"); }
+    if top.is_none() && !pageable { return None; }
+    let counter = top.and_then(|t| t.checked_sub(1)).map(|i| visible[i].trim())
+        .filter(|s| s.starts_with("Permission request (") && s.ends_with(" remaining)"));
+    let offset = top.unwrap_or(0) - usize::from(counter.is_some());
+    let mut body = Vec::new();
+    body.extend(counter);
+    body.extend(content[..first].iter().copied().filter(|s| !s.is_empty() && !s.chars().all(|c| c == '─')));
+    for &line in &content[first..] {
+        if edge(line, '╭', '╮') || edge(line, '╰', '╯') || line.is_empty() { continue; }
+        body.push(line.strip_prefix('│').and_then(|s| s.strip_suffix('│'))
+            .map(|s| s.strip_prefix(' ').unwrap_or(s).trim_end()).unwrap_or(line));
+    }
+    let text = visible[offset..].join("\n");
+    let body = body.join("\n");
+    let options = items.iter().copied().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    // Never infer missing choices or attach a one-click decision to a partial
+    // command. A scoped key event remains available for the actual live menu.
+    let menu = if !pageable && edge(content[first], '╭', '╮')
+        && content[first+1..].iter().any(|s| s.starts_with('│') && s.ends_with('│') && !s.trim_matches('│').trim().is_empty())
+        && content[first+1..].iter().any(|s| edge(s, '╰', '╯'))
+        && !text.contains('…') && !text.contains("...")
+    {
+        terminal_menu(items, &hints, "approval", "copilot").filter(|menu| {
+            menu.choices.first().is_some_and(|s| s == "Yes")
+                && menu.choices[1..menu.choices.len()-1].iter().all(|s| s.starts_with("Yes,"))
+                && menu.choices.last().is_some_and(|s| s.starts_with("No"))
+        }).map(|mut menu| {
+            menu.key = crate::core::hash(format!("{}\n{}", visible[offset..frame_start+heading].join("\n"), menu.key).as_bytes());
+            menu.question = body.clone();
+            menu
+        })
+    } else { None };
+    Some(TerminalPrompt {
+        kind: "approval", text, menu, first_row: start + offset, end_row: end,
+        command: Some(CopilotCommand { body, options, pageable, review_required, disabled_keys }),
+    })
 }
 
 fn copilot_path_permission(screen:&vt100::Screen,rows:&[String],start:usize,end:usize)->Option<TerminalPrompt> {
@@ -2506,7 +2753,7 @@ fn copilot_path_permission(screen:&vt100::Screen,rows:&[String],start:usize,end:
     })?;
     let scope=rows[scope_start..end].join("\n");
     if scope.contains('…')||scope.contains("..."){return None;}
-    Some(TerminalPrompt{kind:"approval",text:scope,menu:None,first_row:scope_start,end_row:end})
+    Some(TerminalPrompt{command:None,kind:"approval",text:scope,menu:None,first_row:scope_start,end_row:end})
 }
 
 fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPrompt> {
@@ -2559,7 +2806,16 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
         if let Some(prompt) = codex_mcp_prompt(screen,&rows,display_start,end) { return Some(prompt); }
     }
     if provider=="copilot" {
+        if let Some(prompt) = copilot_command_permission(&rows, display_start, end) { return Some(prompt); }
         if let Some(prompt)=copilot_path_permission(screen,&rows,display_start,end){return Some(prompt);}
+        // A partially drawn paged dialog must not fall through to generic
+        // keyboard controls that lack the command review guard.
+        if let Some(lines) = rows.get(display_start..end) {
+            if incomplete_command_review(lines.iter().map(String::as_str)) {
+                return Some(TerminalPrompt { kind:"approval", text:lines.join("\n"),
+                    first_row:display_start, end_row:end, menu:None, command:None });
+            }
+        }
     }
     if let Some(prompt)=full_native_question(screen,provider,&rows,display_start,end) {return Some(prompt);}
     let visible = rows.get(display_start.max(end.saturating_sub(30))..end)?;
@@ -2647,6 +2903,7 @@ fn terminal_prompt(screen: &vt100::Screen, provider: &str) -> Option<TerminalPro
     };
     let scope=if kind=="question" {current_question_scope(screen,&rows,display_start,end)} else {None};
     Some(TerminalPrompt {
+        command: None,
         kind,
         text: if kind == "approval" {
             rows[display_start..end].join("\n")
@@ -2676,6 +2933,7 @@ fn wrapped_question_preview(screen: &vt100::Screen, provider: &str) -> Option<Te
         return None;
     }
     Some(TerminalPrompt {
+        command: None,
         kind: "question",
         text: text.trim().to_owned(),
         menu: None,
@@ -2834,7 +3092,11 @@ pub(crate) fn chat_state(core: &Core, session: &Value, include_output: bool) -> 
             prompt.menu = None;
         } else if let Some(menu) = &mut prompt.menu {
             menu.input_revision = input.revision;
-        } else if terminal_prompt(screen.screen(),&terminal.provider).is_some() {
+        } else if prompt.command.is_some() {
+            let key = prompt_keyboard_key(prompt);
+            state.control = Some(json!({"key":key,"inputRevision":input.revision,
+                "awaitingRedraw": input.pending_command_navigation.as_ref() == Some(&key)}));
+        } else if !unverified_command(prompt, &terminal.provider) && terminal_prompt(screen.screen(),&terminal.provider).is_some() {
             let native=screen.screen();let (rows,cols)=native.size();
             let mut bytes=if native.alternate_screen(){b"\x1b[?1049h".to_vec()}else{b"\x1b[?1049l".to_vec()};
             bytes.extend(native.state_formatted());
@@ -2900,8 +3162,24 @@ fn prompt_keyboard_key(prompt:&TerminalPrompt)->String {
     format!("keyboard:{:x}",Sha256::digest(format!("{}\n{}",prompt.kind,prompt.text).as_bytes()))
 }
 
+fn incomplete_command_review<'a>(lines: impl Iterator<Item=&'a str>) -> bool {
+    let mut dialog = false;
+    let mut paged = false;
+    for line in lines {
+        let line = line.trim_matches(|c:char| c.is_whitespace() || c == '│');
+        dialog |= line.eq_ignore_ascii_case("Do you want to run this command?")
+            || line.contains("enter to select") || menu_line(line).is_some();
+        paged |= line.contains("pgup/pgdn") || line.contains("pgdn/space") || line.contains("pgup to scroll up");
+    }
+    dialog && paged
+}
+
+fn unverified_command(prompt:&TerminalPrompt, provider:&str) -> bool {
+    provider == "copilot" && prompt.command.is_none() && incomplete_command_review(prompt.text.lines())
+}
+
 pub(crate) fn chat_prompt_key(core:&Core,args:&Value)->Result<Value> {
-    let data:&[u8]=match string(args,"keyPress")? {"up"=>b"\x1b[A","down"=>b"\x1b[B","confirm"=>b"\r","cancel"=>b"\x1b",_=>bail!("Geçersiz seçim.")};
+    let key_press = string(args, "keyPress")?;
     let _guard=core.operations.lock().unwrap();
     let session=core.session(string(args,"id")?)?;
     let _=string(args,"runId")?;
@@ -2910,14 +3188,38 @@ pub(crate) fn chat_prompt_key(core:&Core,args:&Value)->Result<Value> {
     let screen=terminal.screen.lock().unwrap();let mut input=terminal.input.lock().unwrap();
     let prompt=terminal_prompt(screen.screen(),&terminal.provider).context("Soru değişti. Güncel seçeneklerden birini seç.")?;
     let key=prompt_keyboard_key(&prompt);
-    if prompt.menu.is_some()||string(args,"key")?!=key||args["inputRevision"].as_u64()!=Some(input.revision)
+    if prompt.menu.is_some()||unverified_command(&prompt,&terminal.provider)||string(args,"key")?!=key||args["inputRevision"].as_u64()!=Some(input.revision)
         ||input.thread_uncertain||input.chat_pasting||input.chat_pending||input.terminal_slash
         ||input.answered_prompt.as_ref().is_some_and(|answered|answered.matches(&prompt))
         ||terminal.exited.load(Ordering::SeqCst)||session["archived"]==true||session["login"]==true {
         bail!("Soru değişti. Güncel seçeneklerden birini seç.");
     }
+    let command = prompt.command.as_ref();
+    let pageable = command.is_some_and(|c| c.pageable);
+    if key_press != "cancel" && input.pending_command_navigation.as_ref() == Some(&key) {
+        bail!("Soru değişti. Güncel seçeneklerden birini seç.");
+    }
+    if key_press != "confirm" && command.is_some_and(|c| c.disabled_keys.contains(&key_press)) {
+        bail!("Geçersiz seçim.");
+    }
+    let data: &[u8] = match key_press {
+        "up" => b"\x1b[A",
+        "down" => b"\x1b[B",
+        "pageUp" if pageable => b"\x1b[5~",
+        "pageDown" if pageable => b"\x1b[6~",
+        "confirm" if command.is_some_and(|c| c.review_required) => bail!("Onaylamadan önce komutun kalan satırlarını görüntüle."),
+        "confirm" => b"\r",
+        "cancel" => b"\x1b",
+        _ => bail!("Geçersiz seçim."),
+    };
     input.write(data)?;
+    if command.is_some() && matches!(key_press, "up" | "down" | "pageUp" | "pageDown") {
+        input.pending_command_navigation = Some(key.clone());
+    }
     if matches!(data,b"\r"|b"\x1b") {
+        if command.is_some() {
+            input.answered_prompt = Some(AnsweredPrompt { key, question_context: None, custom_choice: None });
+        }
         terminal.prompt_answers.fetch_add(1,Ordering::Relaxed);
     }
     Ok(json!(true))
@@ -3563,19 +3865,30 @@ fn submit_chat_input(
     if !chat_thread_matches(&terminal, &s) || !chat_is_bound(&s) {
         bail!("Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat.");
     }
-    let _geometry = ChatDraftGeometry::prepare(&terminal,text)?;
+    // A stale Chat ticket must not resize a provider that has moved on to
+    // another prompt. Revalidate after expansion since the PTY can repaint.
+    let can_paste = |screen: &vt100::Screen, input: &TerminalInput| {
+        !terminal.exited.load(Ordering::SeqCst)
+            && !input.chat_pasting && !input.chat_pending && !input.terminal_slash
+            && !input.thread_uncertain && !input.ordinary_draft
+            && args["inputRevision"].as_u64() == Some(input.revision)
+            && provider_prompt_ready(screen, &terminal.provider)
+    };
+    let original = terminal.screen.lock().unwrap().screen().size();
+    let _geometry = if let Some(expanded) = chat_draft_geometry(original, text)? {
+        {
+            let screen = terminal.screen.lock().unwrap();
+            if !can_paste(screen.screen(), &terminal.input.lock().unwrap()) {
+                bail!("Sağlayıcı hazır değil. Terminalde onay veya taslak olup olmadığına bak.");
+            }
+        }
+        Some(ChatDraftGeometry::expand(&terminal, original, expanded)?
+            .context("Terminal değişti. Göndermeden önce terminaldeki taslağı kontrol et.")?)
+    } else { None };
     let pasted_sequence = *terminal.seq.lock().unwrap();
     let screen = terminal.screen.lock().unwrap();
     let mut input = terminal.input.lock().unwrap();
-    if terminal.exited.load(Ordering::SeqCst)
-        || input.chat_pasting
-        || input.chat_pending
-        || input.terminal_slash
-        || input.thread_uncertain
-        || input.ordinary_draft
-        || args["inputRevision"].as_u64() != Some(input.revision)
-        || !provider_prompt_ready(screen.screen(), &terminal.provider)
-    {
+    if !can_paste(screen.screen(), &input) {
         bail!("Sağlayıcı hazır değil. Terminalde onay veya taslak olup olmadığına bak.");
     }
     if let Some(operation) = operation {
@@ -3619,42 +3932,48 @@ struct ChatDraftGeometry {
     terminal: Arc<LiveTerminal>,
     original: (u16,u16),
     expanded: (u16,u16),
+    viewport_revision: u64,
 }
 fn chat_draft_geometry(original:(u16,u16),text:&str)->Result<Option<(u16,u16)>> {
     let rows=|columns:u16|text.split('\n').map(|line| {
-        // Conservatively allow two cells per scalar without adding a new
-        // Unicode dependency. Hard line breaks still consume their own row.
-        (line.chars().count().saturating_mul(2)+4).div_ceil(usize::from(columns)).max(1)
+        // Keep the input width stable unless the full draft would exceed
+        // the row limit. Allow for the provider's indent and wrap margin.
+        let cells = line.chars().map(|ch| if ch == '\t' { 8 } else {
+            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+        }).sum::<usize>();
+        cells.div_ceil(usize::from(columns.saturating_sub(6).max(1))).max(1)
     }).sum::<usize>().saturating_add(12);
-    if rows(original.1)<=usize::from(original.0) {return Ok(None);}
-    let columns=original.1.max(240);
+    let current = rows(original.1);
+    if current <= usize::from(original.0) {return Ok(None);}
+    let columns = if current > 300 { original.1.max(240) } else { original.1 };
     let needed=rows(columns);
     if needed>300 {bail!("Mesaj sağlayıcı girişinde bütünüyle doğrulanamayacak kadar uzun. Metni kısalt veya dosya olarak ekle.");}
     Ok(Some((needed.saturating_mul(2).max(usize::from(original.0)).min(300) as u16,columns)))
 }
 impl ChatDraftGeometry {
-    fn prepare(terminal:&Arc<LiveTerminal>,text:&str)->Result<Option<Self>> {
-        let original=terminal.screen.lock().unwrap().screen().size();
-        let Some(expanded)=chat_draft_geometry(original,text)? else {return Ok(None);};
-        Self::expand(terminal, original, expanded)
-    }
     fn expand(terminal:&Arc<LiveTerminal>,original:(u16,u16),expanded:(u16,u16))->Result<Option<Self>> {
-        if resize_terminal_if(terminal,&json!({"rows":expanded.0,"cols":expanded.1}),Some(original))?==false {return Ok(None);}
-        Ok(Some(Self {terminal:terminal.clone(),original,expanded}))
+        let seq = terminal.seq.lock().unwrap();
+        if terminal.screen.lock().unwrap().screen().size() != original { return Ok(None); }
+        apply_resize(terminal, &seq, expanded)?;
+        Ok(Some(Self {terminal:terminal.clone(), original, expanded,
+            viewport_revision: terminal.viewport_revision.load(Ordering::Relaxed)}))
     }
 
     fn redraw(terminal: &Arc<LiveTerminal>, (rows, cols): (u16, u16)) -> Option<Self> {
         // Request a fresh native render, without injecting a key into the editor.
-        let expanded = if cols < 500 { (rows, cols + 1) }
-            else if rows < 300 { (rows + 1, cols) }
-            else { return None };
+        let expanded = redraw_size((rows, cols))?;
         Self::expand(terminal, (rows, cols), expanded).ok().flatten()
     }
 }
 impl Drop for ChatDraftGeometry {
     fn drop(&mut self) {
-        if !self.terminal.exited.load(Ordering::SeqCst) {
-            let _=resize_terminal_if(&self.terminal,&json!({"rows":self.original.0,"cols":self.original.1}),Some(self.expanded));
+        let t = &self.terminal;
+        let seq = t.seq.lock().unwrap();
+        if !t.exited.load(Ordering::SeqCst)
+            && t.viewport_revision.load(Ordering::Relaxed) == self.viewport_revision
+            && t.screen.lock().unwrap().screen().size() == self.expanded
+        {
+            let _ = apply_resize(t, &seq, self.original);
         }
     }
 }
@@ -3768,20 +4087,43 @@ fn submit_chat_draft(
     }
 }
 
+// Use vt100's scalar widths in every renderer, including Chat and replay.
+// Only ship runs differing from the default one-cell width, once per WebView.
+fn terminal_widths() -> &'static [[u32; 3]] {
+    static WIDTHS: std::sync::OnceLock<Vec<[u32; 3]>> = std::sync::OnceLock::new();
+    WIDTHS.get_or_init(|| {
+        let mut ranges = Vec::new();
+        let (mut start, mut width) = (0, 1);
+        for cp in 0..=0x110000 {
+            let next = char::from_u32(cp).map_or(1, |ch| {
+                unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u32
+            });
+            if next != width {
+                if width != 1 {
+                    ranges.push([start, cp, width]);
+                }
+                (start, width) = (cp, next);
+            }
+        }
+        ranges
+    })
+}
+
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     match action {
+        "widths" => Ok(json!(terminal_widths())),
         "mcp_status" => crate::mcp::status(core, string(args,"id")?),
         "activity" => {
             let _ = string(args, "runId")?;
             let terminal = get(core, args)?;
             let screen = terminal.screen.lock().unwrap();
-            let (prompt, ready) = terminal_activity(screen.screen(), &terminal.provider);
-            Ok(json!({"runId":terminal.run_id,"promptKind":prompt,"ready":ready,
+            let (prompt, ready, review) = terminal_activity(screen.screen(), &terminal.provider);
+            Ok(json!({"runId":terminal.run_id,"promptKind":prompt,"ready":ready,"reviewRequired":review,
                 "exited":terminal.exited.load(Ordering::SeqCst)}))
         }
         "start" => {
             let review = args["sharingReview"].as_str().map(|ticket| (ticket, args["rememberReview"] == true));
-            start(core, string(args, "id")?, review)
+            start(core, string(args, "id")?, review, terminal_size(args))
         },
         "ack" => {
             let terminal = get(core,args)?;
@@ -3894,7 +4236,9 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 if let Some(ref mut draft)=retained {draft.revision=input.revision;}
                 input.verification_draft=retained;
                 if matches!(data, b"\r" | b"\n" | b"\x1b" | b"\x03")
-                    && terminal_prompt(screen.screen(), &terminal.provider).is_some()
+                    && terminal_prompt(screen.screen(), &terminal.provider).is_some_and(|p| {
+                        !matches!(data, b"\r" | b"\n") || !p.command.is_some_and(|c| c.review_required)
+                    })
                 {
                     terminal.prompt_answers.fetch_add(1, Ordering::Relaxed);
                 }
@@ -3994,11 +4338,70 @@ mod tests {
     }
 
     #[test]
+    fn damaged_frames_block_chat_but_not_a_fresh_prompt_or_a_regular_wrapped_draft() {
+        let rule = "─".repeat(64);
+        let mode = "auto mode on (shift+tab to cycle)";
+        let normal = format!("{rule}\r\n❯ \r\n{rule}\r\n{mode}");
+        for broken in [
+            format!("──draft{}\r\n───\r\n❯ \r\n{rule}\r\n───\r\n{mode}", "─".repeat(57)),
+            format!("❯ prior\r\n❯ new\r\n  wrapped\r\n{rule}\r\n{mode}\r\n{mode}"),
+        ] {
+            let mut parser = vt100::Parser::new(18, 64, 0);
+            parser.process(format!("\x1b[?2004h{broken}").as_bytes());
+            assert!(damaged_editor(parser.screen()));
+            assert!(!provider_prompt_ready(parser.screen(), "claude"));
+            parser.process(format!("\r\n{normal}").as_bytes());
+            assert!(!damaged_editor(parser.screen()));
+            assert!(provider_prompt_ready(parser.screen(), "claude"));
+        }
+        let mut parser = vt100::Parser::new(18, 64, 0);
+        parser.process(format!("\x1b[?2004h{rule}\r\n❯ draft\r\n  next\r\n{rule}\r\n{mode}").as_bytes());
+        assert!(!damaged_editor(parser.screen()));
+        assert!(!provider_prompt_ready(parser.screen(), "claude"));
+    }
+
+    #[test]
+    fn narrowing_a_wide_cell_preserves_both_grids_cursor_and_partial_sequences() {
+        for alternate in [false, true] {
+            let mut parser = vt100::Parser::new(10, 40, SCROLL_CAPTURE_ROWS);
+            parser.process("normal\x1b[1;20H界\x1b[2;2H\x1b7\x1b[3;4H\x1b[?47h".as_bytes());
+            parser.process("other\x1b[1;20H🧪\x1b[4;5H".as_bytes());
+            if !alternate { parser.process(b"\x1b[?47l"); }
+            let position = parser.screen().cursor_position();
+            parser.process(b"\x1b[1;");
+            resize_screen(parser.screen_mut(), 8, 20);
+            assert_eq!(parser.screen().alternate_screen(), alternate);
+            assert_eq!(parser.screen().cursor_position(), position);
+            for other in [false, true] {
+                assert!(!parser.screen().cell(0, 19).unwrap().is_wide());
+                parser.process(if other { b"\x1b[1;20Hx" } else { b"20Hx" });
+                assert_eq!(parser.screen().cell(0, 19).unwrap().contents(), "x");
+                if parser.screen().alternate_screen() {
+                    assert!(parser.screen().contents().starts_with("other"));
+                    parser.process(b"\x1b[?47l");
+                } else {
+                    assert!(parser.screen().contents().starts_with("normal"));
+                    parser.process(b"\x1b8");
+                    assert_eq!(parser.screen().cursor_position(), (1, 1));
+                    parser.process(b"\x1b[?47h");
+                }
+            }
+            parser.process(b"\x1b[2;1H\xe7\x95");
+            resize_screen(parser.screen_mut(), 7, 19);
+            parser.process(b"\x8c");
+            assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "界");
+        }
+    }
+
+    #[test]
     fn chat_geometry_expands_only_long_drafts_and_is_bounded() {
         assert_eq!(chat_draft_geometry((36,120),"Generated short input").unwrap(),None);
         let text=(0..27).map(|n|format!("Generated row {n} | value | result")).collect::<Vec<_>>().join("\n");
         let expanded=chat_draft_geometry((24,80),&text).unwrap().unwrap();
-        assert!(expanded.0>27 && expanded.0<=300);assert_eq!(expanded.1,240);
+        assert!(expanded.0>27 && expanded.0<=300);assert_eq!(expanded.1,80);
+        assert_eq!(chat_draft_geometry((24,80), &"ş".repeat(800)).unwrap(), None);
+        assert_eq!(chat_draft_geometry((24,80), &"界".repeat(800)).unwrap().unwrap().1, 80);
+        assert_eq!(chat_draft_geometry((16,40), &"x".repeat(11000)).unwrap().unwrap().1, 240);
         assert!(chat_draft_geometry((24,80),&"Generated\n".repeat(301)).is_err());
     }
 
@@ -4049,10 +4452,11 @@ mod tests {
     fn memory_terminal(provider: &str) -> LiveTerminal {
         LiveTerminal { rest_writes:Default::default(),browser_revocations:Default::default(),run_id:id(),pid:0,exited:AtomicBool::new(false),history:Mutex::new(Vec::new()),seq:Mutex::new(0),
             display:Mutex::new(DisplayStream::default()),geometry:Mutex::new(VecDeque::from([(0, INITIAL_ROWS, INITIAL_COLS)])),
+            viewport_revision: Default::default(),
             submitted:Default::default(),prompt_answers:Default::default(),
             unbound_finished:Default::default(),codex_status:Mutex::new(CodexStatus::default()),
             input:Mutex::new(TerminalInput { writer:Box::new(std::io::sink()),revision:0,chat_pasting:false,chat_pending:false,
-                terminal_slash:false,thread_uncertain:false,answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None }),
+                terminal_slash:false,thread_uncertain:false,answered_prompt:None,pending_command_navigation:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None }),
             chat_thread:Mutex::new(None),provider:provider.into(),master:Mutex::new(None),screen:Mutex::new(vt100::Parser::new(36,120,SCROLL_CAPTURE_ROWS)),
             display_history:Mutex::default(),
             #[cfg(not(target_os = "macos"))] killer:Mutex::new(Box::new(TestKiller)),
@@ -4507,6 +4911,78 @@ mod tests {
     }
 
     #[test]
+    fn copilot_command_queue_preserves_scope_and_identifies_the_final_request() {
+        let draw = |queue: &str, target: &str, selected: usize| {
+            let mut parser = vt100::Parser::new(26, 110, 0);
+            let mut frame = format!("{queue}\r\n╭──────╮\r\n│ Run sample │\r\n│ ───── │\r\n│ ╭────╮ │\r\n│ │ {target} │ │\r\n│ ╰────╯ │\r\n│ Do you want to run this command? │\r\n");
+            for (i, label) in ["Yes", "Yes, and remember this scope", "No (Esc)"].iter().enumerate() {
+                let marker = if i + 1 == selected { '❯' } else { ' ' };
+                frame.push_str(&format!("│ {marker} {}. {label} │\r\n", i + 1));
+                if i == 1 { frame.push_str("│    for the sample only │\r\n"); }
+            }
+            frame.push_str("│ ↑/↓ to navigate · enter to select · esc to cancel │\r\n╰──────╯");
+            parser.process(frame.as_bytes());
+            let prompt = terminal_prompt(parser.screen(), "copilot").unwrap();
+            assert_eq!(prompt.kind, "approval");
+            assert!(!prompt.command.unwrap().pageable);
+            let menu = prompt.menu.unwrap();
+            assert_eq!(menu.selected, selected);
+            assert!(menu.question.contains(target));
+            assert_eq!(menu.descriptions[1], "for the sample only");
+            menu.key
+        };
+        let remaining = "Permission request (1 remaining)";
+        let first = draw(remaining, "echo one", 1);
+        assert_eq!(first, draw(remaining, "echo one", 2));
+        assert_ne!(first, draw(remaining, "echo two", 1));
+        assert_ne!(first, draw("", "echo one", 1));
+    }
+
+    #[test]
+    fn copilot_paged_approval_tracks_review_across_compact_and_wrapped_frames() {
+        let mut parser = vt100::Parser::new(18, 90, 0);
+        let mut previous = None;
+        for (status, required) in [
+            ("↓ 5 more lines below · pgdn/space to view before approving", true),
+            ("↑ 4 above · ↓ 1 more line below · pgdn/space to view before approving", true),
+            ("↑ 5 lines above · pgup to scroll up", false),
+        ] {
+            let frame = format!("\x1b[2J\x1b[H╭──────╮\r\n│ Test │\r\n│ │ echo example │ │\r\n│ {status} │\r\n│ Do you want to run this command? │\r\n│ ❯ 2. Yes, for this example │\r\n│ ↑/↓ to navigate · pgup/pgdn to scroll · enter to select · esc to │\r\n│ cancel │\r\n╰──────╯");
+            parser.process(frame.as_bytes());
+            assert_eq!(terminal_activity(parser.screen(), "copilot"), (Some("approval"), false, required));
+            let prompt = terminal_prompt(parser.screen(), "copilot").unwrap();
+            assert!(prompt.menu.is_none());
+            let command = prompt.command.as_ref().unwrap();
+            assert!(command.pageable && command.options.contains("❯ 2."));
+            let key = prompt_keyboard_key(&prompt);
+            assert_ne!(previous.replace(key.clone()), Some(key));
+            for provider in ["claude", "codex", "gemini"] {
+                assert!(terminal_prompt(parser.screen(), provider).is_none_or(|p| p.command.is_none()));
+            }
+        }
+        parser.process(b"\r\nordinary output");
+        assert!(terminal_prompt(parser.screen(), "copilot").is_none_or(|p| p.command.is_none()));
+    }
+
+    #[test]
+    fn copilot_clipped_review_cannot_offer_generic_confirmation() {
+        let mut parser = vt100::Parser::new(12, 100, 0);
+        let tail = "│ ↓ 1 more line below · pgdn/space to view before approving │\r\n│ Do you want to run this command? │\r\n│ ❯ 1. Yes │\r\n│ 2. No │\r\n│ ↑/↓ to navigate · pgup/pgdn to scroll · enter to select · esc to cancel │\r\n╰──────╯";
+        parser.process(format!("│ │ echo generated │ │\r\n{tail}").as_bytes());
+        let prompt = terminal_prompt(parser.screen(), "copilot").unwrap();
+        assert!(prompt.menu.is_none());
+        assert!(prompt.command.is_some_and(|c| c.pageable && c.review_required));
+        parser.process(format!("\x1b[2J\x1b[H{tail}").as_bytes());
+        let clipped = terminal_prompt(parser.screen(), "copilot").unwrap();
+        assert!(clipped.menu.is_none() && unverified_command(&clipped, "copilot"));
+        let mut tiny = vt100::Parser::new(5, 100, 0);
+        tiny.process(tail.replace("│ 2. No", "│ 2. Yes, for this session │\r\n│ 3. No").as_bytes());
+        let options_only = terminal_prompt(tiny.screen(), "copilot").unwrap();
+        assert!(!options_only.text.contains("Do you want"));
+        assert!(options_only.menu.is_none() && unverified_command(&options_only, "copilot"));
+    }
+
+    #[test]
     fn copilot_radio_path_permissions_remain_visible_without_guessing_a_selected_scope() {
         let mut parser=vt100::Parser::new(30,120,0);
         let dialog="\x1b[?2004h\x1b[2J\x1b[H╭─────────────────────────╮\r\n│ C:\\generated\\attachments\\sample\r\n╰─────────────────────────╯\r\nDo you want to allow this?\r\n○ Yes\r\n○ Yes, and remember this path for this session\r\n○ Yes, allow Copilot to read files in the listed directory for this session\r\n○ No (Esc)";
@@ -4636,7 +5112,7 @@ mod tests {
         for provider in ["codex","claude","copilot"] {
             let mut input=TerminalInput {writer:Box::new(Vec::<u8>::new()),revision:0,
                 chat_pasting:false,chat_pending:false,terminal_slash:false,thread_uncertain:false,
-                answered_prompt:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None};
+                answered_prompt:None,pending_command_navigation:None,ordinary_draft:false,ordinary_chars:0,ordinary_clear_revision:None,recoverable_draft:None,verification_draft:None};
             for choice in ["Allow once","Yalnızca bu kez izin ver","1. Allow once"] {
                 let mut menu=vt100::Parser::new(24,80,0);
                 menu.process(format!("\x1b[?2004hWorkflow tool\r\n› {choice}\r\nConfirm selection\x1b[2;5H").as_bytes());
@@ -4979,11 +5455,11 @@ mod tests {
                 _ => "─────────\r\n❯ \r\n─────────\r\nInteractive · Manual Approval",
             };
             parser.process(format!("\x1b[?2004h/permissions - configure permissions\r\nA reply discussing approval and izin.\r\nWorked for 1s\r\n\r\n{ready}").as_bytes());
-            assert_eq!(terminal_activity(parser.screen(), provider), (None, true));
+            assert_eq!(terminal_activity(parser.screen(), provider), (None, true, false));
             parser.process(b"\x1b[2J\x1b[HWould you like to run the following command?\r\n$ printf synthetic\r\n> 1. Yes\r\n  2. No\r\nEnter to confirm - Esc to cancel");
-            assert_eq!(terminal_activity(parser.screen(), provider), (Some("approval"), false));
+            assert_eq!(terminal_activity(parser.screen(), provider), (Some("approval"), false, false));
             parser.process(b"\x1b[2J\x1b[HQuestion 1/1\r\nChoose a format\r\n> 1. CSV\r\n  2. JSON\r\nEnter to submit answer");
-            assert_eq!(terminal_activity(parser.screen(), provider), (Some("question"), false));
+            assert_eq!(terminal_activity(parser.screen(), provider), (Some("question"), false, false));
         }
     }
 
@@ -5370,6 +5846,7 @@ mod tests {
             terminal_slash: false,
             thread_uncertain: false,
             answered_prompt: None,
+            pending_command_navigation: None,
             ordinary_draft: false,
             ordinary_chars: 0,
             ordinary_clear_revision: None,

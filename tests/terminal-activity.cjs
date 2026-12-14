@@ -41,6 +41,22 @@ test('permission and question badges survive output redraws for every provider u
  }
 });
 
+test('only the current command can request a page review in the terminal footer',()=>{
+ const f=fixture();
+ f.view.reviewHint={hidden:true};
+ f.view.nativeActivity={runId:'one',promptKind:'approval',reviewRequired:true};
+ f.detectActivity('session',f.view);
+ assert.equal(f.view.reviewHint.hidden,false);
+ f.view.nativeActivity.reviewRequired=false;
+ f.detectActivity('session',f.view);
+ assert.equal(f.view.reviewHint.hidden,true);
+ f.view.nativeActivity.reviewRequired=true;
+ f.detectActivity('session',f.view);
+ f.bindTerminalActivity('session',f.view,'two');
+ assert.equal(f.view.reviewHint.hidden,true);
+ assert.equal(f.calls(),0);
+});
+
 test('pending approval remains stable while a screen read is invalidated by a new redraw',async()=>{
  const f=fixture();f.view.nativeActivity={runId:'one',promptKind:'approval',ready:false};f.detectActivity('session',f.view);
  let resolve;f.setRead(()=>new Promise(r=>{resolve=r;}));const pending=f.readTerminalActivity('session',f.view);

@@ -13,7 +13,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
         const v=window.workflow.views.get(id);
         if(!v?.ready||v.replaying||v.outputBusy||v.queue.length||v.resizeWork||v.hasPendingInput()||v.seq!==screen.seq)return null;
         const holder=document.createElement('div');holder.style.cssText='position:fixed;left:-100000px;width:12000px;height:6000px';document.body.append(holder);
-        const ref=new Terminal({cols:screen.cols,rows:screen.rows,scrollback:0});ref.open(holder);
+        const ref=createWorkflowTerminal({cols:screen.cols,rows:screen.rows,scrollback:0});ref.open(holder);
         try{
           await new Promise(resolve=>ref.write(Uint8Array.from(atob(screen.data),c=>c.charCodeAt(0)),resolve));
           const inspect=term=>({cols:term.cols,rows:term.rows,x:term.buffer.active.cursorX,y:term.buffer.active.cursorY,
@@ -28,6 +28,24 @@ module.exports=async function({start,stop,api,until,page,temporary}){
       await until(async()=>{last=await matchesNative(id);return last?.equal;},label);
       assert(last.equal,label);return last;
     }
+    // Replay a partial update over a full-width divider. A narrower emoji
+    // table leaves cells from the divider and misplaces the next typed key.
+    const painted=await window.evaluate(async()=>{
+      const term=createWorkflowTerminal({cols:40,rows:6,scrollback:0});
+      const host=document.createElement('div');document.body.append(host);term.open(host);
+      try{
+        const write=bytes=>new Promise(done=>term.write(bytes,done));
+        await write('─'.repeat(40)+'\r\n'+'old footer'.repeat(4)+'\x1b[H');
+        const draft='🧪🚀✅界ğI\u0307'.repeat(4);
+        const data=new TextEncoder().encode(draft);
+        for(let i=0;i<data.length;i+=7)await write(data.subarray(i,i+7));
+        await write('x\x1b[K');
+        const b=term.buffer.active;
+        return {top:b.getLine(0).translateToString(true),bottom:b.getLine(1).translateToString(true),
+          x:b.cursorX,y:b.cursorY,widths:[0,2,4,6,8,9].map(i=>b.getLine(0).getCell(i).getWidth())};
+      }finally{term.dispose();host.remove();}
+    });
+    assert.deepEqual(painted,{top:'🧪🚀✅界ğI\u0307'.repeat(4),bottom:'x',x:1,y:1,widths:[2,2,2,2,1,1]});
     const expectedLines=new Map();
     for(const pressure of [false,true])for(const provider of ['codex','claude','copilot','gemini']){
       const directory=path.join(temporary,'geometry-'+provider+(pressure?'-pressure':''));fs.mkdirSync(directory);
@@ -42,10 +60,22 @@ module.exports=async function({start,stop,api,until,page,temporary}){
       await window.evaluate(async id=>{await window.workflow.refresh();await attach(window.workflow.views.get(id),session(id));},session.id);
       await until(async()=>Buffer.from((await api('terminal','attach',{id:session.id,screenOnly:true})).data,'base64').toString().includes('Ready'),provider+' ready');
       await aligned(session.id,provider+' initial geometry');
-      const text=('Generated uzun satir ığüşİ '+provider+' ').repeat(12)+'LAYOUTTAIL';
+      const text=('Generated uzun satir ığüşİ '+provider+(pressure?' 🧪🚀✅ ':' ')).repeat(10)+'LAYOUTTAIL';
       const input=window.locator('[data-id="'+session.id+'"] .xterm-helper-textarea');
       await input.focus();await input.pressSequentially('start ');
       await until(()=>window.evaluate(id=>{const v=window.workflow.views.get(id);return v.inputDraft==='start '&&!v.hasPendingInput();},session.id),provider+' keyboard input ordered');
+      if(provider==='claude' && process.platform==='win32'){
+        const display=async()=>Buffer.from((await api('terminal','attach',{id:session.id,screenOnly:true})).data,'base64').toString();
+        await until(async()=>(await display()).includes('Generated split'),'torn composer painted',3000);
+        assert.equal((await api('terminal','activity',{id:session.id,runId:run.runId})).ready,false);
+        const original=await api('terminal','attach',{id:session.id,screenOnly:true});
+        await until(async()=>{
+          const repaired=await matchesNative(session.id);
+          return repaired?.equal && repaired.actual.cols===original.cols && repaired.actual.rows===original.rows
+            && repaired.actual.lines[0].includes('Ready > start') && !repaired.actual.lines.some(l=>l.includes('auto mode on'));
+        },'torn composer repaired with original dimensions and intact input',6000);
+        console.log('PASS Claude '+(pressure?'duplicate footer':'split border')+' repaired without resubmission or restart');
+      }
       await window.evaluate(({id,text})=>window.workflow.views.get(id).term.paste(text),{id:session.id,text});
       await until(async()=>Buffer.from((await api('terminal','attach',{id:session.id,screenOnly:true})).data,'base64').toString().replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/\s/g,'').includes('LAYOUTTAIL'),provider+' long input echoed');
       await aligned(session.id,provider+' long typed and pasted draft');
