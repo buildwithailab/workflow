@@ -710,8 +710,13 @@ impl LiveTerminal {
     }
 }
 pub fn executable(provider: &str, custom: Option<&str>) -> Option<PathBuf> {
-    if let Some(custom) = custom {
+    // Old preferences may still point at VS Code's installation prompt.
+    if let Some(custom) = custom.filter(|p| !is_editor_bootstrap(Path::new(p))) {
         let p = PathBuf::from(custom);
+        #[cfg(windows)]
+        if provider == "gemini" && p.ends_with("gemini.js") && node_exe().is_none() {
+            return None;
+        }
         return executable_file(&p).then_some(p);
     }
     let mut folders =
@@ -741,14 +746,45 @@ pub fn executable(provider: &str, custom: Option<&str>) -> Option<PathBuf> {
         return Some(path);
     }
     #[cfg(windows)]
-    if matches!(provider, "copilot" | "gemini") {
+    if matches!(provider, "copilot" | "gemini" | "codex" | "claude") {
         return crate::provider_setup::npm_prefix()
             .and_then(|prefix| executable_in(&prefix, provider));
     }
     None
 }
 
-fn executable_in(folder: &Path, program: &str) -> Option<PathBuf> {
+// This directory contains the Copilot Chat extension's install/forward scripts.
+// Check both the spelling and the target of a link. npm's own shims are valid.
+pub(crate) fn is_editor_bootstrap(path: &Path) -> bool {
+    fn under_extension(path: &Path) -> bool {
+        let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        normalized.contains("/github.copilot-chat/copilotcli/")
+            || normalized.ends_with("/copilotclishim.ps1")
+    }
+    if under_extension(path) || dunce::canonicalize(path).is_ok_and(|p| under_extension(&p)) {
+        return true;
+    }
+    // Also recognize a copied bootstrap outside globalStorage. Never run the
+    // script to determine its type, and leave normal npm launchers alone.
+    if !uses_windows_script(path) || !path.file_stem().is_some_and(|v| v.eq_ignore_ascii_case("copilot")) {
+        return false;
+    }
+    let mut prefix = Vec::new();
+    if fs::File::open(path).and_then(|f| f.take(32 * 1024).read_to_end(&mut prefix)).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+    (text.contains("find-realcopilot") && text.contains("install-copilotcli"))
+        || text.replace('\\', "/").contains("github.copilot-chat/copilotcli/")
+}
+
+#[cfg(windows)]
+pub(crate) fn node_exe() -> Option<PathBuf> {
+    executable("node", None).filter(|p| p.is_absolute() &&
+        p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+}
+
+pub(crate) fn executable_in(folder: &Path, program: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ".ps1", ""]
     } else {
@@ -757,7 +793,7 @@ fn executable_in(folder: &Path, program: &str) -> Option<PathBuf> {
     extensions
         .iter()
         .map(|ext| folder.join(format!("{program}{ext}")))
-        .find(|path| executable_file(path))
+        .find(|path| executable_file(path) && !is_editor_bootstrap(path))
 }
 
 pub(crate) fn executable_file(path: &Path) -> bool {
@@ -784,6 +820,16 @@ pub(crate) fn uses_windows_script(exe: &Path) -> bool {
 }
 
 pub fn command(exe: &Path, args: &[String]) -> CommandBuilder {
+    #[cfg(windows)]
+    if exe.ends_with("gemini.js") {
+        // Keep JS arguments out of cmd.exe, including MCP configuration.
+        if let Some(node) = node_exe() {
+            let mut cmd = CommandBuilder::new(node);
+            cmd.arg(exe);
+            cmd.args(args);
+            return cmd;
+        }
+    }
     if uses_windows_script(exe) {
         let mut cmd = CommandBuilder::new("powershell.exe");
         cmd.args(["-NoLogo", "-NoProfile", "-Command"]);
@@ -4278,6 +4324,21 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_bootstraps_do_not_shadow_a_real_cli_or_npm_launcher() {
+        let dir = std::env::temp_dir().join(id());
+        fs::create_dir(&dir).unwrap();
+        let helper=dir.join("copilot.ps1");
+        fs::write(&helper, "function Find-RealCopilot {}\nfunction Install-CopilotCLI {}").unwrap();
+        assert!(is_editor_bootstrap(&helper));
+        assert!(is_editor_bootstrap(&dir.join("GitHub.Copilot-Chat/CopilotCLI/copilot.cmd")));
+        assert!(executable_in(&dir,"copilot").is_none());
+        fs::write(&helper, "node $basedir/node_modules/@github/copilot/index.js").unwrap();
+        assert_eq!(executable_in(&dir,"copilot").unwrap(),helper);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn long_sequential_native_questions_keep_the_entire_current_menu() {

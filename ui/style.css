@@ -804,6 +804,25 @@ body.no-left .sidebar {
   gap: 6px;
   margin: 0;
 }
+.setup-network,
+.setup-package small {
+  color: var(--muted);
+}
+.setup-package {
+  display: grid;
+  gap: 2px;
+}
+.setup-command:has(.setup-package) {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.setup-status {
+  color: var(--accent);
+}
+.setup-status:empty {
+  display: none;
+}
+.setup-source,
 .setup-command code,
 .template-prompt {
   white-space: pre-wrap;

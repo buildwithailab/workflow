@@ -1177,6 +1177,8 @@ async function openProviderSetup(step = 0, selectedProvider = null, back = null)
     progress.append(item);
   });
   content.append(progress);
+  if (step === 1 && Object.values(options).some(methods => methods.some(m => m.id === "winget")))
+    content.append(el("small", "setup-network", tr("Windows proxy ayarları otomatik algılanır. Mevcut ağ ayarların korunur.")));
   const list = el("div", "setup-list");
   const installed = (id) => providerInfo(id)?.installed;
   for (const id of selectedProvider ? [selectedProvider] : Object.keys(names)) {
@@ -1185,24 +1187,57 @@ async function openProviderSetup(step = 0, selectedProvider = null, back = null)
     header.append(el("strong", "grow", names[id]),
       el("small", "", installed(id) ? tr("● Kurulu") : tr("○ Kurulu değil")));
     row.append(header);
-    if (step === 1 && !installed(id)) {
+    if (step === 1) {
       for (const option of options[id]) {
+        const portable = option.id === "portable";
+        if (installed(id) && !portable) continue;
         const command = el("div", "row setup-command");
-        const install = button(tr("Kur"), () => {
+        const action = tr(portable ? "İndir" : "Kur");
+        const install = button(action, () => {
           const confirmation = el("div", "setup-content");
-          confirmation.append(el("p", "", tr("Bu komut bilgisayarına {provider} kurar.", { provider: names[id] })),
-            el("code", "", option.command));
+          if (portable) {
+            confirmation.append(
+              el("strong", "", names[id] + " · " + tr("Taşınabilir paket")),
+              el("code", "setup-source", option.source.startsWith("https://") ? option.source : "https://github.com/" + option.source + "/releases"),
+              el("p", "", tr("Paket Workflow klasörüne indirilir. SHA-256 ve sürüm doğrulanınca yeni oturumlarda bu kopya kullanılır. PATH değişmez.")),
+            );
+            if (id === "gemini") confirmation.append(el("small", "", tr("Node.js 22+ gerekli.")));
+          } else {
+            confirmation.append(el("p", "", tr("Bu komut bilgisayarına {provider} kurar.", { provider: names[id] })),
+              el("code", "setup-source", option.command));
+          }
+          const status = el("small", "setup-status");
+          status.setAttribute("role", "status");
+          confirmation.append(status);
           modal(tr("Kurulumu onayla"), confirmation, async () => {
-            await api("app", "provider_install", { provider: id, method: option.id, confirmed: true });
+            status.textContent = tr(portable ? "Paket bilgileri alınıyor…" : "Kuruluyor…");
+            const unlisten = portable ? await listen("provider-download", ({payload}) => {
+              if (payload.provider === id) status.textContent = payload.percent < 100
+                ? tr("İndiriliyor…") + " " + payload.percent + "%"
+                : tr("Paket ve sürüm doğrulanıyor…");
+            }) : null;
+            try {
+              await api("app", "provider_install", { provider: id, method: option.id, confirmed: true });
+              status.textContent = tr("Sağlayıcılar taranıyor…");
+            } catch (e) {
+              status.textContent = "";
+              throw e;
+            } finally { unlisten?.(); }
             await scanProviders();
             if(!confirmation.isConnected || !$("#dialog").open)return;
             $("#dialog").addEventListener("close", () => openProviderSetup(1, selectedProvider,back).catch(error), { once: true });
-          }, tr("Kur"),()=>openProviderSetup(1,selectedProvider,back));
+          }, action,()=>openProviderSetup(1,selectedProvider,back));
         });
         install.disabled = !option.available;
-        command.append(el("code", "grow", option.command), install);
+        if (portable) {
+          const info = el("div", "grow setup-package");
+          info.append(el("strong", "", tr("Taşınabilir paket")),
+            el("small", "", id === "gemini" ? "Windows x64 · Node.js 22+" : "Windows x64 · SHA-256"));
+          command.append(info, install);
+        } else command.append(el("code", "grow", option.command), install);
         row.append(command);
-        if (!option.available) row.append(el("small", "", tr(option.id === "npm" ? "npm ve Node.js 22+ gerekli." : "WinGet bulunamadı.")));
+        if (!option.available) row.append(el("small", "", tr(portable ? "Node.js 22+ gerekli." :
+          option.id === "npm" ? "npm ve Node.js 22+ gerekli." : "WinGet bulunamadı.")));
       }
     }
     if (step === 2 && installed(id)) {

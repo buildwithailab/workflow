@@ -1,24 +1,39 @@
+#[cfg(not(windows))]
+use crate::core::run;
 use crate::{
-    core::{run, string, Core},
+    core::{string, Core},
     terminal,
 };
-use anyhow::{bail, Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use std::{
-    path::PathBuf,
-};
-#[cfg(not(target_os = "macos"))]
-use std::{path::Path, process::Command};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+mod portable;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use std::process::Command;
+#[cfg(windows)]
+pub(crate) use windows::npm_prefix;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 const WINGET: &str = "winget install --exact --source winget --id ";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 const WINGET_FLAGS: [&str; 3] = [
     "--disable-interactivity",
     "--accept-source-agreements",
     "--accept-package-agreements",
 ];
 
+#[cfg(windows)]
+fn npm_for_install() -> Option<PathBuf> {
+    windows::supported_node()?;
+    terminal::executable("npm", None).filter(|p| p.is_absolute())
+}
+
+#[cfg(not(windows))]
 fn npm_for_install() -> Option<PathBuf> {
     if !cfg!(any(windows, target_os = "macos")) {
         return None;
@@ -47,7 +62,7 @@ fn npm_for_install() -> Option<PathBuf> {
         .then_some(npm)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn npm_command(npm: &Path, arguments: &str) -> Option<Command> {
     let powershell = PathBuf::from(std::env::var_os("SystemRoot")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -67,69 +82,14 @@ fn npm_command(npm: &Path, arguments: &str) -> Option<Command> {
 }
 
 #[cfg(windows)]
-pub(crate) fn npm_prefix() -> Option<PathBuf> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let npm = terminal::executable("npm", None).filter(|path| path.is_absolute())?;
-    let mut child = npm_command(&npm, "prefix -g")?
-        .current_dir(std::env::temp_dir())
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let _job = terminal::Job::new(child.id()).ok();
-    let stdout = child.stdout.take()?;
-    let (send, receive) = mpsc::channel();
-    const MAX_PREFIX_BYTES: usize = 32 * 1024;
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take(MAX_PREFIX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = send.send(result);
-    });
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(Some(_)) => return None,
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let bytes = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?
-        .ok()?;
-    if bytes.len() > MAX_PREFIX_BYTES {
-        return None;
-    }
-    let mut lines = std::str::from_utf8(&bytes).ok()?.trim().lines();
-    let prefix = PathBuf::from(lines.next()?);
-    (lines.next().is_none() && prefix.is_absolute()).then_some(prefix)
-}
-
-#[cfg(not(target_os = "macos"))]
 fn winget_option(package: &str, available: bool) -> Value {
     json!({"id":"winget","command":format!("{WINGET}{package} {}", WINGET_FLAGS.join(" ")),"available":available})
 }
 
 pub fn options() -> Value {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let winget = cfg!(windows) && terminal::executable("winget", None).is_some();
+    #[cfg(not(windows))]
     let npm = npm_for_install().is_some();
     #[cfg(target_os = "macos")]
     return json!({
@@ -138,19 +98,71 @@ pub fn options() -> Value {
         "gemini":[{"id":"npm","command":"npm install --global --prefix ~/.local @google/gemini-cli","available":npm}],
         "copilot":[{"id":"npm","command":"npm install --global --prefix ~/.local @github/copilot","available":npm}]
     });
-    #[cfg(not(target_os = "macos"))]
-    json!({
-        "codex": [
-            {"id":"npm","command":"npm.cmd install -g @openai/codex","available":npm},
-            winget_option("OpenAI.Codex", winget)
-        ],
-        "gemini":[{"id":"npm","command":"npm.cmd install -g @google/gemini-cli","available":npm}],
-        "claude":[winget_option("Anthropic.ClaudeCode", winget)],
-        "copilot":[
-            {"id":"npm","command":"npm.cmd install -g @github/copilot","available":npm},
-            winget_option("GitHub.Copilot", winget)
-        ]
-    })
+    #[cfg(windows)]
+    {
+        let node = windows::supported_node().is_some();
+        let npm = node && terminal::executable("npm", None).is_some_and(|p| p.is_absolute());
+        let mut methods = json!({
+            "codex":[winget_option("OpenAI.Codex", winget)],
+            "claude":[winget_option("Anthropic.ClaudeCode", winget)],
+            "copilot":[winget_option("GitHub.Copilot", winget)],
+            "gemini":[]
+        });
+        for (id, package) in [
+            ("codex", "@openai/codex"),
+            ("claude", "@anthropic-ai/claude-code"),
+            ("copilot", "@github/copilot"),
+            ("gemini", "@google/gemini-cli"),
+        ] {
+            let list = methods[id].as_array_mut().unwrap();
+            list.insert(0,json!({"id":"npm","command":format!("npm.cmd install -g {package}"),"available":npm}));
+            if let Some(source) = portable::source(id) {
+                list.push(
+                    json!({"id":"portable", "source":source, "available":id!="gemini"||node}),
+                );
+            }
+        }
+        methods
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = npm;
+        json!({})
+    }
+}
+
+// Serialize only installation and program changes, never terminal operations.
+static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn lock_setup() -> Result<std::sync::MutexGuard<'static, ()>> {
+    SETUP
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Bir kurulum zaten devam ediyor."))
+}
+pub fn select(core: &Core, args: &Value) -> Result<Value> {
+    let _guard = lock_setup()?;
+    let provider = string(args, "provider")?;
+    if !matches!(provider, "codex" | "claude" | "copilot" | "gemini") {
+        bail!("Sağlayıcı geçersiz");
+    }
+    let exe = Path::new(string(args, "path")?);
+    if !exe.is_absolute() || !terminal::executable_file(exe) {
+        bail!("Program dosyası bulunamadı");
+    }
+    if terminal::is_editor_bootstrap(exe) {
+        bail!("Bu dosya VS Code yardımcı betiği. Gerçek CLI programını seç.");
+    }
+    save_selection(core, provider, exe)?;
+    Ok(json!(true))
+}
+fn save_selection(core: &Core, provider: &str, exe: &Path) -> Result<()> {
+    let mut db = core.db.lock().unwrap();
+    let previous = db["providers"].clone();
+    db["providers"][provider]["executable"] = json!(crate::core::external_path(exe));
+    if let Err(err) = core.save_workspace(&db) {
+        db["providers"] = previous;
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn install(core: &Core, args: &Value) -> Result<Value> {
@@ -159,55 +171,55 @@ pub fn install(core: &Core, args: &Value) -> Result<Value> {
     if !cfg!(any(windows, target_os = "macos")) || args["confirmed"] != true {
         bail!("Kurulum komutunu önce onayla.");
     }
+    let _guard = lock_setup()?;
     #[cfg(target_os = "macos")]
     {
-        if method != "npm" { bail!("Kurulum yöntemi geçersiz."); }
+        if method != "npm" {
+            bail!("Kurulum yöntemi geçersiz.");
+        }
         let package = match provider {
-            "codex" => "@openai/codex", "claude" => "@anthropic-ai/claude-code", "copilot" => "@github/copilot", "gemini" => "@google/gemini-cli",
+            "codex" => "@openai/codex",
+            "claude" => "@anthropic-ai/claude-code",
+            "copilot" => "@github/copilot",
+            "gemini" => "@google/gemini-cli",
             _ => bail!("Sağlayıcı desteklenmiyor."),
         };
-        let _guard = core.operations.lock().unwrap();
-        crate::platform::macos::install_provider(&npm_for_install().context("npm ve Node.js 22+ gerekli.")?,package)?;
+        crate::platform::macos::install_provider(
+            &npm_for_install().context("npm ve Node.js 22+ gerekli.")?,
+            package,
+        )?;
         return Ok(json!(true));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-    let _guard = core.operations.lock().unwrap();
-    let output = match (provider, method) {
-        ("codex" | "copilot" | "gemini", "npm") => {
-            let npm = npm_for_install().context("npm ve Node.js 22+ gerekli.")?;
-            let arguments = if provider == "codex" {
-                "install -g '@openai/codex'"
-            } else if provider == "gemini" {
-                "install -g '@google/gemini-cli'"
+        if method == "portable" {
+            let package = portable::download(&core.directory, provider, |percent| {
+                core.emit(
+                    "provider-download",
+                    json!({"provider":provider,"percent":percent}),
+                );
+            })?;
+            save_selection(core, provider, &package.program)?;
+            package.keep();
+        } else {
+            windows::install(provider, method)?;
+            // Use the package just installed even when another CLI occurs
+            // earlier on PATH. WinGet's aliases may require a new shell.
+            let installed = if method == "npm" {
+                npm_prefix().and_then(|prefix| terminal::executable_in(&prefix, provider))
             } else {
-                "install -g '@github/copilot'"
+                terminal::executable(provider, None)
             };
-            npm_command(&npm, arguments)
-                .context("PowerShell bulunamadı.")?
-                .current_dir(crate::core::external_path(&core.directory))
-                .output()
-                .context("npm çalıştırılamadı.")?
+            if let Some(path) = installed {
+                save_selection(core, provider, &path)?;
+            } else {
+                bail!("Kurulum bitti ancak CLI bulunamadı. Program seç ile dosyayı göster.");
+            }
         }
-        ("codex" | "claude" | "copilot", "winget") => {
-            let exe = terminal::executable("winget", None).context("WinGet bulunamadı.")?;
-            let package = match provider {
-                "codex" => "OpenAI.Codex",
-                "claude" => "Anthropic.ClaudeCode",
-                _ => "GitHub.Copilot",
-            };
-            let arguments: Vec<_> = ["install", "--exact", "--source", "winget", "--id", package]
-                .into_iter()
-                .chain(WINGET_FLAGS)
-                .map(str::to_owned)
-                .collect();
-            run(&core.directory, &exe.to_string_lossy(), &arguments)?
-        }
-        _ => bail!("Kurulum yöntemi geçersiz."),
-    };
-    if !output.status.success() {
-        bail!("Kurulum tamamlanamadı ({0}).", output.status);
+        Ok(json!(true))
     }
-    Ok(json!(true))
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        bail!("Kurulum yöntemi geçersiz.")
     }
 }

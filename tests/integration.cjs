@@ -268,6 +268,34 @@ async function stop() {
   page = null;
   child = null;
 }
+// Opt-in network test. Only the disposable profile receives the real package.
+async function testPortableSetup() {
+  const profile = path.join(temporary, "portable-profile");
+  const launch = () => start("codex,claude,copilot", profile, {WORKFLOW_TEST_RPC_EXE:undefined});
+  await launch();
+  const dialog=page.locator("#dialog");
+  await dialog.getByRole("button",{name:"Next",exact:true}).click();
+  const row=dialog.locator(".setup-row").filter({hasText:"Gemini"});
+  await row.getByRole("button",{name:"Download",exact:true}).click();
+  await dialog.getByText(/google-gemini\/gemini-cli\/releases/).waitFor();
+  const status=dialog.locator(".setup-status");
+  await dialog.getByRole("button",{name:"Download",exact:true}).click();
+  await until(async()=>{
+    assert.equal(await dialog.locator(".dialog-error").count(),0);
+    return (await status.textContent({timeout:200})).includes("%");
+  },"real download progress",60000);
+  await row.getByText(/● Installed/).waitFor({timeout:320000});
+  const selection=async()=>(await api("app","providers")).find(p=>p.id==="gemini").executable;
+  const saved=await selection();
+  assert(saved.startsWith(path.join(profile,"portable-cli")+path.sep));
+  assert.equal(path.basename(saved),"gemini.js");
+  await stop();
+  await launch();
+  assert.equal(await selection(),saved);
+  assert.equal((await api("app","state")).active.length,0);
+  await stop();
+  console.log("PASS official Gemini package, download progress, verified selection and restart");
+}
 async function testCopilotNpm() {
   const base = path.join(temporary, "copilot-npm");
   const roaming = path.join(base, "roaming");
@@ -275,23 +303,42 @@ async function testCopilotNpm() {
   const prefix = path.join(base, "global dizin " + String.fromCodePoint(0x131));
   const customShim = path.join(prefix, "copilot.cmd");
   const bin = path.join(base, "bin");
+  const editor = path.join(base,"Code","User","globalStorage","github.copilot-chat","copilotCli");
+  const helper = path.join(editor,"copilot.ps1");
+  fs.mkdirSync(editor,{recursive:true});
+  fs.writeFileSync(helper,"throw 'VS Code helper must never be launched'");
+  const setupProfile=path.join(base, "test-profile");
+  fs.mkdirSync(setupProfile);
+  const proxyPort=await freePort();
+  const proxy="http://127.0.0.1:"+proxyPort+"/";
+  fs.writeFileSync(path.join(setupProfile,"network-fixture.json"),JSON.stringify({mode:"proxy",proxy}));
   const launcher = "@echo off\r\necho Copilot npm fixture\r\n";
   for (const dir of [bin, prefix, path.dirname(defaultShim), path.join(base, "local")])
     fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(defaultShim, launcher);
   fs.writeFileSync(customShim, launcher);
+  // Shadow other installed CLIs so discovery never runs a personal installation.
+  for (const id of ["claude","codex","gemini"])
+    fs.writeFileSync(path.join(bin,id+".cmd"),launcher);
   fs.writeFileSync(path.join(bin, "npm.cmd"), '@echo off\r\nnode "%~dp0npm-fixture.cjs" %*\r\nexit /b %errorlevel%\r\n');
   fs.writeFileSync(path.join(bin, "npm-fixture.cjs"), [
     'const fs = require("node:fs"), path = require("node:path");',
     'const args = process.argv.slice(2).join(" ");',
     'const prefix = process.env.NPM_CONFIG_PREFIX;',
     'if (args === "prefix -g") console.log(prefix);',
-    'else if (args === "install -g @github/copilot")',
-    '  fs.writeFileSync(path.join(prefix, "copilot.cmd"), ' + JSON.stringify(launcher) + ');',
+    'else if (args.startsWith("config get ")) console.log("registry=https://registry.invalid/");',
+    'else if (args.startsWith("install -g ")) {',
+    '  const id = {"@github/copilot":"copilot","@openai/codex":"codex","@anthropic-ai/claude-code":"claude","@google/gemini-cli":"gemini"}[args.slice(11)];',
+    '  if (!id || process.env.HTTPS_PROXY !== ' + JSON.stringify(proxy) + ' || !process.env.NO_PROXY.includes("localhost")) process.exit(2);',
+    '  fs.writeFileSync(path.join(prefix, id+".cmd"), ' + JSON.stringify(launcher) + ');',
+    '}',
     'else process.exitCode = 1;',
   ].join("\n"));
-  await start("codex,claude", path.join(base, "test-profile"), {
+  await start("", setupProfile, {
+    HTTP_PROXY:"", HTTPS_PROXY:"", ALL_PROXY:"", NO_PROXY:"",
+    HOME:base,
     PATH: [
+      editor,
       bin,
       path.dirname(process.execPath),
       path.join(process.env.SystemRoot, "System32"),
@@ -307,6 +354,7 @@ async function testCopilotNpm() {
   await dialog.getByRole("heading", { name: "Provider setup" }).waitFor();
   await dialog.getByRole("button", { name: "Skip", exact: true }).click();
   const copilot = async () => (await api("app", "providers")).find(p => p.id === "copilot");
+  await assert.rejects(api("app","provider_path",{provider:"copilot",path:helper}),/VS Code/);
   assert.equal((await copilot()).executable, defaultShim);
   fs.unlinkSync(defaultShim);
   assert.equal((await copilot()).executable, customShim);
@@ -323,12 +371,42 @@ async function testCopilotNpm() {
   const nodeSupported = Number(process.versions.node.split(".")[0]) >= 22;
   assert.equal(options.find(method => method.id === "npm").available, nodeSupported);
   await assert.rejects(api("app", "provider_install", { provider: "copilot", method: "npm" }), /önce onayla/);
+  for(const provider of ["codex","claude","copilot","gemini"]) {
+    await assert.rejects(api("app","provider_install",{provider,method:"portable"}),/önce onayla/);
+  }
   await page.locator("#app-settings").click();
   await dialog.getByRole("button", { name: "Provider setup", exact: true }).click();
   await dialog.getByRole("button", { name: "Rescan", exact: true }).click();
   await dialog.locator(".setup-row").filter({ hasText: "GitHub Copilot" })
     .getByText(/Not installed/).waitFor();
   await dialog.getByRole("button", { name: "Next", exact: true }).click();
+  await dialog.getByText(/Windows proxy/).waitFor();
+  assert.equal(await dialog.locator(".setup-package").count(),4);
+  const download = dialog.locator(".setup-row").filter({hasText:"GitHub Copilot"})
+    .getByRole("button",{name:"Download",exact:true});
+  await download.click();
+  await dialog.getByText("https://github.com/github/copilot-cli/releases",{exact:true}).waitFor();
+  await dialog.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.equal(fs.existsSync(path.join(setupProfile,"portable-cli")),false);
+  const requests = [];
+  const gateway=http.createServer();
+  gateway.on("connect",(req,socket)=>{
+    requests.push(req.url);
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  });
+  await new Promise((resolve,reject)=>gateway.once("error",reject).listen(proxyPort,"127.0.0.1",resolve));
+  try {
+    for(const provider of ["codex","claude","copilot","gemini"]) {
+      if (provider==="gemini" && !nodeSupported) continue;
+      const first=requests.length;
+      await assert.rejects(api("app","provider_install",{provider,method:"portable",confirmed:true}),/indirilemedi|407/);
+      assert.equal(requests[first],provider==="claude" ? "downloads.claude.ai:443" : "api.github.com:443");
+    }
+    assert.equal(fs.existsSync(path.join(setupProfile,"portable-cli")),false);
+  } finally {await new Promise(resolve=>gateway.close(resolve));}
+  await page.locator("#app-settings").click();
+  await dialog.getByRole("button",{name:"Provider setup",exact:true}).click();
+  await dialog.getByRole("button",{name:"Next",exact:true}).click();
   const npmRow = dialog.locator(".setup-command").filter({ hasText: "npm.cmd install -g @github/copilot" });
   await npmRow.waitFor();
   const install = npmRow.getByRole("button", { name: "Install", exact: true });
@@ -338,9 +416,48 @@ async function testCopilotNpm() {
     await dialog.getByRole("button", { name: "Install", exact: true }).click();
     await until(() => fs.existsSync(customShim), "confirmed npm installation");
     assert.equal((await copilot()).executable, customShim);
+    await dialog.getByText(/Confirm installation/).waitFor({state:"hidden"});
+    for (const provider of ["codex","claude","gemini"]) {
+      await api("app","provider_install",{provider,method:"npm",confirmed:true});
+    }
+    for(const p of await api("app","providers")) {
+      assert.equal(p.executable,path.join(prefix,p.id+".cmd"));
+    }
+    const winget = path.join(bin,"winget.cmd");
+    fs.writeFileSync(winget,'@echo off\r\nnode "%~dp0winget-fixture.cjs" %*\r\nexit /b %errorlevel%\r\n');
+    fs.writeFileSync(path.join(bin,"winget-fixture.cjs"), [
+      'const fs = require("node:fs"), path = require("node:path");',
+      'const args = process.argv.slice(2);',
+      'const id = {"GitHub.Copilot":"copilot","Anthropic.ClaudeCode":"claude","OpenAI.Codex":"codex"}[args[5]];',
+      'if (!id || args[0]!=="install" || args.at(-2)!=="--proxy" || args.at(-1)!==' + JSON.stringify(proxy) + ') process.exit(2);',
+      'fs.writeFileSync(path.join(__dirname, id+".cmd"), ' + JSON.stringify(launcher) + ');',
+      'fs.writeFileSync(path.join(__dirname, id+".installed"), "");',
+    ].join("\n"));
+    for(const provider of ["codex","claude","copilot"]) {
+      await api("app","provider_install",{provider,method:"winget",confirmed:true});
+      assert(fs.existsSync(path.join(bin,provider+".installed")));
+    }
+    await assert.rejects(api("app","provider_install",{provider:"gemini",method:"winget",confirmed:true}),/geçersiz/);
+    fs.writeFileSync(path.join(bin,"npm-fixture.cjs"), [
+      'if (process.argv[2]==="config") console.log("registry=https://registry.invalid/");',
+      'else { console.error("E407 private-test-detail"); process.exit(1); }',
+    ].join("\n"));
+    const before=await copilot();
+    await assert.rejects(api("app","provider_install",{provider:"copilot",method:"npm",confirmed:true}),
+      e=>String(e).includes("407")&&!String(e).includes("private-test-detail"));
+    assert.equal((await copilot()).executable,before.executable);
+    const bundle=path.join(prefix,"gemini.js");
+    fs.writeFileSync(bundle,'console.log("Gemini bundle running")');
+    await api("app","provider_path",{provider:"gemini",path:bundle});
+    const geminiLogin=await api("provider_login","start",{provider:"gemini"});
+    await until(async()=>{
+      const poll=await api("provider_login","poll",{runId:geminiLogin.runId,since:0});
+      return Buffer.from(poll.data,"base64").toString().includes("Gemini bundle running");
+    },"Gemini portable launch via Node");
+    await api("provider_login","close",{runId:geminiLogin.runId});
   }
   await stop();
-  console.log("PASS Copilot npm discovery, launcher and installation option without WinGet");
+  console.log("PASS VS Code helper exclusion, Copilot login, portable UI, four npm and three WinGet proxy installations, redacted failure");
 }
 
 async function testVerification() {
@@ -3047,6 +3164,14 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_PROVIDER_SETUP_ONLY === "1") {
+    await testCopilotNpm();
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_PORTABLE_LIVE_ONLY === "1") {
+    await testPortableSetup();
+    return;
+  }
   if (process.env.WORKFLOW_TEST_SESSION_SCALE_ONLY === "1") {
     await require("./session-scale.cjs")({start,stop,api,until,page:()=>page,temporary,data,gitProject,
       url:"http://127.0.0.1:"+server.address().port+"/scale"});

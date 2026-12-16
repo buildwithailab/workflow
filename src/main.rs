@@ -222,19 +222,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             }
             Ok(json!(providers))
         }
-        "provider_path" => {
-            let provider = string(args, "provider")?;
-            if !["codex", "claude", "copilot", "gemini"].contains(&provider) {
-                bail!("Sağlayıcı geçersiz")
-            }
-            let exe = string(args, "path")?;
-            if !Path::new(exe).is_file() {
-                bail!("Program dosyası bulunamadı")
-            };
-            core.db.lock().unwrap()["providers"][provider]["executable"] = json!(exe);
-            core.save()?;
-            Ok(json!(true))
-        }
+        "provider_path" => provider_setup::select(core, args),
         "add_project" => {
             let _operation=core.operations.lock().unwrap();
             let directory = dunce::canonicalize(string(args, "directory")?)?;

@@ -17,8 +17,12 @@ impl Plan {
     }
 }
 
-// Native Git uses the saved server's OS route, never another provider account's settings.
+// Git and installers use the target's OS route, never another provider account's settings.
 pub(crate) fn git_plan(address:&str)->Result<Plan>{
+    system_plan(address)
+}
+
+pub(crate) fn system_plan(address:&str)->Result<Plan>{
     #[cfg(windows)]{
         let url=clean_endpoint(address)?;
         if explicit_proxy(){return Ok(Plan::default())}
@@ -26,6 +30,29 @@ pub(crate) fn git_plan(address:&str)->Result<Plan>{
         return plan(&[url],&routes,std::env::var("NO_PROXY").unwrap_or_default());
     }
     #[cfg(not(windows))]{let _=address;Ok(Plan::default())}
+}
+
+#[cfg(windows)]
+pub(crate) fn configure_winget(command: &mut Command, provider: &str) -> Result<()> {
+    // WinGet has one --proxy for both the catalog and the package. Leave
+    // mixed PAC routes to the native Windows client. Never copy credentials
+    // from environment variables to a visible command line.
+    if explicit_proxy() || std::env::var_os("NO_PROXY").is_some_and(|v| !v.is_empty()) {
+        return Ok(());
+    }
+    let mut urls = vec!["https://cdn.winget.microsoft.com/cache/".to_owned()];
+    if provider == "claude" {
+        urls.push("https://downloads.claude.ai/claude-code-releases/".into());
+    } else {
+        urls.extend(["https://github.com/".into(), "https://release-assets.githubusercontent.com/".into()]);
+    }
+    let routes = windows::cached(&urls)?;
+    if let Some(Some(proxy)) = routes.first() {
+        if routes.iter().all(|r| r.as_ref() == Some(proxy)) {
+            command.arg("--proxy").arg(proxy_address(proxy)?);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare(provider: &str, profile: &crate::accounts::Profile) -> Result<Plan> {

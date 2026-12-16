@@ -185,6 +185,12 @@ Open the **Add-on library** beside **Projects** and install a package. In **New 
 
 For Apple Silicon macOS, download the macOS `.app.zip` from [Releases](https://github.com/buildwithailab/workflow/releases), move `Workflow.app` to **Applications**, and follow that release's first-launch instructions. See the [macOS guide](docs/macos.md) for requirements and current limitations.
 
+### Installing a CLI on Windows
+
+Open **Settings → Provider setup → Install**. Workflow detects the Windows proxy for downloads and installation commands. Explicit proxy settings take priority. npm uses its configured registry, including scoped registries. Network and certificate policies still apply.
+
+On Windows x64, choose **Portable package → Download** to use the official Codex, Claude Code, GitHub Copilot or Gemini CLI package. Gemini requires Node.js 22 or later. Workflow checks the download size, SHA-256 and CLI version before selecting the program for new sessions. The files stay under `portable-cli` in the Workflow data folder. Existing installations and PATH are unchanged. Use **Choose executable** to switch back to another copy.
+
 ## Local data and session lifetime
 
 ### Terminal copy and paste
