@@ -296,6 +296,61 @@ async function testPortableSetup() {
   await stop();
   console.log("PASS official Gemini package, download progress, verified selection and restart");
 }
+// Exercise the real setup UI without opening personal browser windows or downloading binaries.
+async function testBrowserDownloadLinks(dialog) {
+  const urls = {
+    Codex: "https://github.com/openai/codex/releases/latest/download/codex-x86_64-pc-windows-msvc.exe.zip",
+    "GitHub Copilot": "https://github.com/github/copilot-cli/releases/latest/download/copilot-win32-x64.zip",
+    "Gemini CLI": "https://github.com/google-gemini/gemini-cli/releases/latest/download/gemini-cli-bundle.zip",
+  };
+  const claude = "https://downloads.claude.ai/claude-code-releases";
+  await page.evaluate(() => {
+    const original = api;
+    const test = window.manualLinks = { original, opened: [], installs: 0, lookups: 0 };
+    api = async (domain, action, args) => {
+      if (domain === "app") {
+        if (action === "external") return test.opened.push(args.url);
+        if (action === "provider_install") return test.installs++;
+        if (action === "claude_download_url" && !args.version) {
+          if (test.lookups++) throw Error("version service unavailable");
+          return original(domain, action, {version: "1.2.3"});
+        }
+      }
+      return original(domain, action, args);
+    };
+  });
+  try {
+    const links = dialog.locator(".setup-downloads .setup-download-link");
+    assert.equal(await links.count(), 4);
+    assert(await links.evaluateAll(nodes => nodes.every(link =>
+      link.getBoundingClientRect().top >= link.previousElementSibling.getBoundingClientRect().bottom)));
+    const link = name => dialog.getByLabel(name + " · Download in browser", {exact: true});
+    for (const [name, url] of Object.entries(urls)) {
+      assert.equal(await link(name).getAttribute("href"), url);
+      await link(name).click();
+    }
+    const direct = link("Claude Code");
+    await direct.click();
+    await until(async () => (await page.evaluate(() => window.manualLinks.opened.length)) === 4, "Claude download link");
+    await direct.click();
+    await dialog.getByText("View latest version", {exact:false}).click();
+    const version = dialog.getByLabel("Claude Code version");
+    await version.fill("../1.2.3");
+    await direct.click();
+    assert.equal(await version.evaluate(input => input.validity.valid), false);
+    await version.fill("1.2.4");
+    await direct.click();
+    await until(async () => (await page.evaluate(() => window.manualLinks.opened.length)) === 6, "manual Claude version");
+    assert.deepEqual(await page.evaluate(() => window.manualLinks.opened), [
+      ...Object.values(urls), claude + "/1.2.3/win32-x64/claude.exe", claude + "/latest", claude + "/1.2.4/win32-x64/claude.exe",
+    ]);
+    assert.equal(await page.evaluate(() => window.manualLinks.installs), 0);
+    assert.equal(await links.count(), 4);
+    console.log("PASS direct browser links for four providers, Claude fallback and no managed installation");
+  } finally {
+    await page.evaluate(() => { api = window.manualLinks.original; delete window.manualLinks; });
+  }
+}
 async function testCopilotNpm() {
   const base = path.join(temporary, "copilot-npm");
   const roaming = path.join(base, "roaming");
@@ -312,7 +367,20 @@ async function testCopilotNpm() {
   const proxyPort=await freePort();
   const proxy="http://127.0.0.1:"+proxyPort+"/";
   fs.writeFileSync(path.join(setupProfile,"network-fixture.json"),JSON.stringify({mode:"proxy",proxy}));
-  const launcher = "@echo off\r\necho Copilot npm fixture\r\n";
+  const launcher = [
+    "@echo off",
+    'if not "%~1"=="--version" echo Copilot npm fixture',
+    'if not "%~1"=="--version" exit /b 0',
+    'if defined WORKFLOW_TEST_MANAGED_CREDENTIAL exit /b 4',
+    'if "%~n0"=="codex" echo codex-cli 1.2.3',
+    'if "%~n0"=="claude" echo 1.2.3 ^(Claude Code^)',
+    'if "%~n0"=="copilot" echo GitHub Copilot CLI 1.2.3.',
+    'if "%~n0"=="gemini" echo 1.2.3',
+    'exit /b 0', ''
+  ].join("\r\n");
+  const editorShim=path.join(base,"Code","bin","copilot-shim");
+  fs.mkdirSync(editorShim,{recursive:true});
+  fs.copyFileSync(fixtureExe,path.join(editorShim,"copilot.exe"));
   for (const dir of [bin, prefix, path.dirname(defaultShim), path.join(base, "local")])
     fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(defaultShim, launcher);
@@ -339,6 +407,7 @@ async function testCopilotNpm() {
     HOME:base,
     PATH: [
       editor,
+      editorShim,
       bin,
       path.dirname(process.execPath),
       path.join(process.env.SystemRoot, "System32"),
@@ -366,6 +435,11 @@ async function testCopilotNpm() {
   await api("provider_login", "close", { runId: login.runId });
   fs.unlinkSync(customShim);
   assert.equal((await copilot()).installed, false);
+  const native=path.join(base,"local","GitHubCopilotCLI","copilot.exe");
+  fs.mkdirSync(path.dirname(native),{recursive:true});
+  fs.copyFileSync(fixtureExe,native);
+  assert.equal((await copilot()).executable,native,"native installation without PATH");
+  fs.unlinkSync(native);
   const options = (await api("app", "provider_install_options")).copilot;
   assert.equal(options.find(method => method.id === "winget").available, false);
   const nodeSupported = Number(process.versions.node.split(".")[0]) >= 22;
@@ -382,6 +456,7 @@ async function testCopilotNpm() {
   await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByText(/Windows proxy/).waitFor();
   assert.equal(await dialog.locator(".setup-package").count(),4);
+  await testBrowserDownloadLinks(dialog);
   const download = dialog.locator(".setup-row").filter({hasText:"GitHub Copilot"})
     .getByRole("button",{name:"Download",exact:true});
   await download.click();
@@ -400,7 +475,8 @@ async function testCopilotNpm() {
       if (provider==="gemini" && !nodeSupported) continue;
       const first=requests.length;
       await assert.rejects(api("app","provider_install",{provider,method:"portable",confirmed:true}),/indirilemedi|407/);
-      assert.equal(requests[first],provider==="claude" ? "downloads.claude.ai:443" : "api.github.com:443");
+      assert.equal(requests[first],provider==="claude" ? "downloads.claude.ai:443" : "github.com:443");
+      assert(!requests.includes("api.github.com:443"));
     }
     assert.equal(fs.existsSync(path.join(setupProfile,"portable-cli")),false);
   } finally {await new Promise(resolve=>gateway.close(resolve));}
@@ -437,6 +513,35 @@ async function testCopilotNpm() {
       await api("app","provider_install",{provider,method:"winget",confirmed:true});
       assert(fs.existsSync(path.join(bin,provider+".installed")));
     }
+    // Only WinGet's two "already present" results may trigger recovery.
+    for(const [provider,packageName,file] of [
+      ["copilot","GitHub.Copilot","copilot.exe"],
+      ["claude","Anthropic.ClaudeCode","claude.exe"],
+      ["codex","OpenAI.Codex","codex-x86_64-pc-windows-msvc.exe"]
+    ]) {
+      const installed=path.join(base,"local","Microsoft","WinGet","Packages",
+        packageName+"_Microsoft.Winget.Source_8wekyb3d8bbwe",file);
+      fs.mkdirSync(path.dirname(installed),{recursive:true});
+      fs.copyFileSync(fixtureExe,installed);
+      const runInstall=()=>api("app","provider_install",{provider,method:"winget",confirmed:true});
+      const selected=async()=>(await api("app","providers")).find(p=>p.id===provider).executable;
+      const before=await selected();
+      fs.writeFileSync(winget,"@exit /b -1978335215\r\n");
+      await assert.rejects(runInstall(),/0x8A150011/);
+      assert.equal(await selected(),before);
+      fs.writeFileSync(winget,"@exit /b -1978335189\r\n");
+      await runInstall();
+      assert.equal(await selected(),installed);
+      const bad=path.join(bin,provider+".cmd");
+      fs.writeFileSync(bad,"@echo unrelated tool 2.3.4\r\n");
+      fs.writeFileSync(installed,"not a program");
+      await assert.rejects(runInstall(),/WinGet paketi kurulu/);
+      assert.equal(await selected(),installed,"failed recovery must not replace the previous selection");
+      fs.copyFileSync(fixtureExe,installed);
+      fs.writeFileSync(winget,"@exit /b -1978335135\r\n");
+      await runInstall();
+      assert.equal(await selected(),installed);
+    }
     await assert.rejects(api("app","provider_install",{provider:"gemini",method:"winget",confirmed:true}),/geçersiz/);
     fs.writeFileSync(path.join(bin,"npm-fixture.cjs"), [
       'if (process.argv[2]==="config") console.log("registry=https://registry.invalid/");',
@@ -457,7 +562,7 @@ async function testCopilotNpm() {
     await api("provider_login","close",{runId:geminiLogin.runId});
   }
   await stop();
-  console.log("PASS VS Code helper exclusion, Copilot login, portable UI, four npm and three WinGet proxy installations, redacted failure");
+  console.log("PASS editor shim exclusion, native discovery, Copilot login, portable UI, no GitHub REST, four npm, three WinGet installs and verified recovery, redacted failures");
 }
 
 async function testVerification() {
@@ -770,6 +875,12 @@ async function testCodexChat() {
   await assertChatBlocksDelayedTerminalDraft(s,folder);
   const ticketBeforeModel = (await api("chat", "read", { id: s.id })).ticket;
   await assert.rejects(api("models", "apply", { id: s.id, surface: "chat", model: "fixture-chat", effort: "ultra", ...ticketBeforeModel }), /Düşünme seviyesi geçersiz/);
+  // The backend can observe the cleared draft before the next Chat poll.
+  // Require the same live revision in the UI before applying a model setting.
+  await page.waitForFunction(({ id, runId, inputRevision }) => {
+    const current = chatView(id).ticket;
+    return current?.runId === runId && current.inputRevision === inputRevision;
+  }, { id: s.id, ...ticketBeforeModel });
   await page.locator("#chat-effort").click();
   await modelMenu.getByRole("button", { name: "Medium", exact: false }).click();
   await until(async () => (await selectedModel()).effort === "medium", "live reasoning effort confirmed by Codex");
@@ -2342,7 +2453,7 @@ async function testModelSettings() {
 
 async function testProviderNetwork() {
   const clear = Object.fromEntries(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"].map(key => [key, ""]));
-  const providers = ["codex", "claude", "copilot"];
+  const providers = ["codex", "claude", "copilot", "gemini"];
   const proxy = "http://127.0.0.1:" + await freePort() + "/";
   const folder = path.join(temporary, "network-project");
   fs.mkdirSync(folder);
@@ -2366,7 +2477,7 @@ async function testProviderNetwork() {
     await start("", profile, { ...clear, ...(mode === "explicit" ? { HTTPS_PROXY: proxy, NO_PROXY: "localhost,127.0.0.1,::1" } : {}) });
     const p = await api("app", "add_project", { directory: folder });
     assert.equal((await api("app", "state")).active.length, 0, "opening a profile must not start providers");
-    for (const provider of providers.filter(provider => mode !== "saved" || provider !== "codex")) {
+    for (const provider of providers.filter(provider => mode !== "saved" || ["claude","copilot"].includes(provider))) {
       const session = await api("app", "create_session", { projectId: p.id, provider, workspaceMode: "direct", tools: false });
       if (["fail", "timeout"].includes(mode)) {
         const pending = api("terminal", "start", { id: session.id });
@@ -2380,15 +2491,26 @@ async function testProviderNetwork() {
         await rejected;
         assert.equal((await api("app", "state")).active.length, 0, "failed discovery must not start a provider");
         await assert.rejects(api("provider_login", "start", { provider }), /Windows proxy|Windows proxy settings/);
-        await assert.rejects(api("models", "list", { id: session.id }), /proxy/);
+        if (provider === "gemini") {
+          // Gemini's routing aliases are local even when the proxy fails.
+          assert((await api("models","list",{id:session.id})).some(m=>m.id==="auto"));
+        } else {
+          await assert.rejects(api("models", "list", { id: session.id }), /proxy/);
+        }
         continue;
       }
       const login = await api("provider_login", "start", { provider });
       await until(async () => Buffer.from((await api("provider_login", "poll", { runId: login.runId, since: 0 })).data, "base64").toString().includes("Automatic proxy environment verified"), provider + " login proxy");
       await api("provider_login", "close", { runId: login.runId });
-      await api("models", "list", { id: session.id });
-      assert.equal((await api("app", "provider_usage", { provider })).connection, "connected", provider + " usage probe remains connected");
-      assert(fs.existsSync(path.join(profile, "network-rpc-" + provider + ".ok")), provider + " read-only probes inherit the same network plan");
+      const models = await api("models", "list", { id: session.id });
+      const usage = await api("app", "provider_usage", { provider });
+      if(provider === "gemini"){
+        assert(models.some(m=>m.id==="auto"));
+        assert.equal(usage.state,"unavailable");
+      } else {
+        assert.equal(usage.connection, "connected", provider + " usage probe remains connected");
+        assert(fs.existsSync(path.join(profile, "network-rpc-" + provider + ".ok")), provider + " read-only probes inherit the same network plan");
+      }
       const run = await api("terminal", "start", { id: session.id });
       const output = async () => Buffer.from((await api("terminal", "attach", { id: session.id, screenOnly: true })).data, "base64").toString();
       await until(async () => (await output()).includes("Automatic proxy environment verified"), provider + " terminal proxy");
@@ -2397,7 +2519,7 @@ async function testProviderNetwork() {
       await until(async () => (await output()).includes("Received: synthetic-network-check"), provider + " live input");
       await api("terminal", "stop", { id: session.id, runId: run.runId });
       await until(async () => (await api("terminal", "attach", { id: session.id })).exited, "owned provider stopped");
-      if (mode === "proxy") {
+      if (mode === "proxy" && provider!=="gemini") {
         const account = await api("app", "provider_account_add", { provider, name: "Synthetic network account" });
         const signIn = await api("provider_login", "start", { provider, accountId: account.id });
         await until(async () => Buffer.from((await api("provider_login", "poll", { runId: signIn.runId, since: 0 })).data, "base64").toString().includes("Automatic proxy environment verified"), provider + " isolated account login proxy");
@@ -2461,6 +2583,101 @@ async function testModelCatalogChurn() {
   console.log("PASS three-provider model catalogs tolerate same-content rewrites and first-run setup, reject unstable or changed settings, and never start terminals");
 }
 
+async function testProjectInstructionSize() {
+  const profile = path.join(temporary, "instruction-profile");
+  const directory = path.join(temporary, "instruction-project");
+  fs.mkdirSync(directory);
+  await start("", profile, { WORKFLOW_TEST_INPUT_DIR: path.join(profile, "test-input") });
+  try {
+    const dialog = page.locator("#dialog");
+    const skip = dialog.getByRole("button", { name: "Skip", exact: true });
+    if (await skip.isVisible()) await skip.click();
+    const { id: projectId } = await api("app", "add_project", { directory });
+    const read = () => api("app", "project_instructions_read", { projectId });
+    const save = (text, revision) => api("app", "project_instructions_save", { projectId, text, revision });
+    const initial = await read();
+    assert.equal(initial.maxBytes, 64 * 1024);
+    const tail = "\nRun the project checks.";
+    const row = "Şğ🙂 ".repeat(7) + "\n";
+    const prefix = row.repeat(Math.floor((initial.maxBytes - Buffer.byteLength(tail)) / Buffer.byteLength(row)));
+    const rules = prefix + "x".repeat(initial.maxBytes - Buffer.byteLength(prefix + tail)) + tail;
+    assert.equal(Buffer.byteLength(rules), initial.maxBytes);
+    const open = async () => {
+      await page.evaluate(async (id) => {
+        await window.workflow.refresh();
+        window.workflow.selectProject(id);
+      }, projectId);
+      await page.locator("#project-rules").click();
+    };
+    await open();
+    const editor = dialog.getByLabel("Shared instructions", { exact: true });
+    const size = dialog.locator("#instructions-size");
+    const submit = dialog.locator("#dialog-footer .primary");
+    const ascii = "x".repeat(initial.maxBytes + 1);
+    await editor.fill(ascii);
+    assert((await editor.inputValue()) === ascii, "pasting must not silently truncate");
+    await editor.fill(rules + "a");
+    assert.equal(await size.textContent(), "1 byte over the 64 KB limit");
+    assert(await submit.isDisabled());
+    await assert.rejects(save(rules + "a", initial.revision), /64 KB/);
+    assert.deepEqual(await read(), initial);
+    await editor.fill(rules);
+    assert.equal(await size.textContent(), "64 / 64 KB");
+    assert(await submit.isEnabled());
+    await submit.click();
+    await dialog.waitFor({ state: "hidden" });
+    const saved = await read();
+    assert(saved.text === rules);
+    await assert.rejects(save("stale edit", initial.revision), /Editörü yeniden aç/);
+    await page.evaluate(() => localStorage.setItem("workflow-language", "tr"));
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.lang === "tr" && !!window.workflow);
+    await open();
+    const turkish = dialog.getByLabel("Ortak talimatlar", { exact: true });
+    assert((await turkish.inputValue()) === rules);
+    await turkish.fill(rules + "ş");
+    assert.match(await size.textContent(), /2 bayt/);
+    assert(await submit.isDisabled());
+    await dialog.getByRole("button", { name: "Vazgeç", exact: true }).click();
+    console.log("PASS shared instruction counter, UTF-8 boundaries, persistence and stale editor");
+
+    const sessions = [];
+    for (const [provider, filename] of Object.entries({
+      codex: "project.md", claude: "project.md", copilot: "copilot/workflow.instructions.md", gemini: "gemini/GEMINI.md",
+    })) {
+      const { id } = await api("app", "create_session", { projectId, provider, workspaceMode: "direct", tools: false });
+      const { runId } = await api("terminal", "start", { id });
+      const output = async () => Buffer.from((await api("terminal", "attach", { id })).data, "base64").toString();
+      const marker = provider === "codex" ? "Codex received the external project file reference."
+        : "Workflow shared instructions are present at process startup.";
+      await until(async () => (await output()).includes(marker), provider + " full instructions", 15000);
+      const file = path.join(profile, "workspaces", id, "instructions", filename);
+      assert(fs.readFileSync(file, "utf8").endsWith(rules), provider + " full rules");
+      sessions.push({ id, runId, provider, file, output });
+    }
+    await save("Run the updated project checks.", saved.revision);
+    for (const { id, runId, provider, file, output } of sessions) {
+      assert.equal((await api("terminal", "start", { id })).runId, runId);
+      assert(fs.readFileSync(file, "utf8").endsWith(rules));
+      await api("terminal", "write", { id, runId, data: "synthetic-instruction-check\r" });
+      await until(async () => (await output()).includes("Received: synthetic-instruction-check"), provider + " live input");
+      await api("terminal", "stop", { id, runId });
+      await until(async () => !(await api("app", "state")).active.some((r) => r.id === id), provider + " stopped");
+      const next = await api("terminal", "start", { id });
+      assert.notEqual(next.runId, runId);
+      await until(async () => (await output()).includes("Updated Workflow instructions are present"), provider + " updated rules", 15000);
+      await api("terminal", "stop", { id, runId: next.runId });
+    }
+    await until(async () => !(await api("app", "state")).active.length, "rule sessions stopped");
+    fs.writeFileSync(path.join(profile, "project-instructions", projectId + ".md"), rules + "a");
+    for (const { id } of sessions)
+      await assert.rejects(api("terminal", "start", { id }), /boyut sınırını/);
+    assert.deepEqual(fs.readdirSync(directory), []);
+    console.log("PASS four providers with 64 KB, reattach, input, reload and oversized file rejection");
+  } finally {
+    await stop();
+  }
+}
 async function testCustomUsage() {
   const profile = path.join(temporary, "custom-usage-profile"), folder = path.join(temporary, "custom-usage-project");
   fs.mkdirSync(folder);
@@ -2510,6 +2727,21 @@ async function testCustomUsage() {
       assert.equal(invalidScope.state,"unavailable");assert.equal(fs.readFileSync(processFile,"utf8"),previousProcess,"mismatched context starts no quota process");
     }
     if(provider==="claude") {
+      const plainHint = path.join(folder, "quota-plain-hint-fixture");
+      const input = path.join(folder, "quota-input-claude.txt");
+      const offset = fs.statSync(input).size;
+      fs.writeFileSync(plainHint, "");
+      try {
+        const measured = await api("app", "provider_usage", { provider, refresh: true });
+        assert.equal(measured.state, "ready", "plain Claude suggestions before and after a quota command");
+        assert.equal(measured.windows[0].spent, spent);
+        assert.equal(measured.windows[0].budget, budget);
+        assert.equal(fs.readFileSync(input).subarray(offset).toString(), "/usage-fixture:spend\r",
+          "the quota command is sent once without editing the suggestion");
+        console.log("PASS Claude quota with plain suggestions before dispatch and after the response");
+      } finally {
+        fs.rmSync(plainHint, { force: true });
+      }
       fs.writeFileSync(path.join(folder,"quota-delayed-fixture"),"");
       const delayedStart=Date.now();
       try {
@@ -3164,6 +3396,10 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_PROJECT_INSTRUCTIONS_ONLY === "1") {
+    await testProjectInstructionSize();
+    return;
+  }
   if (process.env.WORKFLOW_TEST_PROVIDER_SETUP_ONLY === "1") {
     await testCopilotNpm();
     return;
@@ -3329,6 +3565,7 @@ async function test() {
     return;
   }
   if (process.platform === "win32") {
+    await testProjectInstructionSize();
     await testBaselineSnapshots();
     await testTerminalLocations();
     await testModelSettings();
@@ -3547,13 +3784,13 @@ async function test() {
   await page.locator('#panel-tabs [data-tab="browser"]').click();
   await page.locator("#show-providers").click();
   const codexQuota = page.locator(
-    '[data-provider="codex"] [data-window="codex:primary"] [role="progressbar"]',
+    '.provider-card[data-provider="codex"] [data-window="codex:primary"] [role="progressbar"]',
   );
   const claudeQuota = page.locator(
-    '[data-provider="claude"] [data-window="five_hour"] [role="progressbar"]',
+    '.provider-card[data-provider="claude"] [data-window="five_hour"] [role="progressbar"]',
   );
   const copilotQuota = page.locator(
-    '[data-provider="copilot"] [data-window="premium_interactions"] [role="progressbar"]',
+    '.provider-card[data-provider="copilot"] [data-window="premium_interactions"] [role="progressbar"]',
   );
   await until(
     async () => (await codexQuota.getAttribute("aria-valuenow")) === "75",
@@ -3570,18 +3807,18 @@ async function test() {
   assert.equal(
     await page
       .locator(
-        '[data-provider="codex"] [data-window="codex:secondary"] [role="progressbar"]',
+        '.provider-card[data-provider="codex"] [data-window="codex:secondary"] [role="progressbar"]',
       )
       .getAttribute("aria-valuenow"),
     "20",
   );
   assert(
-    (await page.locator('[data-provider="copilot"]').textContent()).includes(
+    (await page.locator('.provider-card[data-provider="copilot"]').textContent()).includes(
       "Sınırsız",
     ),
   );
   for (const provider of ["codex", "claude", "copilot"]) {
-    const card = page.locator('[data-provider="' + provider + '"]');
+    const card = page.locator('.provider-card[data-provider="' + provider + '"]');
     await card.getByText("Hesap bağlı").waitFor({ state: "visible" });
     assert.equal(
       await card.getByRole("button", { name: "Hesabı bağla" }).count(),
@@ -3622,30 +3859,30 @@ async function test() {
   );
   usageStatus = 429;
   await page
-    .locator('[data-provider="claude"]')
+    .locator('.provider-card[data-provider="claude"]')
     .getByTitle("Kullanımı yenile", { exact: true })
     .click();
   await until(
     async () =>
-      (await page.locator('[data-provider="claude"] .usage-window').count()) ===
+      (await page.locator('.provider-card[data-provider="claude"] .usage-window').count()) ===
         0 &&
-      (await page.locator('[data-provider="claude"]').textContent()).includes(
+      (await page.locator('.provider-card[data-provider="claude"]').textContent()).includes(
         "Biraz sonra",
       ),
     "rate-limited quota is unavailable rather than exhausted",
   );
   assert(
-    !(await page.locator('[data-provider="claude"]').textContent()).includes(
+    !(await page.locator('.provider-card[data-provider="claude"]').textContent()).includes(
       "private-service-detail",
     ),
   );
   await page
-    .locator('[data-provider="claude"]')
+    .locator('.provider-card[data-provider="claude"]')
     .getByText("Hesap bağlı")
     .waitFor({ state: "visible" });
   usageStatus = 200;
   await page
-    .locator('[data-provider="claude"]')
+    .locator('.provider-card[data-provider="claude"]')
     .getByTitle("Kullanımı yenile", { exact: true })
     .click();
   await until(
@@ -3656,7 +3893,7 @@ async function test() {
     path.join(usageRoot, "auth-status.json"),
     JSON.stringify({ loggedIn: false }),
   );
-  const claudeCard = page.locator('[data-provider="claude"]');
+  const claudeCard = page.locator('.provider-card[data-provider="claude"]');
   await claudeCard.getByTitle("Kullanımı yenile", { exact: true }).click();
   const connect = claudeCard.getByRole("button", {
     name: "Hesabı bağla",
@@ -4401,11 +4638,15 @@ async function test() {
   await page.evaluate((id) => window.workflow.selectSession(id), addonSession.id);
   const startAddon = page.locator('[data-id="' + addonSession.id + '"]')
     .getByTitle("Aynı konuşmaya devam et", { exact: true });
-  await startAddon.click();
-  const sharingWarning = page.getByRole("dialog", { name: "Hassas olabilecek proje dosyaları" });
+  const scanAddon = async () => {
+    await page.locator('#project-sessions [data-session-options="' + addonSession.id + '"]').click();
+    await page.locator("#workspace-action-menu").getByRole("menuitem", { name: "Çalışma alanını yeniden tara", exact: true }).click();
+  };
+  await scanAddon();
+  const sharingWarning = dialog.filter({ has: page.getByRole("heading", { name: "Hassas olabilecek proje dosyaları", exact: true }) });
   await sharingWarning.getByText("conn.php___", { exact: true }).waitFor();
   assert(!(await sharingWarning.textContent()).includes("private backup fixture"));
-  await sharingWarning.getByRole("button", { name: "Vazgeç", exact: true }).click();
+  await sharingWarning.locator("#dialog-footer button").click();
   await sharingWarning.waitFor({ state: "hidden" });
   assert(!(await api("app", "state")).active.some((s) => s.id === addonSession.id));
   fs.unlinkSync(warningBackup);
@@ -4415,11 +4656,11 @@ async function test() {
     files: [],
     truncated: true,
   });
-  await startAddon.click();
-  const partialWarning = page.getByRole("dialog", { name: "Dosya taraması eksik kaldı" });
+  await scanAddon();
+  const partialWarning = dialog.filter({ has: page.getByRole("heading", { name: "Dosya taraması eksik kaldı", exact: true }) });
   await partialWarning.getByText("Taranan kısımda hassas olabilecek dosya bulunmadı.", { exact: true }).waitFor();
   await partialWarning.getByText("Bazı dosyalar tam olarak taranamadı.", { exact: true }).waitFor();
-  await partialWarning.getByRole("button", { name: "Vazgeç", exact: true }).click();
+  await partialWarning.locator("#dialog-footer button").click();
   await partialWarning.waitFor({ state: "hidden" });
   assert(!(await api("app", "state")).active.some((s) => s.id === addonSession.id));
   await assert.rejects(api("terminal", "start", { id: addonSession.id }), /doğrulanmış sürüme yükselt/);
@@ -4455,11 +4696,11 @@ async function test() {
   }
   await api("addons", "select", { id: addonSession.id, addons: [] });
   await startAddon.click();
-  await partialWarning.getByRole("button", { name: "Devam et", exact: true }).click();
   const restartAddon = await until(
     async () => (await api("app", "state")).active.find((s) => s.id === addonSession.id),
-    "session starts after accepting an incomplete scan",
+    "session starts without an automatic scan dialog",
   );
+  assert(await partialWarning.isHidden());
   fs.unlinkSync(largeScanFile);
   assert(
     !fs.existsSync(
@@ -4470,7 +4711,7 @@ async function test() {
     id: addonSession.id,
     runId: restartAddon.runId,
   });
-  console.log("PASS incomplete local scan with no findings warns before cancelling or continuing");
+  console.log("PASS manual scan reports sensitive paths and incomplete reads without starting a session");
   console.log("PASS addon review, explicit revision, legacy upgrade and optional pinned download checks");
   const s = sessions[0],
     working = path.join(s.directory, "sample.txt");
@@ -5406,7 +5647,7 @@ async function test() {
   fs.writeFileSync(path.join(s.directory, "summary-test.txt"), "Oturum farkı\n");
   await page.locator("#view-map").click();
   await page.evaluate((sid) => window.workflow.selectSession(sid, true), s.id);
-  await page.locator(`[data-id="${s.id}"] .card-summary`).click();
+  await page.locator(`[data-id="${s.id}"]`).getByRole("button", { name: "Özet", exact: true }).click();
   const summary = page.locator("#panel-summary");
   await page.locator("#edge-lines .edge.edge-focused").waitFor({ state: "attached" });
   await summary.locator("#summary-links button").first().waitFor();
@@ -5514,7 +5755,7 @@ async function test() {
     ["claude", 85, 70],
     ["copilot", 40, 70],
   ]) {
-    const card = page.locator(`[data-provider="${provider}"]`);
+    const card = page.locator(`.provider-card[data-provider="${provider}"]`);
     const accountName = "İş " + provider;
     await card.getByRole("button", { name: "Hesaplar", exact: true }).click();
     await dialog.getByPlaceholder("Örn. İş").fill(accountName);
@@ -5637,7 +5878,7 @@ async function test() {
   await dialog.getByRole("heading", { name: "New session", exact: true }).waitFor();
   assert.equal(await dialog.getByLabel("Account", { exact: true }).locator("option").first().textContent(), "Default account");
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.locator('[data-provider="codex"] .usage-window').getByText("Weekly", { exact: true }).first().waitFor();
+  await page.locator('.provider-card[data-provider="codex"] .usage-window').getByText("Weekly", { exact: true }).first().waitFor();
   await page.reload();
   await page.waitForFunction(() => document.documentElement.lang === "en" && !!window.workflow);
   await settings.click();
@@ -5930,9 +6171,15 @@ async function test() {
   assert.equal(await restoredTemplateDialog.getByLabel("Browser QA · Ayrı klasör", { exact: true }).inputValue(), "copilot");
   await restoredTemplateDialog.getByRole("button", { name: "Vazgeç", exact: true }).click();
   console.log("PASS template provider defaults, saved per-role selection, cancellation and restart");
-  for (const { id, accounts } of await api("app", "providers")) {
+  const reopenedProviders = await api("app", "providers");
+  assert.deepEqual(reopenedProviders.map(p => p.id).sort(), ["claude", "codex", "copilot", "gemini"]);
+  for (const { id, accounts } of reopenedProviders) {
     assert.equal(accounts[0].id, "default");
-    assert(accounts.some((a) => a.id === addedAccounts[id] && a.verified));
+    if (id === "gemini") {
+      assert.equal(accounts.length, 1, "Gemini manages additional accounts inside the CLI");
+    } else {
+      assert(accounts.some((a) => a.id === addedAccounts[id] && a.verified));
+    }
   }
   assert.deepEqual(await api("browser", "trace_summary", { sessionId: s.id }), {
     steps: steps.map((step) => ({ ...step, hasImage: false })),
@@ -5956,7 +6203,7 @@ async function test() {
   );
   await stop();
   const setupProfile = path.join(temporary, "clean-setup-profile");
-  await start("codex,claude,copilot", setupProfile);
+  await start("codex,claude,copilot,gemini", setupProfile);
   const setupDialog = page.locator("#dialog");
   await setupDialog.getByRole("heading", { name: "Provider setup" }).waitFor();
   await setupDialog.getByRole("button", { name: "Skip", exact: true }).click();
@@ -5971,7 +6218,7 @@ async function test() {
   await setupDialog.getByText("Claude Code is not installed. Choose another provider.").first().waitFor();
   assert.equal(await setupDialog.getByRole("button", { name: "Create sessions" }).isDisabled(), true);
   await stop();
-  await start("claude,copilot", setupProfile);
+  await start("claude,copilot,gemini", setupProfile);
   const alternateProject = await api("app", "add_project", { directory: templateProjectPath });
   await openTemplateManager();
   const alternateDialog = page.locator("#dialog");

@@ -191,6 +191,12 @@ Open **Settings → Provider setup → Install**. Workflow detects the Windows p
 
 On Windows x64, choose **Portable package → Download** to use the official Codex, Claude Code, GitHub Copilot or Gemini CLI package. Gemini requires Node.js 22 or later. Workflow checks the download size, SHA-256 and CLI version before selecting the program for new sessions. The files stay under `portable-cli` in the Workflow data folder. Existing installations and PATH are unchanged. Use **Choose executable** to switch back to another copy.
 
+**Download in browser** opens the official Windows x64 package in your default browser. If Workflow cannot reach the Claude Code version service, use **View latest version**, enter the version shown in your browser and try again. For manual downloads, verify the publisher’s checksum, extract ZIP files and use **Choose executable** to select the program. Workflow does not install or activate a browser download automatically.
+
+Portable downloads do not consume the shared GitHub REST API quota. For managed downloads Workflow resolves the official release once and verifies the exact version against Copilot’s published checksums, GitHub’s release asset digests for Codex and Gemini, or Claude’s release manifest. Missing or ambiguous checksums stop the installation. The provider's download sites must still be reachable.
+
+After an npm or WinGet installation, Workflow verifies the CLI with `--version` in a temporary profile before saving the selection. If WinGet reports an existing package or no applicable upgrade, Workflow checks for a working installation, including WinGet package directories and Copilot's native install locations. If verification fails, the previous selection stays in place.
+
 ## Local data and session lifetime
 
 ### Terminal copy and paste

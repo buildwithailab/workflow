@@ -202,6 +202,8 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         "usage_commands_read" => custom_usage::dispatch(core,"read",args),
         "usage_commands_save" => custom_usage::dispatch(core,"save",args),
         "provider_install_options" => Ok(provider_setup::options()),
+        #[cfg(windows)]
+        "claude_download_url" => Ok(json!(provider_setup::claude_download_url(args["version"].as_str())?)),
         "provider_install" => provider_setup::install(core, args),
         "provider_account_add" => accounts::add(core, args),
         "provider_account_verify" => usage::verify_account(core, args),

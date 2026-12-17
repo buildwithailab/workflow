@@ -17,7 +17,7 @@ const END: &str = "<!-- workflow:end -->";
 const CHECKSUM: &str = "<!-- workflow:sha256 ";
 const CLAUDE_RULE: &str = ".claude/rules/workflow-project.md";
 const COPILOT_RULE: &str = ".github/copilot-instructions.md";
-const MAX_SHARED: usize = 16 * 1024;
+const MAX_SHARED: usize = 64 * 1024;
 const MAX_PROVIDER_FILE: usize = 1024 * 1024;
 pub(crate) const COPILOT_DIRECTORIES: &str = "COPILOT_CUSTOM_INSTRUCTIONS_DIRS";
 
@@ -63,7 +63,7 @@ pub fn edit(core: &Core, action: &str, args: &Value) -> Result<Value> {
     }
     let text = string(args, "text")?;
     if text.len() > MAX_SHARED {
-        bail!("Ortak proje talimatları en fazla 16 KB olabilir.");
+        bail!("Ortak proje talimatları en fazla {} KB olabilir.", MAX_SHARED / 1024);
     }
     if text
         .chars()
@@ -282,6 +282,18 @@ MCP only: for explicit Bitbucket pushes use bitbucket_git_push on the current br
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_instructions_limit_counts_utf8_bytes() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let rules = "Şğ🙂".repeat(8192);
+        assert_eq!(rules.len(), MAX_SHARED);
+        fs::write(&path, &rules).unwrap();
+        assert!(read_text(&path, MAX_SHARED).unwrap().as_ref() == Some(&rules));
+        fs::write(&path, format!("{rules}a")).unwrap();
+        assert!(read_text(&path, MAX_SHARED).is_err());
+        fs::remove_file(path).unwrap();
+    }
 
     fn legacy_block(manual: Option<&str>, contents: &str) -> String {
         let newline = if manual.is_some_and(|text| text.contains("\r\n")) {

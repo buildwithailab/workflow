@@ -20,7 +20,13 @@ const NETWORK: &str = "Kurulum sunucusuna ulaşılamadı. Ağ ve proxy ayarları
 
 // Keep tool output private. Drain both pipes so a chatty installer cannot
 // stall, and retain only bounded diagnostics for local classification.
-fn run(cmd: &mut Command, seconds: u64) -> Result<String> {
+struct CommandResult {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn execute(cmd: &mut Command, seconds: u64) -> Result<CommandResult> {
     let mut child = cmd
         .creation_flags(0x08000000)
         .env_remove("NODE_OPTIONS")
@@ -64,9 +70,25 @@ fn run(cmd: &mut Command, seconds: u64) -> Result<String> {
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| anyhow::anyhow!(TIMEOUT))
     };
-    let bytes = read(stdout)?;
+    Ok(CommandResult {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
+}
+
+fn run(cmd: &mut Command, seconds: u64) -> Result<String> {
+    checked(execute(cmd, seconds)?)
+}
+
+fn checked(output: CommandResult) -> Result<String> {
+    let CommandResult {
+        status,
+        stdout: bytes,
+        stderr,
+    } = output;
     if !status.success() {
-        let error = String::from_utf8_lossy(&read(stderr)?).to_ascii_uppercase();
+        let error = String::from_utf8_lossy(&stderr).to_ascii_uppercase();
         if error.contains("E407") || error.contains("407 PROXY") {
             bail!(PROXY);
         }
@@ -117,11 +139,12 @@ pub(super) fn supported_node() -> Option<PathBuf> {
         .then_some(node)
 }
 
+static PREFIX_CACHE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+
 pub(crate) fn npm_prefix() -> Option<PathBuf> {
     // Missing providers share one npm invocation. Look for the actual files
     // on every scan so an installation is visible immediately.
-    static CACHE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().ok()?;
+    let mut cache = PREFIX_CACHE.lock().ok()?;
     if let Some((at, path)) = &*cache {
         if at.elapsed() < Duration::from_secs(10) {
             return path.clone();
@@ -173,16 +196,96 @@ fn registry(settings: &str, scope: &str) -> Result<Option<String>> {
     Ok(Some(url.into()))
 }
 
-pub(super) fn install(provider: &str, method: &str) -> Result<()> {
-    let (scope, package, winget) = match provider {
-        "copilot" => ("@github", "@github/copilot", "GitHub.Copilot"),
-        "codex" => ("@openai", "@openai/codex", "OpenAI.Codex"),
-        "claude" => (
-            "@anthropic-ai",
-            "@anthropic-ai/claude-code",
-            "Anthropic.ClaudeCode",
-        ),
-        "gemini" => ("@google", "@google/gemini-cli", ""),
+pub(super) fn winget_id(provider: &str) -> Option<&'static str> {
+    match provider {
+        "copilot" => Some("GitHub.Copilot"),
+        "codex" => Some("OpenAI.Codex"),
+        "claude" => Some("Anthropic.ClaudeCode"),
+        _ => None,
+    }
+}
+
+// Include native installations whose aliases or PATH changes are not yet
+// visible to this process. Only look for known files in provider-specific
+// locations, never recursively search user folders or launch during discovery.
+pub(crate) fn native_candidates(provider: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Some(id) = winget_id(provider) else {
+        return paths;
+    };
+    for (env, relative) in [
+        ("LOCALAPPDATA", r"Microsoft\WinGet"),
+        ("ProgramFiles", "WinGet"),
+    ] {
+        let Some(root) = std::env::var_os(env)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        else {
+            continue;
+        };
+        let base = root.join(relative);
+        let name = format!("{provider}.exe");
+        paths.push(base.join("Links").join(&name));
+        let package = base
+            .join("Packages")
+            .join(format!("{id}_Microsoft.Winget.Source_8wekyb3d8bbwe"));
+        paths.push(package.join(&name));
+        if provider == "codex" {
+            let arch = if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            };
+            paths.push(package.join(format!("codex-{arch}-pc-windows-msvc.exe")));
+        }
+        if provider == "copilot" {
+            for dir in [
+                "GitHubCopilotCLI",
+                "GitHub Copilot CLI",
+                "GitHub",
+                r"Programs\GitHub Copilot CLI",
+            ] {
+                paths.push(root.join(dir).join(&name));
+            }
+        }
+    }
+    paths
+}
+
+fn existing_install(code: Option<i32>) -> bool {
+    // WinGet HRESULTs UPDATE_NOT_APPLICABLE and PACKAGE_ALREADY_INSTALLED.
+    matches!(code.map(|n| n as u32), Some(0x8A15002B | 0x8A150061))
+}
+
+fn check_install(output: CommandResult, method: &str) -> Result<bool> {
+    let code = output.status.code();
+    if method == "winget" {
+        if existing_install(code) {
+            return Ok(true);
+        }
+        match code.map(|c| c as u32) {
+            Some(0x8A15003A) => bail!(
+                "Kurum ilkesi WinGet kurulumuna izin vermiyor. BT ekibine başvur (0x8A15003A)."
+            ),
+            Some(0x8A150008) => {
+                bail!("WinGet paketi indiremedi. Ağ ve proxy ayarlarını kontrol et (0x8A150008).")
+            }
+            Some(0x8A150011) => {
+                bail!("WinGet paket bütünlüğünü doğrulayamadı. Kurulum durduruldu (0x8A150011).")
+            }
+            _ => {}
+        }
+    }
+    checked(output)?;
+    Ok(false)
+}
+
+pub(super) fn install(provider: &str, method: &str) -> Result<PathBuf> {
+    let (scope, package) = match provider {
+        "copilot" => ("@github", "@github/copilot"),
+        "codex" => ("@openai", "@openai/codex"),
+        "claude" => ("@anthropic-ai", "@anthropic-ai/claude-code"),
+        "gemini" => ("@google", "@google/gemini-cli"),
         _ => bail!("Sağlayıcı desteklenmiyor."),
     };
     let mut cmd = match method {
@@ -200,7 +303,8 @@ pub(super) fn install(provider: &str, method: &str) -> Result<()> {
             }
             cmd
         }
-        "winget" if !winget.is_empty() => {
+        "winget" => {
+            let winget = winget_id(provider).context("Kurulum yöntemi geçersiz.")?;
             let exe = terminal::executable("winget", None)
                 .filter(|p| p.is_absolute())
                 .context("WinGet bulunamadı.")?;
@@ -212,20 +316,77 @@ pub(super) fn install(provider: &str, method: &str) -> Result<()> {
         }
         _ => bail!("Kurulum yöntemi geçersiz."),
     };
-    run(cmd.current_dir(std::env::temp_dir()), 300)?;
-    Ok(())
+    let output = execute(cmd.current_dir(std::env::temp_dir()), 300)?;
+    let existing = check_install(output, method)?;
+    // Prefer this installer's files over an unrelated copy earlier on PATH.
+    let paths = if method == "npm" {
+        let prefix = query_prefix();
+        if let Ok(mut cache) = PREFIX_CACHE.lock() {
+            *cache = Some((Instant::now(), prefix.clone()));
+        }
+        prefix
+            .and_then(|dir| terminal::executable_in(&dir, provider))
+            .into_iter()
+            .collect()
+    } else {
+        let mut paths = native_candidates(provider);
+        if let Some(path) = terminal::executable(provider, None) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    };
+    let sandbox = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&sandbox).context(START)?;
+    let installed = paths.into_iter().find(|p| {
+        p.is_absolute()
+            && terminal::executable_file(p)
+            && !terminal::is_editor_bootstrap(p)
+            && verify(p, &sandbox, provider, None).is_ok()
+    });
+    let _ = std::fs::remove_dir_all(sandbox);
+    installed.context(if existing {
+        "WinGet paketi kurulu görüyor ancak çalışan CLI doğrulanamadı. Program seç ile gerçek CLI dosyasını göster."
+    } else {
+        "Kurulum bitti ancak CLI çalıştırılamadı veya sürümü doğrulanamadı. Program seç ile dosyayı göster."
+    })
 }
 
-pub(super) fn verify(exe: &Path, expected: &str, home: &Path) -> Result<()> {
+pub(super) fn verify(
+    exe: &Path,
+    home: &Path,
+    provider: &str,
+    expected: Option<&str>,
+) -> Result<()> {
     let mut cmd = if exe.ends_with("gemini.js") {
         let mut cmd = Command::new(supported_node().context("Node.js 22+ gerekli.")?);
         cmd.arg(exe);
         cmd
+    } else if terminal::uses_windows_script(exe) {
+        npm_command(exe, "--version").context(START)?
     } else {
         Command::new(exe)
     };
     // Verification must not touch any of the user's CLI profiles.
-    cmd.env_clear().current_dir(home).arg("--version");
+    cmd.env_clear().current_dir(home);
+    if terminal::uses_windows_script(exe) {
+        cmd.env("WORKFLOW_NPM_PROGRAM", exe);
+    } else {
+        cmd.arg("--version");
+    }
+    let mut search = Vec::new();
+    if terminal::uses_windows_script(exe) {
+        if let Some(node) = terminal::node_exe() {
+            if let Some(dir) = node.parent() {
+                search.push(dir.to_path_buf());
+            }
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        search.push(PathBuf::from(root).join("System32"));
+    }
+    cmd.env("PATH", std::env::join_paths(search).context(START)?);
     for name in [
         "SystemRoot",
         "WINDIR",
@@ -251,25 +412,33 @@ pub(super) fn verify(exe: &Path, expected: &str, home: &Path) -> Result<()> {
     ] {
         cmd.env(name, home);
     }
-    let output = run(&mut cmd, 30)?;
+    let output = run(&mut cmd, if expected.is_some() { 30 } else { 12 })?;
     ensure!(
-        matches_version(&output, expected),
+        matches_version(&output, provider, expected),
         "İndirilen CLI sürümü doğrulanamadı."
     );
     Ok(())
 }
 
-fn matches_version(output: &str, expected: &str) -> bool {
-    // Copilot ends its version line with a period. Ignore update notices.
-    output
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| {
-            line.split_whitespace().any(|v| {
-                let v = v.strip_prefix('v').unwrap_or(v);
-                v.strip_suffix('.').unwrap_or(v) == expected
-            })
-        })
+fn matches_version(output: &str, provider: &str, expected: Option<&str>) -> bool {
+    // A different CLI, a bootstrap message or a version mentioned only in
+    // an update notice must not turn a failed install into a success.
+    let Some(line) = output.lines().map(str::trim).find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let value = match provider {
+        "copilot" => line
+            .strip_prefix("GitHub Copilot CLI ")
+            .map(|s| s.strip_suffix('.').unwrap_or(s)),
+        "claude" => line.strip_suffix(" (Claude Code)"),
+        "codex" => line.strip_prefix("codex-cli "),
+        "gemini" => Some(line),
+        _ => None,
+    };
+    value.is_some_and(|v| {
+        let v = v.strip_prefix('v').unwrap_or(v);
+        super::portable::version(v).is_ok() && expected.is_none_or(|wanted| v == wanted)
+    })
 }
 
 #[cfg(test)]
@@ -277,16 +446,49 @@ mod tests {
     use super::*;
     #[test]
     fn release_matches_exact_version_on_first_line() {
-        for sample in [
-            "GitHub Copilot CLI 1.2.3.\r\nUpdate available",
-            "codex-cli 1.2.3",
-            "1.2.3 (Claude Code)",
-            "v1.2.3",
+        for (id, sample) in [
+            ("copilot", "GitHub Copilot CLI 1.2.3.\r\nUpdate available"),
+            ("codex", "codex-cli 1.2.3"),
+            ("claude", "1.2.3 (Claude Code)"),
+            ("gemini", "v1.2.3"),
         ] {
-            assert!(matches_version(sample, "1.2.3"));
+            assert!(matches_version(sample, id, Some("1.2.3")));
+            assert!(matches_version(sample, id, None));
+            assert!(!matches_version(sample, id, Some("1.2.30")));
+            for other in ["codex", "claude", "copilot", "gemini"] {
+                if id != other {
+                    assert!(!matches_version(sample, other, None));
+                }
+            }
         }
         for sample in ["1.2.30", "1.2.3-beta", "v1.2.4\nUpdate to 1.2.3", "1.2.3.."] {
-            assert!(!matches_version(sample, "1.2.3"));
+            assert!(!matches_version(sample, "gemini", Some("1.2.3")));
+        }
+    }
+    #[test]
+    fn only_winget_existing_codes_allow_recovery() {
+        for code in [0x8A15002Bu32, 0x8A150061] {
+            assert!(existing_install(Some(code as i32)));
+        }
+        for code in [0u32, 1, 0x8A150011, 0x8A15003A, 0x8A150008] {
+            assert!(!existing_install(Some(code as i32)));
+        }
+        assert!(!existing_install(None));
+    }
+    #[test]
+    fn npm_never_accepts_winget_status_and_other_failures_stay_errors() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = |code| CommandResult {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: vec![],
+            stderr: vec![],
+        };
+        for code in [0x8A15002B, 0x8A150061] {
+            assert!(check_install(output(code), "npm").is_err());
+            assert!(check_install(output(code), "winget").unwrap());
+        }
+        for code in [0x8A15003A, 0x8A150008, 0x8A150011, 1] {
+            assert!(check_install(output(code), "winget").is_err());
         }
     }
     #[test]

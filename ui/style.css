@@ -816,6 +816,29 @@ body.no-left .sidebar {
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
+.setup-downloads {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+}
+.setup-download-link {
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.setup-download-link:hover { color: var(--text); background: transparent; }
+.setup-version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.setup-version input { width: 100px; padding: 5px 8px; }
 .setup-status {
   color: var(--accent);
 }
@@ -3215,6 +3238,15 @@ dialog::backdrop {
   width: 100%;
   min-width: 0;
 }
+.instructions-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.instructions-size { color: var(--muted); font-variant-numeric: tabular-nums; }
+.instructions-size.over-limit { color: var(--red); }
 .form-field > input,
 .form-field > select,
 .form-field > textarea {

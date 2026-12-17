@@ -16,7 +16,13 @@ fn main() -> io::Result<()> {
         }
     }
     if env::args().nth(1).as_deref() == Some("--version") {
-        println!("2.1.265 (Claude Code)");
+        let path=env::current_exe()?;
+        match path.file_stem().and_then(|s|s.to_str()) {
+            Some("codex-x86_64-pc-windows-msvc"|"codex")=>println!("codex-cli 1.2.3"),
+            Some("copilot")=>println!("GitHub Copilot CLI 1.2.3."),
+            Some("gemini")=>println!("1.2.3"),
+            _=>println!("2.1.265 (Claude Code)"),
+        }
         return Ok(());
     }
     let login = env::args().nth(1).as_deref() == Some("--login-fixture");
@@ -78,12 +84,21 @@ fn main() -> io::Result<()> {
                     let directory = PathBuf::from(paths.rsplit(',').next()?);
                     fs::read_to_string(directory.join("workflow.instructions.md")).ok()
                 }),
+            "gemini" => env::args()
+                .skip_while(|arg| arg != "--include-directories")
+                .nth(1)
+                .and_then(|dir| fs::read_to_string(PathBuf::from(dir).join("GEMINI.md")).ok()),
             _ => env::args().find_map(|arg| {
                 arg.strip_prefix("developer_instructions=")
                     .map(str::to_owned)
             }),
         };
         if let Some(instructions) = instructions {
+            if provider == "codex" && instructions.contains("Read the complete local instructions file at")
+                && instructions.contains("project.md")
+            {
+                println!("Codex received the external project file reference.");
+            }
             if instructions.contains("Workflow integration tools:") {
                 println!("Workflow MCP usage instructions are available.");
             }
@@ -605,7 +620,19 @@ fn quota_terminal(provider:&str)->io::Result<()> {
     fs::write(directory.join(format!("quota-cwd-{provider}.txt")),cwd.to_string_lossy().as_bytes())?;
     let ready=|text:&str|->io::Result<()> {
         if provider=="codex" {let row=if text.is_empty(){2}else{text.lines().count()+1};print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n› Ask Codex to do anything\x1b[{row};3H");}
-        else {let hinted=provider=="claude"&&directory.join("quota-hint-fixture").is_file();let footer=if hinted{"shift+tab to cycle"}else if provider=="claude"{"? for shortcuts"}else{"Interactive · Manual Approval"};let hint=if hinted{"\x1b[2mTry a small change\x1b[22m"}else{""};print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n────────────────────────────────────────\r\n❯ {hint}\r\n────────────────────────────────────────\r\n{footer}");}
+        else {
+            let (hint, footer) = if provider == "claude" && directory.join("quota-plain-hint-fixture").is_file() {
+                let hint = if text.is_empty() { "Try \"fix lint errors\"" } else { "Try \"explain the changes\"" };
+                (hint, "⚠ Transcript saving is off — CLAUDE_CODE_SKIP_PROMPT_HISTORY is set\r\n⏵⏵ auto mode on (shift+tab to cycle)")
+            } else if provider == "claude" && directory.join("quota-hint-fixture").is_file() {
+                ("\x1b[2mTry a small change\x1b[22m", "shift+tab to cycle")
+            } else if provider == "claude" {
+                ("", "? for shortcuts")
+            } else {
+                ("", "Interactive · Manual Approval")
+            };
+            print!("\x1b[?2004h\x1b[2J\x1b[H{text}\r\n────────────────────────────────────────\r\n❯ {hint}\r\n────────────────────────────────────────\r\n{footer}");
+        }
         io::stdout().flush()
     };
     fs::write(directory.join(format!("quota-process-{provider}.txt")),std::process::id().to_string())?;

@@ -747,6 +747,10 @@ pub fn executable(provider: &str, custom: Option<&str>) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     if matches!(provider, "copilot" | "gemini" | "codex" | "claude") {
+        if let Some(path) = crate::provider_setup::native_candidates(provider)
+            .into_iter().find(|p| executable_file(p) && !is_editor_bootstrap(p)) {
+            return Some(path);
+        }
         return crate::provider_setup::npm_prefix()
             .and_then(|prefix| executable_in(&prefix, provider));
     }
@@ -759,6 +763,7 @@ pub(crate) fn is_editor_bootstrap(path: &Path) -> bool {
     fn under_extension(path: &Path) -> bool {
         let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         normalized.contains("/github.copilot-chat/copilotcli/")
+            || normalized.contains("/bin/copilot-shim/")
             || normalized.ends_with("/copilotclishim.ps1")
     }
     if under_extension(path) || dunce::canonicalize(path).is_ok_and(|p| under_extension(&p)) {
@@ -1254,7 +1259,7 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
                 response.process(history.get(response_offset..end).context("Özel kota sorgusu çıktısı okunamadı.")?);
                 response_offset=end;
             }
-            if provider_prompt_ready(parser.screen(),provider) {
+            if probe_prompt_ready(parser.screen(), provider) {
                 if !sent {
                     let(rows,cols)=parser.screen().size();
                     response=vt100::Parser::new(rows,cols,0);
@@ -1293,6 +1298,21 @@ pub(crate) fn usage_probe(core:&Arc<Core>,provider:&str,profile:&crate::accounts
     terminal.stop();let _=child.wait();
     let master=terminal.master.lock().unwrap().take();drop(master);
     let _=output.join();result
+}
+
+fn probe_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
+    if provider_prompt_ready(screen, provider) {
+        return true;
+    }
+    // Some ConPTY versions drop SGR 2 from Claude's startup suggestion.
+    // Only the private quota PTY has no user input. Reuse the normal frame,
+    // footer and overlay checks, including when the hint returns after a query.
+    provider == "claude"
+        && terminal_composer_draft(screen, provider).is_some_and(|draft| {
+            draft.strip_prefix("Try \"").and_then(|s| s.strip_suffix('"'))
+                .is_some_and(|hint| !hint.trim().is_empty() && !hint.contains(['\n', '"']))
+        })
+        && terminal_prompt(screen, provider).is_none()
 }
 
 fn usage_probe_expired(provider: &str, start: Instant, command_started: Option<Instant>, now: Instant) -> bool {
@@ -1887,6 +1907,9 @@ fn submitted_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
     }
 }
 
+const CLAUDE_COMPOSER_TAGS: &[&str] =
+    &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"];
+
 fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
     if provider == "gemini" { return gemini_draft(screen); }
     if provider == "codex" {
@@ -1900,7 +1923,7 @@ fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<Str
     } else {
         provider_composer(screen).and_then(|(draft,footer)| {
             let tags: &[&str] = match provider {
-                "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"],
+                "claude" => CLAUDE_COMPOSER_TAGS,
                 "copilot" => &["manual approval", "assisted approval"],
                 _ => return None,
             };
@@ -1915,7 +1938,7 @@ fn native_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
         return codex_prompt_ready(screen);
     }
     let tags: &[&str] = match provider {
-        "claude" => &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"],
+        "claude" => CLAUDE_COMPOSER_TAGS,
         "copilot" => &["manual approval", "assisted approval"],
         _ => return false,
     };
@@ -4334,6 +4357,7 @@ mod tests {
         fs::write(&helper, "function Find-RealCopilot {}\nfunction Install-CopilotCLI {}").unwrap();
         assert!(is_editor_bootstrap(&helper));
         assert!(is_editor_bootstrap(&dir.join("GitHub.Copilot-Chat/CopilotCLI/copilot.cmd")));
+        assert!(is_editor_bootstrap(&dir.join("Microsoft VS Code/bin/copilot-shim/copilot.exe")));
         assert!(executable_in(&dir,"copilot").is_none());
         fs::write(&helper, "node $basedir/node_modules/@github/copilot/index.js").unwrap();
         assert_eq!(executable_in(&dir,"copilot").unwrap(),helper);
@@ -5407,6 +5431,46 @@ mod tests {
             let mut p = vt100::Parser::new(12, 80, 0);
             p.process(format!("\x1b[?2004h─────────\r\n❯ {draft}\r\n─────────\r\nInteractive · Manual   \u{a0}Approval {extra}").as_bytes());
             assert_eq!(native_prompt_ready(p.screen(), "copilot"), ready);
+        }
+    }
+
+    #[test]
+    fn only_claude_quota_accepts_a_plain_quoted_suggestion() {
+        let show = |body: &str, footer: &str| {
+            let mut parser = vt100::Parser::new(36, 120, 0);
+            let rule = "─".repeat(40);
+            parser.process(format!("\x1b[?2004h{rule}\x1b[m\r\n❯ {body}\x1b[K\r\n{rule}\r\n{footer}").as_bytes());
+            parser
+        };
+        let footer = "⚠ Transcript saving is off — CLAUDE_CODE_SKIP_PROMPT_HISTORY is set\r\n⏵⏵ auto mode on (shift+tab to cycle)";
+        let hint = r#"Try "fix lint errors""#;
+        for body in [hint, r#"Try "explain this function""#] {
+            let p = show(body, footer);
+            assert!(probe_prompt_ready(p.screen(), "claude"));
+            assert!(!provider_prompt_ready(p.screen(), "claude"));
+            assert!(!native_prompt_ready(p.screen(), "claude"));
+            assert_eq!(terminal_composer_draft(p.screen(), "claude").as_deref(), Some(body));
+        }
+        for body in [
+            "merhaba", "Try a small change", "Try \"unfinished", "Try \"\"",
+            "Try \"first\r\nsecond\"", "Try \"one\" and \"two\"", "Try \"one\" extra",
+        ] {
+            assert!(!probe_prompt_ready(show(body, footer).screen(), "claude"), "{body:?}");
+        }
+        for blocked in [
+            "Esc to cancel", "Enter to confirm", "Sign in to continue", "Esc to interrupt",
+            "Question 1/1\r\nChoose one?\r\n❯ 1. One\r\n  2. Two\r\nEnter to select",
+            "Approval required\r\n❯ 1. Yes\r\n  2. No",
+        ] {
+            let p = show(hint, &format!("{footer}\r\n{blocked}"));
+            assert!(!probe_prompt_ready(p.screen(), "claude"), "{blocked}");
+        }
+        assert!(!probe_prompt_ready(show(hint, "Loading").screen(), "claude"));
+        for provider in ["codex", "copilot", "gemini"] {
+            for body in [hint, "", "merhaba"] {
+                let p = show(body, "Interactive · Manual Approval · shift+tab to cycle");
+                assert_eq!(probe_prompt_ready(p.screen(), provider), provider_prompt_ready(p.screen(), provider), "{provider}");
+            }
         }
     }
 

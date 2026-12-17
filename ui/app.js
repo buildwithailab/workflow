@@ -1002,16 +1002,43 @@ async function editProjectInstructions(project) {
   editor.value = saved.text;
   editor.rows = 12;
   editor.spellcheck = false;
-  editor.maxLength = saved.maxBytes;
-  const note = el("p", "help", tr("Bu talimatlar Workflow’da saklanır ve Codex, Claude Code ve Copilot oturumlarına bir sonraki başlatmada uygulanır."));
+  const note = el("p", "help", tr("Workflow talimatları yerel olarak saklar ve oturum bir sonraki kez başlatıldığında Codex, Claude Code, Copilot veya Gemini’ye iletir. Uzun talimatlar her oturumda daha fazla bağlam kullanabilir."));
+  const rules = field(tr("Ortak talimatlar"), editor);
+  const caption = el("div", "instructions-caption");
+  const size = el("span", "instructions-size");
+  size.id = "instructions-size";
+  editor.setAttribute("aria-describedby", size.id);
+  caption.append(rules.querySelector("label"), size);
+  rules.prepend(caption);
   modal(tr("Proje talimatları") + " · " + project.name, [
-    note, field(tr("Ortak talimatlar"), editor),
+    note, rules,
   ], async () => {
     await api("app", "project_instructions_save", {
       projectId: project.id, revision: saved.revision, text: editor.value,
     });
     toast(tr("Proje talimatları kaydedildi."));
   });
+  // HTML maxlength counts UTF-16 units and silently clips pasted text.
+  // Measure the complete value as UTF-8, just like the file writer.
+  const encoder = new TextEncoder();
+  const save = $("#dialog-footer .primary");
+  const limit = saved.maxBytes / 1024;
+  const format = new Intl.NumberFormat(uiLocale, { maximumFractionDigits: 2 });
+  const byteLabel = count => count === 1 ? tr("1 bayt") : tr("{count} bayt", { count: format.format(count) });
+  const updateSize = () => {
+    const bytes = encoder.encode(editor.value).length;
+    const excess = bytes - saved.maxBytes;
+    size.title = byteLabel(bytes);
+    const used = bytes > 0 && bytes < 1024 ? size.title : format.format(Math.floor(bytes * 100 / 1024) / 100);
+    size.textContent = excess > 0
+      ? tr("{limit} KB sınırı {extra} aşıldı", { limit, extra: byteLabel(excess) })
+      : used + " / " + limit + " KB";
+    size.classList.toggle("over-limit", excess > 0);
+    editor.setAttribute("aria-invalid", String(excess > 0));
+    save.disabled = excess > 0 || pendingButtonActions.has(save);
+  };
+  editor.addEventListener("input", updateSize);
+  updateSize();
   editor.focus();
 }
 async function rename(id) {
@@ -1166,6 +1193,54 @@ const isConnected = (account) =>
   account.id === defaultAccount ? account.usage?.connection === "connected"
     : account.usage?.connection === "connected" || (account.verified && !account.usage?.connection);
 
+function setupExternalLink(label, url) {
+  const link = el("a", "setup-download-link", label + " ↗");
+  link.href = url;
+  link.title = url;
+  link.onclick = (event) => {
+    event.preventDefault();
+    api("app", "external", { url }).catch(error);
+  };
+  return link;
+}
+
+function portableDownloadLink(id, option, row) {
+  const label = tr("Tarayıcıda indir");
+  const link = option.downloadUrl
+    ? setupExternalLink(label, option.downloadUrl)
+    : button(label + " ↗", () => {}, "setup-download-link");
+  link.setAttribute("aria-label", names[id] + " · " + label);
+  if (id !== "claude") return link;
+
+  // This host needs a concrete version. The user's browser may have access
+  // even if the desktop process cannot fetch the short /latest response.
+  let manual;
+  link.onclick = busy(link, async () => {
+    const version = manual?.value.trim();
+    if (version && !manual.reportValidity()) return;
+    let url;
+    try {
+      url = await api("app", "claude_download_url", { version: version || null });
+    } catch (e) {
+      if (!link.isConnected || !$("#dialog").open) return;
+      if (manual) throw e;
+      const fallback = el("div", "setup-version");
+      const message = el("small", "", tr("Sürüm alınamadı. Güncel numarayı girip tekrar dene."));
+      message.setAttribute("role", "status");
+      manual = el("input");
+      manual.placeholder = "x.y.z";
+      manual.pattern = "[0-9]+[.][0-9]+[.][0-9]+";
+      manual.maxLength = 32;
+      manual.setAttribute("aria-label", tr("Claude Code sürümü"));
+      fallback.append(message, setupExternalLink(tr("Güncel sürümü gör"), option.source + "/latest"), manual);
+      row.append(fallback);
+      return;
+    }
+    if (link.isConnected && $("#dialog").open) await api("app", "external", { url });
+  });
+  return link;
+}
+
 async function openProviderSetup(step = 0, selectedProvider = null, back = null) {
   const steps = [tr("Algıla"), tr("Kur"), tr("Giriş yap")];
   const options = step === 1 ? await api("app", "provider_install_options") : null;
@@ -1233,7 +1308,9 @@ async function openProviderSetup(step = 0, selectedProvider = null, back = null)
           const info = el("div", "grow setup-package");
           info.append(el("strong", "", tr("Taşınabilir paket")),
             el("small", "", id === "gemini" ? "Windows x64 · Node.js 22+" : "Windows x64 · SHA-256"));
-          command.append(info, install);
+          const downloads = el("div", "setup-downloads");
+          downloads.append(install, portableDownloadLink(id, option, row));
+          command.append(info, downloads);
         } else command.append(el("code", "grow", option.command), install);
         row.append(command);
         if (!option.available) row.append(el("small", "", tr(portable ? "Node.js 22+ gerekli." :

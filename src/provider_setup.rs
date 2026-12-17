@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod portable;
 #[cfg(windows)]
+pub(crate) use portable::claude_download_url;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use std::process::Command;
 #[cfg(windows)]
-pub(crate) use windows::npm_prefix;
+pub(crate) use windows::{native_candidates, npm_prefix};
 
 #[cfg(windows)]
 const WINGET: &str = "winget install --exact --source winget --id ";
@@ -102,25 +104,26 @@ pub fn options() -> Value {
     {
         let node = windows::supported_node().is_some();
         let npm = node && terminal::executable("npm", None).is_some_and(|p| p.is_absolute());
-        let mut methods = json!({
-            "codex":[winget_option("OpenAI.Codex", winget)],
-            "claude":[winget_option("Anthropic.ClaudeCode", winget)],
-            "copilot":[winget_option("GitHub.Copilot", winget)],
-            "gemini":[]
-        });
+        let mut methods = json!({});
         for (id, package) in [
             ("codex", "@openai/codex"),
             ("claude", "@anthropic-ai/claude-code"),
             ("copilot", "@github/copilot"),
             ("gemini", "@google/gemini-cli"),
         ] {
-            let list = methods[id].as_array_mut().unwrap();
-            list.insert(0,json!({"id":"npm","command":format!("npm.cmd install -g {package}"),"available":npm}));
+            let mut list = vec![
+                json!({"id":"npm","command":format!("npm.cmd install -g {package}"),"available":npm}),
+            ];
+            if let Some(package) = windows::winget_id(id) {
+                list.push(winget_option(package, winget));
+            }
             if let Some(source) = portable::source(id) {
                 list.push(
-                    json!({"id":"portable", "source":source, "available":id!="gemini"||node}),
+                    json!({"id":"portable", "source":source, "available":id!="gemini"||node,
+                        "downloadUrl":portable::github_download_url(id)}),
                 );
             }
+            methods[id] = Value::Array(list);
         }
         methods
     }
@@ -202,19 +205,8 @@ pub fn install(core: &Core, args: &Value) -> Result<Value> {
             save_selection(core, provider, &package.program)?;
             package.keep();
         } else {
-            windows::install(provider, method)?;
-            // Use the package just installed even when another CLI occurs
-            // earlier on PATH. WinGet's aliases may require a new shell.
-            let installed = if method == "npm" {
-                npm_prefix().and_then(|prefix| terminal::executable_in(&prefix, provider))
-            } else {
-                terminal::executable(provider, None)
-            };
-            if let Some(path) = installed {
-                save_selection(core, provider, &path)?;
-            } else {
-                bail!("Kurulum bitti ancak CLI bulunamadı. Program seç ile dosyayı göster.");
-            }
+            let path = windows::install(provider, method)?;
+            save_selection(core, provider, &path)?;
         }
         Ok(json!(true))
     }
