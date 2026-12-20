@@ -2,6 +2,20 @@
 
 // Turkish source text is the default. Translate only messages authored by Workflow.
 const english = {
+  "Geri alma yedeği": "Rollback backup",
+  "Geri alma yedeği açık.": "Rollback backup is on.",
+  "Geri alma yedeği kapalı.": "Rollback backup is off.",
+  "Geri alma yedeği açılsın mı?": "Turn on rollback backups?",
+  "Yedeği aç": "Turn on backups",
+  "Geri alma yedeği seçimi geçersiz.": "Invalid rollback backup preference.",
+  "Başlangıç kaydı geçersiz.": "Invalid initial snapshot.",
+  "Yeni oturumlarda dosyaların başlangıç durumunu saklar. Mevcut oturumlar ve yedekleri değişmez.": "Saves the initial contents of files for new sessions. Existing sessions and their backups are unchanged.",
+  "Geri alma yedeği yeni oturumların açılışını yavaşlatır ve ek disk alanı kullanır. Büyük projelerde bekleme süresi uzayabilir.": "Rollback backups slow down new session creation and use additional disk space. Large projects may take longer to open.",
+  "Yeni oturumlarda dosyaları ve seçili satırları başlangıç durumuna geri alabilirsin.": "In new sessions, you can restore files and selected lines to their initial state.",
+  "Bu oturum oluşturulurken geri alma yedeği kapalıydı.": "Rollback backup was off when this session was created.",
+  "Yeni oturumlar için Ayarlar → Veri yönetimi bölümünden açabilirsin.": "You can turn it on for new sessions in Settings → Data management.",
+  "Liste oturum başından beri değişen dosyaları gösterir. Önizleme ana projenin güncel haliyle karşılaştırır.": "The list shows files changed since the session began. Previews compare them with the current project files.",
+  "Ana proje (güncel) → Oturum": "Current project → Session",
   "Geçmişin başı": "Start of history",
   "Workflow ayrı bir Gemini profili kullanır. Hesap için /auth, kullanım için /stats yaz.": "Workflow uses a separate Gemini profile. Type /auth to manage sign-in or /stats to check usage.",
   "Gemini CLI talimat klasörü yolunda virgül kullanılamıyor.": "The Gemini CLI instructions path cannot contain a comma.",
@@ -966,6 +980,7 @@ const english = {
   "Karşılaştırma kapsamı": "Comparison scope",
   "Bekleyen Git değişiklikleri": "Pending Git changes",
   "Oturum başlangıcından beri": "Since session start",
+  "Oturum değişiklikleri": "Session changes",
   "Git geçmişi": "Git history",
   "Geçmişte gösterilen dal": "Branch to show in history",
   "Karşılaştırmayı ters çevir": "Swap comparison",

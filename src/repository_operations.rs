@@ -46,11 +46,22 @@ fn canonical_location(path: &Path) -> Result<PathBuf> {
     Ok(canonical_location(parent)?.join(name))
 }
 
+// Git may discover a worktree via a parent .git file/directory, a bare
+// repository (HEAD), or an explicit environment. Never cache this between
+// admission and validation: a repository may appear while we are waiting.
+pub(crate) fn may_have_git(directory: &Path) -> bool {
+    ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"].iter().any(|key| std::env::var_os(key).is_some())
+        || directory.ancestors().any(|parent| [".git", "HEAD"].iter().any(|name| {
+            !matches!(fs::symlink_metadata(parent.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        }))
+}
+
 fn discover_repository(directory: &Path) -> Result<Option<PathBuf>> {
     let mut probe = directory;
     while !probe.is_dir() {
         probe = probe.parent().context("Çalışma klasörü bulunamadı.")?;
     }
+    if !may_have_git(probe) { return Ok(None); }
     let common = match crate::core::git(probe, &["rev-parse", "--git-common-dir"]) {
         Ok(common) => Some(common),
         Err(error) => {

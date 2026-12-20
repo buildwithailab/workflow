@@ -145,6 +145,24 @@ fn children(path: &Path, budget: &mut Budget) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn session_slots(folder: &Path, selected: Option<&BTreeSet<String>>, budget: &mut Budget) -> Result<Vec<PathBuf>> {
+    let Some(ids) = selected else { return children(folder, budget); };
+    let mut slots = Vec::new();
+    for id in ids {
+        if uuid::Uuid::parse_str(id)?.to_string() != *id { bail!("Kayıt kimliği geçersiz."); }
+        budget.visit()?;
+        let slot = folder.join(id);
+        // Do not follow a replaced slot, including a dangling junction.
+        match fs::symlink_metadata(&slot) {
+            Ok(_) => slots.push(slot),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if slots.len() > MAX_DIRECTORY_ENTRIES { bail!("Tek klasördeki dosya sayısı inceleme sınırını aşıyor."); }
+    }
+    Ok(slots)
+}
+
 fn metadata_only(slot: &Path, budget: &mut Budget) -> Result<bool> {
     for path in children(slot, budget)? {
         let meta = fs::symlink_metadata(&path)?;
@@ -152,7 +170,7 @@ fn metadata_only(slot: &Path, budget: &mut Budget) -> Result<bool> {
             || is_link(&meta)
             || !matches!(
                 path.file_name().and_then(|s| s.to_str()),
-                Some("baseline.json" | "baseline-modes.json")
+                Some("baseline.json" | "baseline-modes.json" | "comparison.json")
             )
         {
             return Ok(false);
@@ -486,9 +504,8 @@ fn inventory_selected(
             plan.blocked.push(json!({"path":external_path(&folder),"reason":"Çalışma alanları sağlayıcı hesap klasöründe. Dosyalar korunuyor."}));
             continue;
         }
-        for slot in children(&folder, &mut budget)? {
+        for slot in session_slots(&folder, selected, &mut budget)? {
             let label = slot.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if selected.is_some_and(|ids| !ids.contains(label)) { continue; }
             if selected.is_some() {plan.roots.insert(slot.clone());}
             let inspected = (|| -> Result<()> {
                 let identifier = uuid::Uuid::parse_str(label)
@@ -505,7 +522,8 @@ fn inventory_selected(
                 }
                 outside_accounts(&slot, &plan.account_locations)?;
                 let Some(session) = sessions.get(label) else {
-                    if metadata_only(&slot, &mut budget)? && slot.join("baseline.json").is_file() {
+                    if metadata_only(&slot, &mut budget)?
+                        && (slot.join("baseline.json").is_file() || slot.join("comparison.json").is_file()) {
                         plan.preserved_metadata_slots += 1;
                         return Ok(());
                     }
@@ -580,6 +598,7 @@ fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan>
             .as_array()
             .context("Oturum kayıtları geçersiz.")?
         {
+            if selected.is_some_and(|ids| !value["id"].as_str().is_some_and(|id| ids.contains(id))) { continue; }
             let session = Session {
                 id: string(value, "id")?.to_owned(),
                 name: string(value, "name")?.to_owned(),

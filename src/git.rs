@@ -240,6 +240,17 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let directory = core.root(args)?;
+    // In particular, do not launch a background Git process whose working
+    // directory can pin an ordinary copy while Windows tries to archive it.
+    if matches!(action, "current_branch" | "state" | "workspace_branches")
+        && !crate::repository_operations::may_have_git(&directory)
+    {
+        return Ok(match action {
+            "current_branch" => json!({"branch":null}),
+            "workspace_branches" => json!({"available":false,"branches":[]}),
+            _ => json!({"available":false}),
+        });
+    }
     if action == "workspace_branches" { return workspace_branch::catalog(&directory); }
     // Footer reads only HEAD, never status/diffs, remotes or provider processes.
     if action == "current_branch" {

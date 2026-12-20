@@ -4106,6 +4106,8 @@ async function newSession(provider = "codex") {
     workspaceNote.textContent = direct
       ? tr("Dosyalar doğrudan proje klasöründe değişir. Oturuma özel eklentiler için ayrı çalışma alanını seç.")
       : tr("Git deposunda ayrı bir worktree ve dal, Git yoksa ayrı bir klasör kopyası açılır.");
+    workspaceNote.textContent += " " + tr(db.preferences?.rollbackBackup === true
+      ? "Geri alma yedeği açık." : "Geri alma yedeği kapalı.");
     try {
       if (direct) {
         const state = await api("git", "current_branch", { projectId:projects.value });
@@ -4703,6 +4705,17 @@ function renderSummaryHeader(s) {
     ...(rows.length ? rows : [el("p", "help", tr("Bağlı oturum yok."))]),
   );
 }
+function sessionComparisonAvailable(s) {
+  return !!s && !(s.workspaceKind === "direct" && s.rollbackBackup === false);
+}
+function noBackupNote() {
+  return tr("Bu oturum oluşturulurken geri alma yedeği kapalıydı.") + " " +
+    tr("Yeni oturumlar için Ayarlar → Veri yönetimi bölümünden açabilirsin.");
+}
+function sessionDiff(sid, path) {
+  const action = session(sid)?.rollbackBackup === false ? "transfer_preview" : "diff";
+  return api("files", action, { sessionId: sid, path });
+}
 async function loadSummary(token) {
   const s = session(focusId);
   const hasSession = !!s && !s.login;
@@ -4727,6 +4740,13 @@ async function loadSummary(token) {
   $("#summary-all-trace").disabled = true;
   $("#summary-all-trace").onclick = () => openTrace(s.id).catch(error);
   const trace = loadSummaryTrace(s.id, token);
+  if (!sessionComparisonAvailable(s)) {
+    $("#summary-file-note").textContent = noBackupNote();
+    files.replaceChildren();
+    return trace;
+  }
+  if (s.rollbackBackup === false) $("#summary-file-note").textContent =
+    tr("Liste oturum başından beri değişen dosyaları gösterir. Önizleme ana projenin güncel haliyle karşılaştırır.");
   try {
     const rows = await api("files", "changes", { sessionId: s.id });
     if (token !== panelGeneration) return;
@@ -4762,7 +4782,7 @@ async function showSummaryDiff(sid, path, row, token) {
   const current = () =>
     token === panelGeneration && revision === summaryDiffRevision;
   try {
-    const result = await api("files", "diff", { sessionId: sid, path });
+    const result = await sessionDiff(sid, path);
     if (!current()) return;
     const body = el("div", "diff-view");
     renderDiff(body, result, null, true);
@@ -4969,18 +4989,24 @@ async function loadChangesPanel(token) {
   const state = await readPanelGitState(token, context);
   if (!state || !reviewCurrent(token)) return;
   gitState = state;
+  const s = session(sid);
+  const comparable = sessionComparisonAvailable(s);
+  if (comparable) {
+    $("#changes-mode-session").textContent = tr(s.rollbackBackup === false
+      ? "Oturum değişiklikleri" : "Oturum başlangıcından beri");
+  }
   changesMode = state.available
-    ? changesHistory ? "history" : sid ? changesPreference : "git"
-    : sid ? "session" : null;
+    ? changesHistory ? "history" : comparable ? changesPreference : "git"
+    : comparable ? "session" : null;
   for (const [mode, available] of [
-    ["session", !!sid], ["git", state.available], ["history", state.available],
+    ["session", comparable], ["git", state.available], ["history", state.available],
   ]) {
     const control = $("#changes-mode-" + mode);
     control.hidden = !available;
     control.setAttribute("aria-pressed", String(changesMode === mode));
   }
   empty.hidden = !!changesMode;
-  empty.textContent = tr("Oturum farkını görmek için bir oturum seç.");
+  empty.textContent = sid && !comparable ? noBackupNote() : tr("Oturum farkını görmek için bir oturum seç.");
   if (!changesMode) return;
   $("#change-files").hidden = false;
   $("#change-list").hidden = changesMode !== "session";
@@ -5038,7 +5064,7 @@ async function showReview(selection, row, comparison, load, token = panelGenerat
       if (!label.parentElement) row.querySelector(".change-path").append(label);
       label.replaceWith(diffStatsLabel(stats));
     }
-    const editable = selection.kind === "session";
+    const editable = selection.kind === "session" && session(focusId)?.rollbackBackup !== false;
     $("#change-restore").hidden = !editable;
     $("#restore-file").disabled = !editable;
     changeDiff = result;
@@ -5054,10 +5080,12 @@ async function showReview(selection, row, comparison, load, token = panelGenerat
 
 async function loadSessionReview(context, sid, token) {
   const direct = session(sid)?.workspaceKind === "direct";
+  const backup = session(sid)?.rollbackBackup !== false;
   const list = $("#change-list");
   list.replaceChildren(el("p", "help", tr("Dosyalar karşılaştırılıyor…")));
   $("#transfer-open").hidden = $("#transfer-undo").hidden = direct;
-  $("#restore-undo").disabled = !lastRestore || lastRestore.sessionId !== sid;
+  $("#restore-undo").hidden = !backup;
+  $("#restore-undo").disabled = !backup || !lastRestore || lastRestore.sessionId !== sid;
   const [rows, transfers] = await Promise.all([
     api("files", "changes", { ...context, reviewStats: true }),
     direct ? [] : api("files", "transfer_history", context),
@@ -5069,13 +5097,14 @@ async function loadSessionReview(context, sid, token) {
   $("#transfer-undo").disabled = !lastTransfer;
   $("#changes-session-actions").hidden = false;
   list.replaceChildren();
-  const comparison = tr(direct
+  if (!backup) list.append(el("p", "help", tr("Liste oturum başından beri değişen dosyaları gösterir. Önizleme ana projenin güncel haliyle karşılaştırır.")));
+  const comparison = tr(!backup ? "Ana proje (güncel) → Oturum" : direct
     ? "Oturum başlangıcı → Mevcut dosyalar · Ortak klasördeki tüm düzenlemeler"
     : "Oturum başlangıcı → Mevcut dosyalar");
   const entries = [];
   for (const item of rows) {
     const open = (row) => showReview({ kind: "session", path: item.path },
-      row, comparison, () => api("files", "diff", { ...context, path: item.path }), token);
+      row, comparison, () => sessionDiff(sid, item.path), token);
     const row = reviewFileRow(item, open);
     entries.push({ item, row, open });
     list.append(row);

@@ -19,6 +19,12 @@ Start with one session and add more as needed. This example uses five.
 
 [Session links](#share-context-across-sessions) · [Workflow MCP](#how-workflow-mcp-works) · [Browser testing](#from-local-preview-to-browser-evidence) · [Add-ons](#use-add-ons-in-selected-sessions) · [Quick start](#quick-start)
 
+## Rollback backups
+
+**Settings → Data management → Rollback backup** is off by default. Turning it on saves the initial contents of included files for new sessions, which takes extra time and disk space. The choice stays with each session. Existing backups remain usable when you turn it off.
+
+With backups off, sessions in the current folder skip the initial file scan. Git diffs and history remain available in repositories. Separate workspaces keep file hashes for change lists and transfer conflict detection. Their previews compare against the current project files. Restoring a file or selected lines to the start of a session requires a backup.
+
 ## Choose a session branch
 
 In **New session → Separate workspace → Git branch**, leave the selection on **Create an automatic branch** to keep the current behavior: Workflow creates its own branch and copies the current working state. Select an existing local branch to open that branch's own files instead; uncommitted changes in the source project stay there. A branch already open in another worktree cannot be selected.
@@ -153,14 +159,14 @@ For checks in Chrome, Workflow can open a tab in a dedicated Chrome profile.
 | Surface | What you can review or change |
 | --- | --- |
 | **Session Summary** | Files changed since the session started, line diffs, linked sessions, and browser verification |
-| **Files and Changes** | Edit supported text files, inspect diffs, revert selected lines, or transfer selected changes from an isolated workspace back to the project |
+| **Files and Changes** | Edit supported text files, inspect diffs, revert selected lines in sessions with rollback backups, or transfer selected changes from an isolated workspace back to the project |
 | **Git** | Stage and commit selected files, see the branch graph, compare two commits, and resolve merge conflicts |
 | **Providers** | Choose a CLI account per session and view the usage limits each provider reports |
 | **Add-ons** | Install supported skill packages from the Add-on Library and enable them per isolated session. The current catalog includes [OpenSpec](https://github.com/Fission-AI/OpenSpec) and [Ponytail](https://github.com/DietrichGebert/ponytail). |
 
 The Add-on Library previews the pinned version, installed skill files, and any setup command before installation. Workflow verifies the Windows x64 OpenSpec download before running its initializer, and verifies each skill from the pinned Ponytail revision. Existing installations can be upgraded from the library.
 
-Workflow MCP checks the target project's and session workspace's `.workflowignore` rules before sharing a file. It also blocks common sensitive filenames and detected credentials. Starting or reopening a session does not run a sensitive-content scan or ask for scan approval. Use **Session menu → Rescan workspace** to request a local report showing paths only. Scan findings are not an access sandbox. Rollback snapshots and the final full source verification are always retained. A provider's own shell and file tools follow that provider's access settings.
+Workflow MCP checks the target project's and session workspace's `.workflowignore` rules before sharing a file. It also blocks common sensitive filenames and detected credentials. Starting or reopening a session does not run a sensitive-content scan or ask for scan approval. Use **Session menu → Rescan workspace** to request a local report showing paths only. Scan findings are not an access sandbox. Sharing checks apply independently of the [rollback backup setting](#rollback-backups). A provider's own shell and file tools follow that provider's access settings.
 
 Choose **Current folder and branch** to work directly in the project. Choose **Separate workspace** to work in a Git worktree when the project has an initial commit, or a folder copy otherwise. Workflow also supports projects without Git.
 

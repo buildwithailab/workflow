@@ -86,6 +86,7 @@ async function measureNavigation(ui) {
 
 module.exports = async ({start,stop,api,until,page,temporary,data,gitProject,url}) => {
   await start();
+  await api("app","preferences",{rollbackBackup:true});
   const ui = page(), errors = [];
   ui.on("pageerror", e => errors.push(e.name));
   ui.on("crash", () => errors.push("crash"));

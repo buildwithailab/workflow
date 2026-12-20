@@ -178,17 +178,24 @@ impl<'a> GitWorktree<'a> {
 // Cleanup separately scans the whole slot, rejecting populated submodules and
 // nested Git repositories before asking Git to unregister this exact worktree.
 pub(crate) fn cleanup_preflight(data: &Path, project: &Path, root: &Path) -> Result<PathBuf> {
-    let tree = GitWorktree::new(project, root)?;
-    let common = |path: &Path| -> Result<PathBuf> {
-        Ok(dunce::canonicalize(
-            path.join(git(path, &["rev-parse", "--git-common-dir"])?),
-        )?)
-    };
-    let source_common = common(project)?;
+    let gitfile = fs::symlink_metadata(root.join(".git"))?;
+    if !gitfile.is_file() || is_link(&gitfile) {
+        bail!("Oturumun Git worktree bağlantısı doğrulanamadı.");
+    }
+    // One process for the three paths of the same checkout. Keep every
+    // preflight fresh, including the one immediately before Git removal.
+    let source_common = dunce::canonicalize(project.join(git(project, &["rev-parse", "--git-common-dir"])?))?;
+    let raw = crate::core::git_bytes(root, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"])?;
+    let lines: Vec<_> = std::str::from_utf8(&raw)?.lines().collect();
+    let [admin, common, top] = lines.as_slice() else { bail!("Git yönetim kaydı doğrulanamadı."); };
+    if lines.iter().any(|line| line.is_empty()) || !Path::new(admin).is_absolute() || !Path::new(top).is_absolute() {
+        bail!("Git yönetim kaydı doğrulanamadı.");
+    }
+    let tree = GitWorktree { project, admin: dunce::canonicalize(admin)? };
     if source_common.starts_with(dunce::canonicalize(data)?)
-        || common(root)? != source_common
+        || dunce::canonicalize(root.join(common))? != source_common
         || tree.admin.parent() != Some(source_common.join("worktrees").as_path())
-        || crate::git::worktree_root(root)? != dunce::canonicalize(root)?
+        || dunce::canonicalize(top)? != dunce::canonicalize(root)?
     {
         bail!("Git çalışma alanının ana depo kaydı veya kilit durumu temizlemeye izin vermiyor.");
     }

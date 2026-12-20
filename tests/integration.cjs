@@ -774,6 +774,7 @@ async function testCodexChat() {
   fs.writeFileSync(path.join(folder, "chat-terminal-fixture"), "");
   fs.writeFileSync(path.join(folder, "preferences.txt"), "enabled=true\n");
   await start("claude,copilot", profile);
+  await api("app","preferences",{rollbackBackup:true});
   const project = await api("app", "add_project", { directory: folder });
   const s = await api("app", "create_session", {
     projectId: project.id, provider: "codex", workspaceMode: "direct",
@@ -1763,6 +1764,7 @@ async function testArchiveStorage() {
     "commit", "-m", "Initial archive test");
 
   await start("", profile);
+  await api("app","preferences",{rollbackBackup:true});
   const skip = page.locator("#dialog").getByRole("button", { name: "Skip", exact: true });
   if (await skip.isVisible()) await skip.click();
   const plain = await api("app", "add_project", { directory: source });
@@ -2190,6 +2192,7 @@ async function testBaselineSnapshots() {
     cwd: folder, encoding: "utf8", windowsHide: true,
   }).trim();
   await start("", profile);
+  await api("app","preferences",{rollbackBackup:true});
   const skip = page.locator("#dialog").getByRole("button", { name: "Skip", exact: true });
   if (await skip.isVisible()) await skip.click();
   for (const repository of [false, true]) {
@@ -2272,6 +2275,7 @@ async function testBaselineSnapshots() {
   fs.mkdirSync(failedSource);
   fs.writeFileSync(path.join(failedSource, "sample.txt"), "synthetic source\n");
   await start("", failedProfile);
+  await api("app","preferences",{rollbackBackup:true});
   const project = await api("app", "add_project", { directory: failedSource });
   fs.writeFileSync(path.join(failedProfile, "objects"), "block backup storage");
   for (const provider of ["codex", "claude", "copilot"]) {
@@ -3396,6 +3400,10 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_ROLLBACK_ONLY === "1") {
+    await require("./rollback-backup.cjs")({start,stop,api,until,page:()=>page,temporary,gitProject});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_PROJECT_INSTRUCTIONS_ONLY === "1") {
     await testProjectInstructionSize();
     return;
@@ -3565,6 +3573,7 @@ async function test() {
     return;
   }
   if (process.platform === "win32") {
+    await require("./rollback-backup.cjs")({start,stop,api,until,page:()=>page,temporary,gitProject});
     await testProjectInstructionSize();
     await testBaselineSnapshots();
     await testTerminalLocations();
@@ -3584,6 +3593,7 @@ async function test() {
   const started = Date.now();
   await start();
   console.log("PASS native UI ready", Date.now() - started, "ms");
+  await api("app","preferences",{rollbackBackup:true});
   const language = page.locator("#language-select");
   const settings = page.locator("#app-settings");
   const changeLanguage = async (value) => {

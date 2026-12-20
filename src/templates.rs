@@ -295,6 +295,8 @@ fn apply(core: &Core, args: &Value) -> Result<Value> {
         }
     }
     drop(operation);
+    // All members of one template use the same choice even if settings change mid-launch.
+    let backup = crate::rollback_backup_enabled(core);
     let mut sessions = Vec::new();
     let result = (|| -> Result<()> {
         for (entry, provider) in template.sessions.iter().zip(providers) {
@@ -307,6 +309,7 @@ fn apply(core: &Core, args: &Value) -> Result<Value> {
                 &json!({
                     "name":entry.name, "provider":provider, "model":model, "workspaceMode":entry.workspace_mode, "folderId":folder_id,
                 }),
+                backup,
             )?;
             session["initialPrompt"] = json!(entry.initial_prompt);
             sessions.push(session);

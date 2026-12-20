@@ -3,6 +3,7 @@
 const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),cp=require("node:child_process"),{randomUUID}=require("node:crypto");
 module.exports=async function({start,stop,api,until,page,temporary}){
  const profile=path.join(temporary,"startup-profile");await start("",profile);let window=page();
+ await api("app","preferences",{rollbackBackup:true});
  const sessions=[];
  const installScanGuard=()=>window.evaluate(()=>{
   window.__startupScanCalls=[];const original=api;

@@ -25,6 +25,7 @@ module.exports=async function({start,stop,api,until,page,temporary}){
   fs.writeFileSync(path.join(folder,"sample.txt"),"uncommitted source\n");fs.writeFileSync(path.join(folder,"local-only.txt"),"source-only untracked\n");
   await start("",profile);
   try{
+    await api("app","preferences",{rollbackBackup:true});
     const window=page(),skip=window.locator("#dialog").getByRole("button",{name:"Skip",exact:true});if(await skip.isVisible())await skip.click();
     const project=await api("app","add_project",{directory:folder});
     const create=(provider,reference,head,extra={})=>api("app","create_session",{projectId:project.id,provider,workspaceMode:"isolated",tools:false,workspaceBranch:reference,workspaceBranchHead:head,...extra});

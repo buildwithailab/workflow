@@ -40,6 +40,39 @@ function resetClientLayout(eraseDrafts=false) {
   $("#providers-section").hidden=true;
 }
 
+function rollbackBackupSetting(back) {
+  const section=el("section","rollback-setting");
+  const enabled=db.preferences?.rollbackBackup===true;
+  const {label,input}=check(tr("Geri alma yedeği"),enabled);
+  input.id="rollback-backup";
+  input.setAttribute("aria-describedby","rollback-help");
+  const note=el("p","help",tr("Yeni oturumlarda dosyaların başlangıç durumunu saklar. Mevcut oturumlar ve yedekleri değişmez."));
+  note.id="rollback-help";
+  section.append(label,note);
+  async function save(value) {
+    const state=await api("app","preferences",{rollbackBackup:value});
+    db.preferences.rollbackBackup=state.preferences.rollbackBackup;
+  }
+  input.onchange=async()=>{
+    if(input.checked) {
+      input.checked=false;
+      const cancel=()=>openDataManagement(back);
+      const warning=el("p","",tr("Geri alma yedeği yeni oturumların açılışını yavaşlatır ve ek disk alanı kullanır. Büyük projelerde bekleme süresi uzayabilir."));
+      modal(tr("Geri alma yedeği açılsın mı?"),[warning,el("p","help",tr("Yeni oturumlarda dosyaları ve seçili satırları başlangıç durumuna geri alabilirsin."))],async()=>{
+        await save(true);
+        if(warning.isConnected && $("#dialog").open) await openDataManagement(back);
+      },tr("Yedeği aç"),cancel);
+      $("#dialog-footer button").onclick=cancel;
+      return;
+    }
+    input.disabled=true;
+    try { await save(false); }
+    catch(e) { input.checked=true; error(e); }
+    finally { input.disabled=false; }
+  };
+  return section;
+}
+
 async function openDataManagement(back = null) {
   const box=el("div","data-management");
   box.id="data-management";
@@ -90,7 +123,7 @@ async function openDataManagement(back = null) {
       restore.id="data-restore-records"; records.append(restore);
     }
     const reload=button(tr("Yenile"),refresh,"quiet");
-    box.replaceChildren(stats,help,actions,records,reload);
+    box.replaceChildren(rollbackBackupSetting(back),stats,help,actions,records,reload);
     if(status.pendingCleanup) records.prepend(el("p","dialog-error",tr("Önceki dosya temizliği yarım kaldı. Bazı kopyalar silinmiş olabilir. Sıfırlama ekranında dosya temizliğini seçip güncel önizlemeyi onaylayarak tamamlayabilirsin.")));
     if(status.limited) box.append(el("p","help",tr("Boyut hesabı dosya sınırında durdu; gösterilen değer en az bu kadardır.")));
   }

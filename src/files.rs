@@ -49,10 +49,22 @@ pub fn blob(core: &Core, key: &Value) -> Result<Option<Vec<u8>>> {
     };
     Ok(Some(bytes))
 }
-pub fn baseline(core: &Core, id: &str) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(
-        crate::workspace_archive::slot(&core.directory, &core.session(id)?)?.join("baseline.json"),
-    )?)?)
+const NO_BACKUP: &str = "Bu oturum oluşturulurken geri alma yedeği kapalıydı.";
+
+// Legacy sessions predate the switch and always used a full snapshot. Never
+// infer restore capability from the current preference or shared object cache.
+fn baseline(core: &Core, id: &str) -> Result<Value> {
+    let session = core.session(id)?;
+    let file = if session["rollbackBackup"] == false {
+        if session["workspaceKind"] == "direct" { bail!(NO_BACKUP); }
+        "comparison.json"
+    } else {
+        "baseline.json"
+    };
+    let path = crate::workspace_archive::slot(&core.directory, &session)?.join(file);
+    let index: Value = serde_json::from_slice(&fs::read(path)?)?;
+    if !index.is_object() { bail!("Başlangıç kaydı geçersiz."); }
+    Ok(index)
 }
 fn baseline_modes(core: &Core, sid: &str) -> Result<HashMap<String, u32>> {
     let file = crate::workspace_archive::slot(&core.directory, &core.session(sid)?)?
@@ -93,6 +105,7 @@ fn stamp(digest: Option<&str>, mode: Option<u32>) -> Result<Value> {
     Ok(json!(digest))
 }
 fn checkout(root: &Path) -> Option<String> {
+    if !crate::repository_operations::may_have_git(root) { return None; }
     git(root, &["symbolic-ref", "--quiet", "HEAD"])
         .or_else(|_| git(root, &["rev-parse", "--verify", "HEAD"]))
         .ok()
@@ -102,14 +115,91 @@ fn capture_snapshot(
     source: &Path,
     mut save: impl FnMut(&[u8]) -> Result<String>,
 ) -> Result<(HashMap<String, String>, HashMap<String, u32>)> {
+    capture_files(source, |_, bytes, _| save(bytes))
+}
+
+fn capture_files(
+    source: &Path,
+    mut save: impl FnMut(&str, &[u8], Option<u32>) -> Result<String>,
+) -> Result<(HashMap<String, String>, HashMap<String, u32>)> {
     let mut modes = HashMap::new();
     let files = scan_with(source, |relative, _| {
         let path = safe_path(source, relative)?;
-        if let Some(mode) = file_mode(&path)? { modes.insert(relative.to_owned(), mode); }
+        let mode = file_mode(&path)?;
+        if let Some(mode) = mode { modes.insert(relative.to_owned(), mode); }
         let bytes = fs::read(path)?;
-        save(&bytes)
+        save(relative, &bytes, mode)
     })?;
     Ok((files, modes))
+}
+
+// A checkout hook can install a hardlink to a file outside the worktree.
+// Leave matching Git files in place only when the copy is independent.
+fn independent_checkout(file: &fs::File, mode: Option<u32>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        }};
+        let _ = mode;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        (unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok() })
+            && info.nNumberOfLinks == 1
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|m| m.nlink() == 1 && Some(m.mode() & 0o7777) == mode)
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = (file, mode); false }
+}
+
+fn materialize_file(path: &Path, bytes: &[u8], mode: Option<u32>, checkout: bool) -> Result<()> {
+    if checkout {
+        use std::io::Read;
+        if let Ok(file) = fs::File::open(path) {
+            if independent_checkout(&file, mode) && file.metadata()?.len() == bytes.len() as u64 {
+                let mut current = Vec::with_capacity(bytes.len());
+                file.take(bytes.len() as u64 + 1).read_to_end(&mut current)?;
+                if current == bytes { return Ok(()); }
+            }
+        }
+    }
+    atomic_with_mode(path, bytes, mode)
+}
+
+// Only for a new, unpublished, non-Git copy. There is no previous file to
+// replace. Never truncate an existing file or write through an existing link.
+fn write_new_copy(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().context("Klasör yok")?)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
+}
+
+fn save_index(slot: &Path, files: &HashMap<String, String>, modes: &HashMap<String, u32>, backup: bool) -> Result<()> {
+    if !modes.is_empty() {
+        atomic(&slot.join("baseline-modes.json"), &serde_json::to_vec(modes)?)?;
+    }
+    let name = if backup { "baseline.json" } else { "comparison.json" };
+    atomic(&slot.join(name), &serde_json::to_vec(files)?)
 }
 
 fn verify_snapshot(
@@ -133,7 +223,7 @@ fn verify_snapshot(
 }
 
 pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
-    requested_branch: Option<&str>, expected_head: Option<&str>) -> Result<Value> {
+    requested_branch: Option<&str>, expected_head: Option<&str>, backup: bool) -> Result<Value> {
     let source = dunce::canonicalize(string(project, "directory")?)?;
     core.check_project_directory(&source)?;
     if let Some(reference) = requested_branch {
@@ -141,14 +231,20 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
         let repository = crate::git::worktree_root(&source).context("Dal seçimi için commit içeren bir Git deposu gerekli.")?;
         git(&repository, &["rev-parse", "--verify", "HEAD"]).context("Dal seçimi için önce ilk commit oluşturulmalı.")?;
         let selection = crate::git::workspace_branch::select(&repository, reference, expected_head)?;
-        return create_branch_workspace(core, project, sid, &source, &repository, &selection);
+        return create_branch_workspace(core, project, sid, &source, &repository, &selection, backup);
     }
     let baseline_ref = direct.then(|| checkout(&source)).flatten();
-    let (before, modes) = capture_snapshot(&source, |bytes| store(core, bytes))?;
-    let slot = core.directory.join("workspaces").join(sid);
-    fs::create_dir_all(&slot)?;
+    if direct && !backup {
+        let branch = baseline_ref.as_deref().and_then(|s| s.strip_prefix("refs/heads/"));
+        return Ok(json!({"directory":external_path(&source),"kind":"direct","branch":branch,"branchOwned":false}));
+    }
+    let snapshot = backup.then(|| capture_snapshot(&source, |bytes| store(core, bytes))).transpose()?;
+    let slot = safe_path(&core.directory, &format!("workspaces/{sid}"))?;
+    fs::create_dir_all(slot.parent().context("Çalışma alanı klasörü bulunamadı")?)?;
+    fs::create_dir(&slot)?;
     let worktree = slot.join("files");
-    let repository = (!direct && git(&source, &["rev-parse", "--verify", "HEAD"]).is_ok())
+    let repository = (!direct && crate::repository_operations::may_have_git(&source)
+        && git(&source, &["rev-parse", "--verify", "HEAD"]).is_ok())
         .then(|| crate::git::worktree_root(&source).ok())
         .flatten();
     let (root, kind, branch) = if direct {
@@ -182,12 +278,28 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
             fs::create_dir_all(&worktree)?;
             fs::create_dir_all(safe_path(&worktree, &subdir.to_string_lossy())?)?;
         }
-        if !direct {
-            for (rel, digest) in &before {
-                // Copy the captured bytes, not a later revision of the source.
-                let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
-                atomic_with_mode(&safe_path(&root, rel)?, &bytes, modes.get(rel).copied())?;
+        let (before, modes) = if let Some(snapshot) = snapshot {
+            if !direct {
+                for (rel, digest) in &snapshot.0 {
+                    let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
+                    materialize_file(&safe_path(&root, rel)?, &bytes, snapshot.1.get(rel).copied(), kind == "worktree")?;
+                }
             }
+            snapshot
+        } else {
+            // Copy dirty and untracked files from the source in one pass.
+            // Keep only hashes and modes for transfer conflict detection.
+            capture_files(&source, |rel, bytes, mode| {
+                let destination = safe_path(&root, rel)?;
+                if kind == "copy" {
+                    write_new_copy(&destination, bytes, mode)?;
+                } else {
+                    materialize_file(&destination, bytes, mode, true)?;
+                }
+                Ok(hash(bytes))
+            })?
+        };
+        if kind == "worktree" {
             for rel in scan_paths(&root)? {
                 if !before.contains_key(&rel) {
                     fs::remove_file(safe_path(&root, &rel)?)?;
@@ -195,10 +307,7 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
             }
         }
         verify_snapshot(&source, &before, direct, &baseline_ref, &modes)?;
-        if !modes.is_empty() {
-            atomic(&slot.join("baseline-modes.json"), &serde_json::to_vec(&modes)?)?;
-        }
-        atomic(&slot.join("baseline.json"), &serde_json::to_vec(&before)?)
+        save_index(&slot, &before, &modes, backup)
     })();
     if prepared.is_err() {
         if let Some(branch) = branch.as_deref().filter(|_| kind == "worktree") {
@@ -215,12 +324,15 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
             .and_then(|_| git(&source, &["branch", "-D", "--", branch]))
             .context("Tamamlanamayan oturumun Git çalışma alanı temizlenemedi")?;
         }
+        if safe_path(&core.directory, &format!("workspaces/{sid}"))? == slot {
+            fs::remove_dir_all(&slot)?;
+        }
     }
     prepared?;
-    Ok(json!({"directory":root,"kind":kind,"branch":branch,"baselineRef":baseline_ref,"branchOwned":kind=="worktree"}))
+    Ok(json!({"directory":external_path(&root),"kind":kind,"branch":branch,"baselineRef":baseline_ref,"branchOwned":kind=="worktree"}))
 }
 fn create_branch_workspace(core: &Core, project: &Value, sid: &str, source: &Path,
-    repository: &Path, selection: &crate::git::workspace_branch::Selection) -> Result<Value> {
+    repository: &Path, selection: &crate::git::workspace_branch::Selection, backup: bool) -> Result<Value> {
     let slot = core.directory.join("workspaces").join(sid);
     let worktree = slot.join("files");
     let subdir = source.strip_prefix(repository)?;
@@ -240,18 +352,19 @@ fn create_branch_workspace(core: &Core, project: &Value, sid: &str, source: &Pat
         let root = safe_path(&worktree, &subdir.to_string_lossy())?;
         if !root.is_dir() { bail!("Seçili dalda proje alt klasörü bulunamadı."); }
         // Capture the chosen checkout itself. Never overlay the original project's dirty files.
-        let (before, modes) = capture_snapshot(&root, |bytes| store(core, bytes))?;
-        for (relative, digest) in &before {
-            // Re-materialize from verified objects, retaining normal copy isolation
-            // and durability even if a checkout hook installed hardlinks or special modes.
-            let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
-            atomic_with_mode(&safe_path(&root, relative)?, &bytes, modes.get(relative).copied())?;
-        }
+        let (before, modes) = capture_files(&root, |relative, bytes, mode| {
+            let digest = if backup {
+                let digest = store(core, bytes)?;
+                blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
+                digest
+            } else { hash(bytes) };
+            materialize_file(&safe_path(&root, relative)?, bytes, mode, true)?;
+            Ok(digest)
+        })?;
         let reference = Some(format!("refs/heads/{}", selection.branch));
         verify_snapshot(&root, &before, true, &reference, &modes)?;
         selection.verify(repository, &worktree)?;
-        if !modes.is_empty() { atomic(&slot.join("baseline-modes.json"), &serde_json::to_vec(&modes)?)?; }
-        atomic(&slot.join("baseline.json"), &serde_json::to_vec(&before)?)?;
+        save_index(&slot, &before, &modes, backup)?;
         Ok(json!({"directory":external_path(&root),"kind":"worktree","branch":selection.branch,
             "branchOwned":false,"baselineRef":reference,"branchSource":selection.reference}))
     })();
@@ -264,6 +377,9 @@ fn create_branch_workspace(core: &Core, project: &Value, sid: &str, source: &Pat
 }
 
 pub(crate) fn discard_new_workspace(core: &Core, session: &Value) -> Result<()> {
+    if session["workspaceKind"] == "direct" && session["rollbackBackup"] == false {
+        return Ok(());
+    }
     let sid = string(session, "id")?;
     uuid::Uuid::parse_str(sid)?;
     let workspaces = core.directory.join("workspaces");
@@ -352,7 +468,7 @@ pub fn list_changes(core: &Core, args: &Value) -> Result<Value> {
             "before":old, "after":new, "beforeMode":before_mode, "afterMode":after_mode,
         }));
     }
-    if args["reviewStats"] == true {
+    if args["reviewStats"] == true && core.session(string(args, "sessionId")?)?["rollbackBackup"] != false {
         // Keep totals optional and bound the extra work on large changesets.
         let mut remaining_bytes = 2 * 1024 * 1024;
         for item in changes.iter_mut().take(100) {
@@ -400,6 +516,10 @@ pub fn list_changes(core: &Core, args: &Value) -> Result<Value> {
     Ok(json!(changes))
 }
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
+    if matches!(action, "diff" | "restore" | "undo_restore")
+        && core.session(string(args, "sessionId")?)?["rollbackBackup"] == false {
+        bail!(NO_BACKUP);
+    }
     if matches!(
         action,
         "transfer_list" | "transfer_preview" | "transfer" | "undo_transfer"
@@ -896,6 +1016,24 @@ mod tests {
             fs::create_dir(&root).unwrap();
             Self(dunce::canonicalize(root).unwrap())
         }
+    }
+    #[test]
+    fn checkout_reuses_independent_files_and_splits_hardlinks() {
+        let dir = SnapshotDirectory::new();
+        let source = dir.0.join("original");
+        let target = dir.0.join("checkout");
+        fs::write(&source, b"generated").unwrap();
+        fs::hard_link(&source, &target).unwrap();
+        let mode = file_mode(&source).unwrap();
+        assert!(write_new_copy(&target, b"unexpected", mode).is_err());
+        materialize_file(&target, b"generated", mode, true).unwrap();
+        let (identity, _held) = filesystem_identity(&target).unwrap();
+        materialize_file(&target, b"generated", mode, true).unwrap();
+        assert_eq!(filesystem_identity(&target).unwrap().0, identity);
+        fs::write(&target, b"changed").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"generated");
+        materialize_file(&target, b"restored", mode, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"restored");
     }
     impl Drop for SnapshotDirectory {
         fn drop(&mut self) {

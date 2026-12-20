@@ -183,6 +183,9 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         },
         "preferences" => {
             validate_usage_preferences(args)?;
+            if args.get("rollbackBackup").is_some_and(|value| !value.is_boolean()) {
+                bail!("Geri alma yedeği seçimi geçersiz.");
+            }
             let mut db = core.db.lock().unwrap();
             let previous=db["preferences"].clone();
             for (k, v) in args.as_object().context("Tercih geçersiz")? {
@@ -349,7 +352,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             let roots = [PathBuf::from(string(&project, "directory")?)];
             let repository = core.repository_operations.lock(&roots)?;
             repository.validate(&roots)?;
-            let session = prepare_session(core, &project, args)?;
+            let session = prepare_session(core, &project, args, rollback_backup_enabled(core))?;
             let publish = (|| -> Result<()> {
                 let _operation = core.operations.lock().unwrap();
                 repository.validate(&roots)?;
@@ -577,7 +580,11 @@ fn validate_session_inputs(core: &Core, project: &Value, args: &Value) -> Result
     Ok(account)
 }
 
-fn prepare_session(core: &Core, project: &Value, args: &Value) -> Result<Value> {
+fn rollback_backup_enabled(core: &Core) -> bool {
+    core.db.lock().unwrap()["preferences"]["rollbackBackup"] == true
+}
+
+fn prepare_session(core: &Core, project: &Value, args: &Value, backup: bool) -> Result<Value> {
     let account = {
         let _operation = core.operations.lock().unwrap();
         validate_session_inputs(core, project, args)?
@@ -607,12 +614,12 @@ fn prepare_session(core: &Core, project: &Value, args: &Value) -> Result<Value> 
         Some(Value::String(value)) if requested_branch.is_some() => Some(value.as_str()),
         _ => bail!("Dal seçimi geçersiz"),
     };
-    let w = files::create_workspace(core, project, &sid, direct, requested_branch, expected_head)?;
+    let w = files::create_workspace(core, project, &sid, direct, requested_branch, expected_head, backup)?;
     let mut session = json!({
         "id":sid, "provider":provider, "accountId":account.id, "projectId":project["id"], "folderId":args["folderId"],
         "name":args["name"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Yeni oturum"),
         "createdAt":now(), "directory":w["directory"], "workspaceKind":w["kind"], "branch":w["branch"],
-        "branchOwned":w["branchOwned"], "branchSource":w["branchSource"],
+        "branchOwned":w["branchOwned"], "branchSource":w["branchSource"], "rollbackBackup":backup,
         "state":"stopped", "tools":args["tools"]!=false, "browserAccess":true,
         "addons":args["addons"].as_array().cloned().unwrap_or_default(), "login":args["login"]==true,
         "model":args["model"].as_str().map(str::to_string).or_else(||models::configured(provider,&account)),

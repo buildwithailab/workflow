@@ -3497,6 +3497,10 @@ dialog::backdrop {
 .data-stats { display: grid; grid-template-columns: 1fr auto; gap: 10px 22px; margin: 0 0 20px; }
 .data-stats dt { color: var(--muted); }
 .data-stats dd { margin: 0; font-variant-numeric: tabular-nums; }
+.rollback-setting { border-bottom: 1px solid var(--line); padding: 4px 0 12px; margin-bottom: 14px; }
+.rollback-setting .check { font-weight: 600; }
+.rollback-setting input { accent-color: var(--accent); }
+.rollback-setting .help { margin: 6px 0 0; }
 .data-actions, .data-records { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
 .data-records { padding-top: 12px; border-top: 1px solid var(--line); }
 .data-records .help { flex-basis: 100%; }
