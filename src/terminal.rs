@@ -1910,6 +1910,21 @@ fn submitted_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
 const CLAUDE_COMPOSER_TAGS: &[&str] =
     &["for shortcuts", "/effort", "mode on", "accept edits on", "shift+tab to cycle"];
 
+// In a narrow Copilot terminal the approval mode disappears. Only accept the
+// compact two-column status on the Current tab, below the framed input. Never
+// infer the active permissions mode from this abbreviated footer.
+fn copilot_compact_footer(screen: &vt100::Screen, end: usize) -> bool {
+    let mut rows = screen.rows(0, screen.size().1);
+    let Some(header) = rows.next() else { return false; };
+    if !header.split_whitespace().take(2).eq(["[Current]", "Sessions"]) { return false; }
+    let mut tail = rows.skip(end).filter(|line| !line.trim().is_empty());
+    let Some(status) = tail.next() else { return false; };
+    let Some(model) = status.trim().strip_prefix("Interactive  ") else { return false; };
+    let model = model.trim();
+    tail.next().is_none() && !model.is_empty() && model.chars().all(|ch|
+        ch.is_ascii_alphanumeric() || "-_./:+[]…".contains(ch))
+}
+
 fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<String> {
     if provider == "gemini" { return gemini_draft(screen); }
     if provider == "codex" {
@@ -1921,14 +1936,14 @@ fn terminal_composer_draft(screen: &vt100::Screen, provider: &str) -> Option<Str
         while last+1 < rows.len() && screen.row_wrapped(last as u16) { last += 1; }
         rows[first..=last].join("").trim_start().strip_prefix(['›','❯','>']).map(str::to_owned)
     } else {
-        provider_composer(screen).and_then(|(draft,footer)| {
-            let tags: &[&str] = match provider {
-                "claude" => CLAUDE_COMPOSER_TAGS,
-                "copilot" => &["manual approval", "assisted approval"],
-                _ => return None,
-            };
-            tags.iter().any(|tag| footer.contains(tag)).then_some(draft)
-        })
+        let (draft, footer, end) = provider_composer_frame(screen)?;
+        let recognized = match provider {
+            "claude" => CLAUDE_COMPOSER_TAGS.iter().any(|tag| footer.contains(tag)),
+            "copilot" => footer.contains("manual approval") || footer.contains("assisted approval")
+                || copilot_compact_footer(screen, end),
+            _ => false,
+        };
+        recognized.then_some(draft)
     }
 }
 
@@ -1937,14 +1952,7 @@ fn native_prompt_ready(screen: &vt100::Screen, provider: &str) -> bool {
     if provider == "codex" {
         return codex_prompt_ready(screen);
     }
-    let tags: &[&str] = match provider {
-        "claude" => CLAUDE_COMPOSER_TAGS,
-        "copilot" => &["manual approval", "assisted approval"],
-        _ => return false,
-    };
-    provider_composer(screen).is_some_and(|(draft, footer)| {
-        draft.trim().is_empty() && tags.iter().any(|tag| footer.contains(tag))
-    })
+    terminal_composer_draft(screen, provider).is_some_and(|draft| draft.trim().is_empty())
 }
 
 fn screen_text(screen: &vt100::Screen, start: usize) -> String {
@@ -1959,6 +1967,7 @@ fn screen_text(screen: &vt100::Screen, start: usize) -> String {
 }
 
 fn question_overlay(text: &str) -> bool {
+    (text.contains("↑/↓ navigate") && text.contains("enter select")) ||
     ["enter to select", "enter to submit", "to submit answer", "to submit all", "to navigate questions",
         "tab/arrow keys to navigate", "tab/arrow keys to switch"]
         .iter().any(|hint| text.contains(hint))
@@ -2726,6 +2735,15 @@ struct CopilotCommand {
     disabled_keys: Vec<&'static str>,
 }
 
+fn copilot_review_complete(status: &str) -> bool {
+    // Only the final status *outside* the command box indicates completion.
+    // Missing, mixed or half-painted hints must keep confirmation disabled.
+    let words = status.split_whitespace().collect::<Vec<_>>();
+    matches!(words.as_slice(),
+        ["↑", count, "line" | "lines", "above", "·", "pgup", "to", "scroll", "up"]
+        if count.parse::<usize>().is_ok_and(|n| n > 0))
+}
+
 fn copilot_command_permission(rows: &[String], start: usize, end: usize) -> Option<TerminalPrompt> {
     let visible = rows.get(start..end)?;
     let edge = |line: &str, left: char, right: char| {
@@ -2740,11 +2758,17 @@ fn copilot_command_permission(rows: &[String], start: usize, end: usize) -> Opti
     let frame = visible[frame_start..visible.len()-1].iter()
         .map(|line| line.trim().strip_prefix('│')?.strip_suffix('│').map(str::trim))
         .collect::<Option<Vec<_>>>()?;
-    let heading = frame.iter().rposition(|line| line.eq_ignore_ascii_case("Do you want to run this command?"))?;
-    let footer = frame[heading+1..].iter().position(|line| question_footer(line))? + heading + 1;
+    let heading = frame.iter().rposition(|line| line.eq_ignore_ascii_case("Do you want to run this command?")
+        || line.eq_ignore_ascii_case("Do you want to allow this?"))?;
+    if frame[heading].eq_ignore_ascii_case("Do you want to allow this?") && top.is_some()
+        && !frame[..heading].iter().any(|s| s.eq_ignore_ascii_case("Allow path access"))
+    { return None; }
+    let footer = frame[heading+1..].iter().position(|line| line.starts_with("↑/↓ "))? + heading + 1;
     let hints = frame[footer..].join(" ").to_ascii_lowercase();
-    if !hints.starts_with("↑/↓ to navigate") || !hints.contains("· enter to select")
-        || !hints.ends_with("esc to cancel") { return None; }
+    let keys = hints.split('·').map(str::trim).collect::<Vec<_>>();
+    if !matches!(keys.first(), Some(&"↑/↓ to navigate" | &"↑/↓ navigate"))
+        || !matches!(keys.as_slice(), [.., "enter to select", "esc to cancel"] | [.., "enter select", "esc cancel"])
+    { return None; }
     let items = &frame[heading+1..footer];
     if items.iter().filter(|line| menu_line(line).is_some_and(|(_,_,focus)| focus)).count() != 1 {
         return None;
@@ -2754,13 +2778,18 @@ fn copilot_command_permission(rows: &[String], start: usize, end: usize) -> Opti
     // Read review status only outside the command frame, including narrow wrapped hints.
     let last_code = content.iter().rposition(|s| s.starts_with('│') || edge(s, '╰', '╯'))?;
     let status = content[last_code+1..].join(" ").trim().to_ascii_lowercase();
-    let pageable = hints.contains("pgup/pgdn to scroll") || status.contains("pgdn/space");
-    let review_required = pageable && !(status.starts_with('↑') && status.ends_with("pgup to scroll up"));
+    let pageable = hints.contains("pgup/pgdn") || status.contains("pgdn/space") || status.contains("pgup");
+    let review_required = pageable && !copilot_review_complete(&status);
     let (number, label, _) = items.iter().filter_map(|line| menu_line(line)).find(|item| item.2)?;
     // Do not wait for a redraw from a navigation key that cannot move.
     let mut disabled_keys = Vec::new();
     if number == 1 { disabled_keys.push("up"); }
-    if label == "No" || label.starts_with("No ") || label.starts_with("No,") { disabled_keys.push("down"); }
+    // Path access can offer a fourth, persistent grant *after* No. Keep
+    // navigation available to every visible row, without assuming its scope.
+    let next_visible = items.iter().any(|line| menu_line(line).is_some_and(|(n,_,_)| n > number));
+    if !next_visible && (label == "No" || label.starts_with("No ") || label.starts_with("No,")
+        || label.starts_with("Yes, always allow access to this folder"))
+    { disabled_keys.push("down"); }
     if pageable && status.starts_with('↓') { disabled_keys.push("pageUp"); }
     if pageable && !review_required { disabled_keys.push("pageDown"); }
     if review_required { disabled_keys.push("confirm"); }
@@ -3237,7 +3266,8 @@ fn incomplete_command_review<'a>(lines: impl Iterator<Item=&'a str>) -> bool {
     for line in lines {
         let line = line.trim_matches(|c:char| c.is_whitespace() || c == '│');
         dialog |= line.eq_ignore_ascii_case("Do you want to run this command?")
-            || line.contains("enter to select") || menu_line(line).is_some();
+            || line.eq_ignore_ascii_case("Do you want to allow this?")
+            || line.contains("enter to select") || line.contains("enter select") || menu_line(line).is_some();
         paged |= line.contains("pgup/pgdn") || line.contains("pgdn/space") || line.contains("pgup to scroll up");
     }
     dialog && paged
@@ -4306,7 +4336,8 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 input.verification_draft=retained;
                 if matches!(data, b"\r" | b"\n" | b"\x1b" | b"\x03")
                     && terminal_prompt(screen.screen(), &terminal.provider).is_some_and(|p| {
-                        !matches!(data, b"\r" | b"\n") || !p.command.is_some_and(|c| c.review_required)
+                        !matches!(data, b"\r" | b"\n") || (!unverified_command(&p,&terminal.provider)
+                            && !p.command.is_some_and(|c| c.review_required))
                     })
                 {
                     terminal.prompt_answers.fetch_add(1, Ordering::Relaxed);
@@ -5050,6 +5081,53 @@ mod tests {
     }
 
     #[test]
+    fn copilot_path_review_recognizes_compact_keys_and_keeps_unread_pages_locked() {
+        let mut parser = vt100::Parser::new(24, 102, 0);
+        let draw = |status:&str| format!(
+            "\x1b[?2004h\x1b[2J\x1b[H[Current]  Sessions   Issues\r\n╭───────────╮\r\n\
+             │ Allow path access │\r\n│ ────── │\r\n│ Command summary (automatic) │\r\n\
+             │ ╭───────╮ │\r\n│ │ echo generated │ │\r\n│ │ ↑ 5 lines above · pgup to scroll up │ │\r\n\
+             │ {status} │\r\n│  │\r\n│ Do you want to allow this? │\r\n│ 1. Yes │\r\n\
+             │ ❯ 2. Yes, and remember these paths for this session │\r\n│ 3. No (Esc) │\r\n\
+             │ ↑/↓ navigate · pgup/pgdn scroll · ctrl+e explain · enter select · esc cancel │\r\n╰───────────╯");
+        for (status, required) in [
+            ("↓ 10 more lines below · pgdn/space to view before approving", true),
+            ("↑ 5 above · ↓ 5 more lines below · pgdn/space to view before approving", true),
+            ("↑ 10 lines above · pgup to scroll up", false),
+            ("↑ 10 lines above · pgup to scroll", true),
+            ("↑ unrecognized · pgup to scroll up", true),
+            ("", true),
+        ] {
+            parser.process(draw(status).as_bytes());
+            assert_eq!(terminal_activity(parser.screen(),"copilot"), (Some("approval"),false,required));
+            let prompt = terminal_prompt(parser.screen(),"copilot").unwrap();
+            let command = prompt.command.unwrap();
+            assert!(prompt.menu.is_none() && command.pageable);
+            assert_eq!(command.disabled_keys.contains(&"confirm"),required);
+            assert!(command.options.contains("❯ 2.") && command.body.contains("echo generated"));
+        }
+        let four = draw("↑ 10 lines above · pgup to scroll up")
+            .replace("❯ 2.", "2.").replace("│ 3. No (Esc) │",
+                "│ ❯ 3. No (Esc) │\r\n│ 4. Yes, always allow access to this folder in this directory │");
+        parser.process(four.as_bytes());
+        assert!(!terminal_prompt(parser.screen(),"copilot").unwrap().command.unwrap().disabled_keys.contains(&"down"));
+        parser.process(four.replace("❯ 3.", "3.").replace("│ 4.", "│ ❯ 4.").as_bytes());
+        assert!(terminal_prompt(parser.screen(),"copilot").unwrap().command.unwrap().disabled_keys.contains(&"down"));
+        for partial in [
+            draw("").replace("enter select", "enter explain"),
+            draw("").replace("❯ 2.", "2."),
+            draw("").replace("│ 1.", "│ ❯ 1."),
+            draw("").replace("╰───────────╯",""),
+        ] {
+            parser.process(partial.as_bytes());
+            let p = terminal_prompt(parser.screen(),"copilot").unwrap();
+            assert!(p.menu.is_none() && unverified_command(&p, "copilot"));
+        }
+        parser.process("\r\n────────────\r\n❯ \r\n────────────\r\nInteractive · Manual Approval".as_bytes());
+        assert!(provider_prompt_ready(parser.screen(),"copilot"));
+    }
+
+    #[test]
     fn copilot_clipped_review_cannot_offer_generic_confirmation() {
         let mut parser = vt100::Parser::new(12, 100, 0);
         let tail = "│ ↓ 1 more line below · pgdn/space to view before approving │\r\n│ Do you want to run this command? │\r\n│ ❯ 1. Yes │\r\n│ 2. No │\r\n│ ↑/↓ to navigate · pgup/pgdn to scroll · enter to select · esc to cancel │\r\n╰──────╯";
@@ -5422,6 +5500,32 @@ mod tests {
                 input.reconcile_ordinary_draft(parser.screen(),provider);
                 assert!(!input.terminal_slash && !input.ordinary_draft,"{provider}");
             }
+        }
+    }
+
+    #[test]
+    fn compact_copilot_editor_requires_current_tab_full_frame_and_no_overlay() {
+        let make = |header:&str, draft:&str, footer:&str| {
+            let mut p = vt100::Parser::new(16, 40, 0);
+            let line = "─".repeat(38);
+            p.process(format!("\x1b[?2004h{header}\r\n{line}\r\n❯ {draft}\r\n{line}\r\n{footer}").as_bytes());
+            p
+        };
+        let current = "[Current]  Sessions   Issues  →";
+        let footer = "Interactive               sample-model";
+        let idle = make(current,"",footer);
+        assert!(provider_prompt_ready(idle.screen(),"copilot"));
+        for other in ["claude","gemini","codex"] {
+            assert!(!provider_prompt_ready(idle.screen(),other));
+        }
+        let draft = make(current,"sample",footer);
+        assert_eq!(terminal_composer_draft(draft.screen(),"copilot").as_deref(),Some("sample"));
+        for screen in [draft, make("Current  [Sessions]  Issues", "", footer),
+            make(current, "", "Interactive"), make(current, "", "Interactive  esc interrupt"),
+            make(current, "", "Interactive  sample-model\r\nEnter to confirm"),
+            make(current, "", "Interactive · Manual Approval\r\n↑/↓ navigate · enter select · esc cancel"),
+        ] {
+            assert!(!provider_prompt_ready(screen.screen(),"copilot"));
         }
     }
 

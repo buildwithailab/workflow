@@ -1,0 +1,132 @@
+"use strict";
+// End-to-end cleanup in a disposable profile with generated CLI processes.
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+const {createHash,randomUUID}=require("node:crypto");
+
+module.exports=async function({start,stop,api,until,page,temporary}){
+  const profile=path.join(temporary,"backup-cleanup-profile"),source=path.join(temporary,"backup-source");
+  const object=value=>path.join(profile,"objects",createHash("sha256").update(value).digest("hex"));
+  const orphan=()=>{const contents=randomUUID(),file=object(contents);fs.writeFileSync(file,contents);return file;};
+  const state=()=>api("app","state");
+  const settings=patch=>api("app","preferences",patch);
+  const preview=()=>api("data_management","backup_preview");
+  const status=async()=>(await api("data_management","status")).backupCleanup;
+  const clean=revision=>api("data_management","backup_clean",{revision,confirmation:"CLEAN"});
+  const open=async()=>{
+    await start("",profile);
+    const skip=page().locator("#dialog").getByRole("button",{name:"Skip",exact:true});
+    if(await skip.isVisible())await skip.click();
+  };
+  const panel=async()=>{
+    await page().locator("#app-settings").click();
+    await page().locator("#dialog").getByRole("button",{name:"Data management",exact:true}).click();
+    await page().locator("#backup-cleanup-auto").waitFor();
+  };
+  const closePanel=()=>page().locator("#dialog-close").click();
+  const del=async s=>{
+    const scope={scope:"session",projectId:s.projectId,id:s.id};
+    const {revision}=await api("record_delete","preview",scope);
+    await api("record_delete","delete",{...scope,revision,confirmation:"DELETE"});
+  };
+  const providers=["codex","claude","copilot","gemini"];
+  const name="common.txt",shared=randomUUID(),main=path.join(source,name);
+  fs.mkdirSync(source);fs.writeFileSync(main,shared);
+  const saved=[];
+  await open();
+  try{
+    await panel();
+    const toggle=()=>page().locator("#backup-cleanup-auto");
+    const time=()=>page().locator("#backup-cleanup-time");
+    assert(await toggle().isChecked());assert.equal(await time().inputValue(),"21:00");
+    await toggle().click();
+    await until(async()=>(await state()).preferences.autoBackupCleanup===false,"disable daily cleanup");
+    await time().fill("07:45");
+    await page().locator("#backup-cleanup-save").click();
+    await until(async()=>(await state()).preferences.backupCleanupTime==="07:45","save daily time");
+    await closePanel();
+    await assert.rejects(settings({backupCleanupTime:"25:01"}));
+    await assert.rejects(settings({autoBackupCleanup:"false"}));
+    await settings({rollbackBackup:true});
+    const project=await api("app","add_project",{directory:source});
+    const create=(provider,workspaceMode="isolated")=>api("app","create_session",{projectId:project.id,provider,workspaceMode,tools:false});
+    const direct=await create("codex","direct");
+    for(const provider of providers){
+      const s=await create(provider),file=path.join(s.directory,name),ctx={sessionId:s.id,path:name};
+      const changed=randomUUID();fs.writeFileSync(file,changed);
+      const {stamp}=await api("files","diff",ctx);
+      const undo=await api("files","restore",{...ctx,stamp});
+      assert.equal(fs.readFileSync(file,"utf8"),shared);
+      assert(fs.existsSync(object(changed)));
+      const archived=await create(provider);
+      await api("app","session_patch",{id:archived.id,archived:true});
+      const deleted=await create(provider);
+      await del(deleted);
+      const run=await api("terminal","start",{id:s.id});
+      const ping="Generated backup test "+provider;
+      await api("terminal","write",{id:s.id,runId:run.runId,data:ping+"\r"});
+      await until(async()=>Buffer.from((await api("terminal","attach",{id:s.id})).data,"base64").toString().includes("Received: "+ping),"live "+provider);
+      const conversation=(await state()).sessions.find(row=>row.id===s.id).conversationId;
+      saved.push({s,file,ctx,changed,undo,archived,run,conversation});
+    }
+    await del(direct);
+    const expired=randomUUID();
+    fs.writeFileSync(main,expired);
+    const unused=await create("claude");
+    fs.writeFileSync(main,shared);
+    await del(unused);
+    assert(fs.existsSync(object(expired)),"session deletion does not synchronously collect objects");
+    const old=await preview();
+    assert.equal(old.count,1);assert.equal(old.bytes,Buffer.byteLength(expired));
+    assert(old.workspaces>0 && old.archive>0 && old.total>old.bytes);
+    const extra=orphan();
+    await assert.rejects(clean(old.revision),/değişti/);
+    await assert.rejects(api("data_management","backup_clean",{revision:(await preview()).revision}),/onayı/);
+    const bad=path.join(profile,"archive",saved[0].archived.id,"baseline.json");
+    const original=fs.readFileSync(bad);
+    fs.writeFileSync(bad,"{");
+    await assert.rejects(preview(),/doğrulanamadı/);
+    fs.writeFileSync(bad,original);
+    assert(fs.existsSync(extra));assert(fs.existsSync(object(expired)));
+    await panel();
+    await page().locator("#backup-cleanup-preview").click();
+    await page().locator("#backup-cleanup-now").click();
+    await until(async()=>!fs.existsSync(extra)&&!fs.existsSync(object(expired))&&(await status())?.count===2,"two unused objects removed via UI");
+    assert(fs.existsSync(object(shared)));assert.equal(fs.readFileSync(main,"utf8"),shared);
+    await closePanel();
+    for(const {s,file,ctx,changed,undo,archived,run,conversation} of saved){
+      const live=await api("terminal","attach",{id:s.id});
+      assert.equal(live.runId,run.runId);
+      assert.equal((await state()).sessions.find(row=>row.id===s.id).conversationId,conversation);
+      await api("terminal","stop",{id:s.id,runId:run.runId});
+      await until(async()=>!(await state()).active.some(row=>row.id===s.id),"stopped");
+      await api("files","undo_restore",{...ctx,token:undo.id});
+      assert.equal(fs.readFileSync(file,"utf8"),changed);
+      await api("app","session_patch",{id:archived.id,archived:false});
+      const archiveFile=path.join(archived.directory,name);
+      fs.writeFileSync(archiveFile,randomUUID());
+      const args={sessionId:archived.id,path:name};
+      const {stamp}=await api("files","diff",args);
+      await api("files","restore",{...args,stamp});
+      assert.equal(fs.readFileSync(archiveFile,"utf8"),shared);
+      console.log("PASS "+s.provider+" live process, conversation, undo, shared and archived backups after cleanup");
+    }
+    const scope={sessionId:saved[0].s.id};
+    const files=await api("files","transfer_list",scope);
+    const transfer=await api("files","transfer",{...scope,files});
+    await clean((await preview()).revision);
+    await api("files","undo_transfer",{...scope,token:transfer.id});
+    assert.equal(fs.readFileSync(main,"utf8"),shared);
+    await stop();await open();await panel();
+    assert(!(await toggle().isChecked()));assert.equal(await time().inputValue(),"07:45");await closePanel();
+    const daily=orphan();
+    await settings({backupCleanupTime:"00:00",autoBackupCleanup:true});
+    await until(async()=>!fs.existsSync(daily)&&(await status())?.lastAutoDay,"daily cleanup",65000);
+    const ran=await status();assert(!ran.failed);
+    const after=orphan();
+    await stop();await open();
+    await new Promise(resolve=>setTimeout(resolve,22500));
+    assert(fs.existsSync(after));assert.equal((await status()).checkedAt,ran.checkedAt);
+    assert.equal(fs.readFileSync(main,"utf8"),shared);
+    console.log("PASS cleanup preferences, stale preview, corrupt archive, transfer undo, daily run and same-day restart");
+  }finally{await stop();}
+};

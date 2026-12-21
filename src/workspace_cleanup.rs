@@ -571,6 +571,13 @@ pub(crate) fn plan_selected(core: &Core, ids: &BTreeSet<String>) -> Result<Plan>
     plan_scoped(core, Some(ids))
 }
 
+// Reuse account protection without traversing the contents of project copies.
+pub(crate) fn protect_backup_store(core: &Core, folder: &Path) -> Result<()> {
+    let plan = plan_selected(core, &BTreeSet::new())?;
+    if !plan.blocked.is_empty() { bail!("Yedek klasörünün konumu doğrulanamadı."); }
+    outside_accounts(folder, &plan.account_locations)
+}
+
 fn plan_scoped(core: &Core, selected: Option<&BTreeSet<String>>) -> Result<Plan> {
     let mut projects = BTreeMap::new();
     let mut sessions = BTreeMap::new();

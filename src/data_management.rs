@@ -118,6 +118,7 @@ fn snapshot(core: &Core) -> Result<Value> {
         "retainedTerminals":core.terms.lock().unwrap().len(),"revision":revision(&db)?,
         "workspaceBytes":crate::workspace_store::bytes(&core.directory),
         "lastReset":db["dataManagement"]["lastReset"],
+        "backupCleanup":db["dataManagement"]["backupCleanup"],
         "pendingCleanup":db["dataManagement"]["pendingCleanup"].is_object(),
         "hasRecords":!sessions.is_empty() || db["projects"].as_array().is_some_and(|p|!p.is_empty())
     });
@@ -165,6 +166,7 @@ pub(crate) fn clear_memory(core: &Core) {
 pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
     match action {
         "status" => snapshot(core),
+        "backup_preview" | "backup_clean" => crate::backup_cleanup::manual(core, action, args),
         "cleanup_preview" => Ok(crate::workspace_cleanup::plan(core)?.public()),
         "clear_memory" => {
             clear_memory(core);
@@ -191,6 +193,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
             Ok(json!(true))
         }
         "reset_records" => {
+            let _backups=core.backup_cleanup.writing();
             let delete_files=args["deleteWorkspaces"]==true;
             let plan=if delete_files {Some(crate::workspace_cleanup::plan(core)?)}else{None};
             let roots=plan.as_ref().map(|plan|plan.roots()).unwrap_or_default();
@@ -275,6 +278,7 @@ pub(crate) fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<V
             Ok(json!({"backedUp":true,"filesRemoved":delete_files}))
         }
         "restore_records" => {
+            let _backups=core.backup_cleanup.writing();
             let _operation = core.operations.lock().unwrap();
             ensure_idle(core)?;
             if args["confirmation"] != "RESTORE" { bail!("Geri yükleme onayı gerekli."); }

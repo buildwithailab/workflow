@@ -191,13 +191,19 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
         const enter = keyButton("Submit selected option");
         const next = keyButton("Next command page");
         const previous = keyButton("Previous command page");
-        for (const round of [6, 7]) {
+        for (const round of [6, 7, 8]) {
           const pageText = index => card.locator("pre").filter({hasText: "sample-" + round + "-" + index});
           await pageText(0).waitFor();
           const state = await api("chat", "interaction", {id});
           assert(state.terminalPrompt.command.reviewRequired && state.terminalControl);
           assert(await enter.isDisabled(), "cannot approve an unread command");
           assert(await previous.isDisabled(), "first page cannot navigate backwards");
+          if (round === 8) {
+            await card.locator(".chat-review-hint").waitFor();
+            await card.locator(".chat-command-options").filter({hasText:"❯ 2."}).waitFor();
+            assert(await send.isDisabled(), "a follow-up is not consent");
+            await window.locator("#chat-status").filter({hasText:"Respond to the permission request first"}).waitFor();
+          }
           const key = keyPress => api("chat", "prompt_key", {id,runId,...state.terminalControl,keyPress});
           await rejectPrompt(answer(first, 1), /Soru değişti/);
           await rejectPrompt(key("confirm"), /kalan satırlarını/);
@@ -210,7 +216,7 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
             await pageText(0).waitFor();
             await next.click();
             await pageText(1).waitFor();
-          } else {
+          } else if (round === 7) {
             await keyButton("Next option").click();
             const pending = await until(async () => {
               const current = (await api("chat", "interaction", {id})).terminalControl;
@@ -223,14 +229,23 @@ module.exports = async function testChatApprovals({ start, stop, api, until, sle
             await card.locator(".chat-command-options").filter({hasText:"❯ 2."}).waitFor();
             await keyButton("Next option").click();
             await card.locator(".chat-command-options").filter({hasText:"❯ 3."}).waitFor();
+          } else {
+            await keyButton("Previous option").click();
+            await card.locator(".chat-command-options").filter({hasText:"❯ 1."}).waitFor();
           }
           await enter.click();
         }
         await card.waitFor({state: "hidden"});
-        assert.deepEqual([5, 6, 7].map(decision), ["1","1","3"]);
-        assert.equal(wire().slice(offset), "\r\x1b[6~\x1b[5~\x1b[6~\r\x1b[6~\x1b[B\x1b[B\r");
+        await until(async () => !(await send.isDisabled()), "compact Copilot editor accepts the retained follow-up");
+        assert.deepEqual([5, 6, 7, 8].map(decision), ["1","1","3","1"]);
+        assert.equal(wire().slice(offset), "\r\x1b[6~\x1b[5~\x1b[6~\r\x1b[6~\x1b[B\x1b[B\r\x1b[6~\x1b[A\r");
         assert.equal((await api("chat", "interaction", {id})).conversationId, conversationId);
         assert.equal(await input.inputValue(), draft);
+        const followUp = wire().length;
+        await send.click();
+        await until(async () => (await input.inputValue()) === "", "follow-up submitted from Chat");
+        assert.equal(wire().slice(followUp), "\x1b[200~" + draft + "\x1b[201~\r");
+        assert.equal((await api("terminal","attach",{id})).runId,runId);
         console.log("PASS consecutive Copilot commands, review gates, pagination, denial and stale input");
       }
       await api("terminal", "stop", { id, runId });

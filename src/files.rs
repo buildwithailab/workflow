@@ -224,6 +224,7 @@ fn verify_snapshot(
 
 pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
     requested_branch: Option<&str>, expected_head: Option<&str>, backup: bool) -> Result<Value> {
+    let _backups = core.backup_cleanup.writing();
     let source = dunce::canonicalize(string(project, "directory")?)?;
     core.check_project_directory(&source)?;
     if let Some(reference) = requested_branch {
@@ -256,18 +257,12 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
     } else if let Some(repository) = repository {
         let subdir = source.strip_prefix(&repository)?;
         let branch = format!("workflow/session-{}", &sid[..8]);
-        git(
-            &repository,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                "--",
-                &worktree.to_string_lossy(),
-                "HEAD",
-            ],
-        )?;
+        if let Err(error) = crate::git::add_worktree(&repository, &worktree, &["-b", &branch], "HEAD") {
+            // Only remove the empty slot we just created. Preserve any files
+            // left by Git or a checkout hook for inspection.
+            let _ = fs::remove_dir(&slot);
+            return Err(error);
+        }
         (worktree.join(subdir), "worktree", Some(branch))
     } else {
         (worktree.clone(), "copy", None)
@@ -516,6 +511,8 @@ pub fn list_changes(core: &Core, args: &Value) -> Result<Value> {
     Ok(json!(changes))
 }
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
+    let _backups = matches!(action, "restore" | "undo_restore" | "transfer" | "undo_transfer")
+        .then(|| core.backup_cleanup.writing());
     if matches!(action, "diff" | "restore" | "undo_restore")
         && core.session(string(args, "sessionId")?)?["rollbackBackup"] == false {
         bail!(NO_BACKUP);

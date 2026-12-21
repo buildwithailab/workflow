@@ -78,12 +78,11 @@ fn verify_checkout_names(root: &Path) -> Result<()> {
 impl Selection {
     pub(crate) fn add(&self, repository: &Path, destination: &Path) -> Result<()> {
         if checked_ref(repository, &self.reference)? != self.head { bail!(STALE); }
-        let path = external_path(destination).to_string_lossy();
         if self.tracking {
-            git(repository, &["worktree", "add", "--track", "-b", &self.branch, "--", &path, &self.reference])?;
+            add_worktree(repository, destination, &["--track", "-b", &self.branch], &self.reference)?;
         } else {
             // No --force or -B: Git remains the final authority for occupied branches.
-            git(repository, &["worktree", "add", "--", &path, &self.branch])?;
+            add_worktree(repository, destination, &[], &self.branch)?;
         }
         Ok(())
     }

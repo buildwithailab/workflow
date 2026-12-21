@@ -1,7 +1,10 @@
 "use strict";
 const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),cp=require("node:child_process"),{createHash}=require("node:crypto");
 module.exports=async function({start,stop,api,until,page,temporary}){
-  const profile=path.join(temporary,"branch-profile"),folder=path.join(temporary,"branch-source");
+  // A short-looking Unicode profile can take Git for Windows past its 220-byte
+  // GIT_DIR limit even though every file fits under the Win32 path limit.
+  const base=path.join(temporary,"branch-profile"),folder=path.join(temporary,"branch-source");
+  const profile=process.platform==="win32" ? base+"ö".repeat(Math.max(0,Math.ceil((168-Buffer.byteLength(base))/2))) : base;
   fs.mkdirSync(folder);
   const git=(...args)=>cp.execFileSync("git",args,{cwd:folder,encoding:"utf8",windowsHide:true,stdio:["ignore","pipe","pipe"]}).trim();
   git("init","-b","main");git("config","user.name","Workflow Test");git("config","user.email","test@localhost");git("config","commit.gpgsign","false");git("config","core.autocrlf","false");
@@ -97,9 +100,17 @@ module.exports=async function({start,stop,api,until,page,temporary}){
     }else{
       const distinct=await create("codex","refs/heads/case-collision",collision);assert(fs.existsSync(path.join(distinct.directory,"Case.txt"))&&fs.existsSync(path.join(distinct.directory,"case.txt")));
     }
-    const automatic=await create("claude",null,null);
-    assert(automatic.branch.startsWith("workflow/session-"));assert.equal(automatic.branchOwned,true);
-    assert.equal(fs.readFileSync(path.join(automatic.directory,"sample.txt"),"utf8"),"uncommitted source\n");assert(fs.existsSync(path.join(automatic.directory,"local-only.txt")));
+    for(const provider of ["codex","claude","copilot","gemini"]){
+      await api("app","preferences",{rollbackBackup:provider==="claude"});
+      const automatic=await create(provider,null,null);
+      assert(automatic.branch.startsWith("workflow/session-"));assert.equal(automatic.branchOwned,true);
+      const target=path.join(profile,"workspaces",automatic.id,"files");
+      if(process.platform==="win32")assert(Buffer.byteLength(path.join(target,".git"))>220);
+      assert.equal(fs.realpathSync(automatic.directory),fs.realpathSync(target));
+      assert.equal(git("-C",target,"symbolic-ref","--short","HEAD"),automatic.branch);
+      assert.equal(fs.readFileSync(path.join(automatic.directory,"sample.txt"),"utf8"),"uncommitted source\n");assert(fs.existsSync(path.join(automatic.directory,"local-only.txt")));
+    }
+    await api("app","preferences",{rollbackBackup:true});
     assert.equal(git("symbolic-ref","--short","HEAD"),"main");assert.equal(git("rev-parse","HEAD"),mainHead);
     assert.equal(fs.readFileSync(path.join(folder,"sample.txt"),"utf8"),"uncommitted source\n");
     // Native UI selects a free branch, and retains that selection while changing provider.

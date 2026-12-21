@@ -45,6 +45,10 @@ fn typed_errors_and_frontend_data_do_not_store_dynamic_text() {
     let encoded = serde_json::to_string(&entry).unwrap();
     assert!(!encoded.contains(&generated));
     assert!(encoded.contains("access_denied"));
+    let mut worktree = Entry::new("api_error", "error", "app", "create_session");
+    worktree.facts(&std::io::Error::other(format!("{generated}\nfatal: '$GIT_DIR' too big")));
+    assert_eq!(worktree.reason_code, Some("git_dir_too_long"));
+    assert!(!serde_json::to_string(&worktree).unwrap().contains(&generated));
     let ui = ui_entry(
         &json!({"kind":generated,"message":generated,"stack":generated,"asset":format!("https://{}.invalid/app.js?{}",generated,generated),"line":8,"column":4}),
     );

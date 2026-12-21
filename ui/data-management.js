@@ -4,6 +4,7 @@ function formatStorageSize(bytes) {
   const value=Math.max(0,Number(bytes)||0);
   if(value<1024) return value+" B";
   if(value<1024*1024) return (value/1024).toFixed(1)+" KiB";
+  if(value>=1024**3) return (value/1024**3).toFixed(2)+" GiB";
   return (value/(1024*1024)).toFixed(1)+" MiB";
 }
 
@@ -73,6 +74,77 @@ function rollbackBackupSetting(back) {
   return section;
 }
 
+function backupCleanupSetting(last) {
+  const section=el("section","rollback-setting backup-cleanup");
+  const {label,input}=check(tr("Kullanılmayan yedekleri otomatik temizle"),db.preferences?.autoBackupCleanup!==false);
+  input.id="backup-cleanup-auto";
+  const schedule=el("div","backup-schedule");
+  const time=el("input");
+  time.type="time"; time.id="backup-cleanup-time"; time.required=true;
+  time.value=db.preferences?.backupCleanupTime??"21:00";
+  const caption=el("label","",tr("Her gün"));
+  caption.htmlFor=time.id;
+  const save=button(tr("Saati kaydet"),()=>{});
+  save.id="backup-cleanup-save";
+  const update=()=>{save.disabled=!time.validity.valid || time.value===(db.preferences?.backupCleanupTime??"21:00");};
+  time.oninput=update;
+  update();
+  const help=el("p","help",tr("Yerel saat kullanılır. Workflow kapalıysa kontrol aynı gün uygulamayı açtığında yapılır. Kullanılan yedekler, arşivler ve proje dosyaları korunur."));
+  const status=el("p","help");status.id="backup-cleanup-status";status.setAttribute("aria-live","polite");
+  function renderStatus(record) {
+    status.classList.toggle("dialog-error",record?.failed===true);
+    if(!record?.checkedAt){status.textContent=tr("Henüz kontrol yapılmadı.");return;}
+    const date=new Date(record.checkedAt).toLocaleString();
+    status.textContent=record.failed ? tr("Son kontrol tamamlanamadı ({date}).",{date}) :
+      tr("Son kontrol {date} · {size} boşaltıldı",{date,size:formatStorageSize(record.bytes)});
+  }
+  renderStatus(last);
+  const persist=async patch=>{
+    input.disabled=true;time.disabled=true;save.disabled=true;
+    try {
+      const state=await api("app","preferences",patch);
+      for(const key of Object.keys(patch))db.preferences[key]=state.preferences[key];
+      if(patch.backupCleanupTime)toast(tr("Temizlik saati kaydedildi."));
+    } catch(e) {
+      input.checked=db.preferences?.autoBackupCleanup!==false;
+      time.value=db.preferences?.backupCleanupTime??"21:00";
+      error(e);
+    } finally {input.disabled=false;time.disabled=false;update();}
+  };
+  input.onchange=()=>persist({autoBackupCleanup:input.checked});
+  save.onclick=()=>persist({backupCleanupTime:time.value});
+  schedule.append(caption,time,save);
+  const inspect=button(tr("Depolama kullanımını göster"),()=>{},"quiet");
+  inspect.id="backup-cleanup-preview";
+  const details=el("div");
+  const render=plan=>{
+    const list=el("dl","data-stats");
+    for(const [key,value] of [["Çalışma alanları",plan.workspaces],["Arşiv klasörleri",plan.archive],
+      ["Ortak yedekler",plan.total],["Temizlenebilir yedekler",plan.bytes]]) {
+      list.append(el("dt","",tr(key)),el("dd","",value==null?tr("Hesaplanamadı"):formatStorageSize(value)));
+    }
+    const clean=button(tr("Şimdi temizle"),()=>{});
+    clean.id="backup-cleanup-now";clean.disabled=!plan.count;
+    clean.onclick=busy(clean,async()=>{
+      inspect.disabled=true;
+      try {
+        const result=await api("data_management","backup_clean",{revision:plan.revision,confirmation:"CLEAN"});
+        renderStatus({...result,checkedAt:new Date()});
+        render({...plan,total:plan.total-result.bytes,count:0,bytes:0});
+      } catch(e) {details.replaceChildren();throw e;}
+      finally {inspect.disabled=false;}
+    });
+    details.replaceChildren(list,clean);
+  };
+  inspect.onclick=busy(inspect,async()=>{
+    details.replaceChildren();
+    const plan=await api("data_management","backup_preview");
+    if(section.isConnected)render(plan);
+  });
+  section.append(label,schedule,help,status,inspect,details);
+  return section;
+}
+
 async function openDataManagement(back = null) {
   const box=el("div","data-management");
   box.id="data-management";
@@ -123,7 +195,7 @@ async function openDataManagement(back = null) {
       restore.id="data-restore-records"; records.append(restore);
     }
     const reload=button(tr("Yenile"),refresh,"quiet");
-    box.replaceChildren(rollbackBackupSetting(back),stats,help,actions,records,reload);
+    box.replaceChildren(rollbackBackupSetting(back),backupCleanupSetting(status.backupCleanup),stats,help,actions,records,reload);
     if(status.pendingCleanup) records.prepend(el("p","dialog-error",tr("Önceki dosya temizliği yarım kaldı. Bazı kopyalar silinmiş olabilir. Sıfırlama ekranında dosya temizliğini seçip güncel önizlemeyi onaylayarak tamamlayabilirsin.")));
     if(status.limited) box.append(el("p","help",tr("Boyut hesabı dosya sınırında durdu; gösterilen değer en az bu kadardır.")));
   }

@@ -273,7 +273,9 @@ function paintChatComposer(selected, chat) {
     : chat.sendError || (chat.applyingModel ? "Model ayarı uygulanıyor…"
     : chat.sending ? "Gönderiliyor…"
     : chat.attaching ? "Dosya ekleniyor…"
-    : prompt ? ""
+    : prompt ? (!chat.draft.trim() && !chat.images.length ? ""
+      : prompt.kind === "approval" ? "Önce izin isteğini yanıtla. Mesajın taslakta kalacak."
+      : "Önce yukarıdaki soruyu yanıtla. Mesajın taslakta kalacak.")
     : chat.mismatch || needsLink ? "Bu konuşmayı Terminal görünümünde bağlayıp yeniden başlat."
     : !running ? "Mesaj göndermek için terminali başlat."
     : terminalInputPending ? "Terminal girdisi işleniyor…"

@@ -812,31 +812,45 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
     if provider == "copilot" && env::current_dir()?.join("approval-queue-fixture").is_file() {
         wait_for("open-queue")?;
         // Consecutive permissions replace each other without an idle prompt.
-        for round in 5..=7 {
+        for round in 5..=8 {
             let mut page = 0;
-            let mut choice = 1;
+            let mut choice = if round == 8 { 2 } else { 1 };
             loop {
                 print!("\x1b[?2004h\x1b[2J\x1b[H");
-                if round != 6 {
+                if round == 8 {
+                    print!("[Current]  Sessions   Issues\r\n╭────────────────────────────╮\r\n│ Allow path access │\r\n│ ────────── │\r\n│ Command summary (automatic) │\r\n│ ╭────────╮ │\r\n");
+                } else if round != 6 {
                     if round < 7 { print!("Permission request ({} remaining)\r\n", 7 - round); }
                     print!("╭────────────────────────────╮\r\n│ Sample {round} │\r\n│ ─────────── │\r\n");
                 }
                 if round == 5 {
                     print!("│ ╭────────╮ │\r\n│ │ echo sample-{round} │ │\r\n│ ╰────────╯ │\r\n");
                 } else {
-                    let status = if page == 0 {
+                    let status = if round == 8 && page == 0 {
+                        "↓ 10 more lines below · pgdn/space to view before approving"
+                    } else if round == 8 {
+                        "↑ 10 lines above · pgup to scroll up"
+                    } else if page == 0 {
                         "↓ 1 more line below · pgdn/space to view before approving"
                     } else { "↑ 1 line above · pgup to scroll up" };
                     print!("│ │ echo sample-{round}-{page} │ │\r\n│ {status} │\r\n");
                 }
-                print!("│ Do you want to run this command? │\r\n");
-                for (i, label) in ["Yes", "Yes, remember for this session", "No (Esc)"].iter().enumerate() {
+                let (question, remember) = if round == 8 {
+                    ("Do you want to allow this?", "Yes, and remember these paths for this session")
+                } else { ("Do you want to run this command?", "Yes, remember for this session") };
+                print!("│ {question} │\r\n");
+                for (i, label) in ["Yes", remember, "No (Esc)"].iter().enumerate() {
                     if round == 7 && choice != i + 1 { continue; }
                     let marker = if choice == i + 1 { '❯' } else { ' ' };
                     print!("│ {marker} {}. {label} │\r\n", i + 1);
                 }
                 let scroll = if round == 5 { "" } else { "pgup/pgdn to scroll · " };
-                print!("│ ↑/↓ to navigate · {scroll}enter to select · esc to cancel │\r\n╰────────────────────────────╯");
+                if round == 8 {
+                    print!("│ ↑/↓ navigate · pgup/pgdn scroll · ctrl+e explain · enter select · esc cancel │\r\n");
+                } else {
+                    print!("│ ↑/↓ to navigate · {scroll}enter to select · esc to cancel │\r\n");
+                }
+                print!("╰────────────────────────────╯");
                 io::stdout().flush()?;
                 match byte()? {
                     b'\r' if round == 5 || page == 1 => {
@@ -857,8 +871,18 @@ fn approval_permission_terminal(provider: &str, directory: &std::path::Path) -> 
                 }
             }
         }
-        print!("\x1b[2J\x1b[H─────────\r\n❯ \r\n─────────\r\nInteractive · Manual Approval");
-        io::stdout().flush()?;
+        let editor = |draft: &str| {
+            print!("\x1b[2J\x1b[H[Current]  Sessions   Issues  →\r\n──────────────────────────────────────\r\n❯ {draft}\r\n──────────────────────────────────────\r\nInteractive               sample-model");
+            io::stdout().flush()
+        };
+        editor("")?;
+        let mut paste = Vec::new();
+        while !paste.ends_with(b"\x1b[201~") && paste.len() < 512 { paste.push(byte()?); }
+        let message = paste.strip_prefix(b"\x1b[200~").and_then(|p| p.strip_suffix(b"\x1b[201~"))
+            .ok_or_else(|| io::Error::other("expected a single follow-up paste"))?;
+        editor(&String::from_utf8_lossy(message))?;
+        if byte()? != b'\r' { return Err(io::Error::other("follow-up not submitted")); }
+        editor("")?;
     }
     while receiver.recv().is_ok() {}
     Ok(())

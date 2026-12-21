@@ -3501,6 +3501,13 @@ dialog::backdrop {
 .rollback-setting .check { font-weight: 600; }
 .rollback-setting input { accent-color: var(--accent); }
 .rollback-setting .help { margin: 6px 0 0; }
+.backup-schedule { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.backup-schedule label { margin:0; color:var(--muted); }
+.backup-schedule input { width:auto; min-width:108px; font-variant-numeric:tabular-nums; }
+.backup-cleanup button { padding:6px 10px; }
+#backup-cleanup-preview { margin-top:8px; }
+.backup-cleanup .data-stats { margin:12px 0; gap:6px 16px; }
+.backup-cleanup .data-stats dd:last-child { color:var(--accent); font-weight:600; }
 .data-actions, .data-records { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
 .data-records { padding-top: 12px; border-top: 1px solid var(--line); }
 .data-records .help { flex-basis: 100%; }

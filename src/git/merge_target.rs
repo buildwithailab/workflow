@@ -238,17 +238,7 @@ fn candidate(plan: &Plan, base: &Path) -> Result<Candidate> {
     let slot = base.join(id());
     fs::create_dir(&slot)?;
     let files = slot.join("files");
-    if let Err(error) = git(
-        &plan.root,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--",
-            &files.to_string_lossy(),
-            &plan.target_head,
-        ],
-    ) {
+    if let Err(error) = add_worktree(&plan.root, &files, &["--detach"], &plan.target_head) {
         discard(&plan.root, &base, &slot, &files)?;
         return Err(error);
     }

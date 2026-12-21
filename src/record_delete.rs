@@ -167,6 +167,7 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
     if args["revision"]!=selection.revision()? {bail!("Silinecek kayıtlar değişti. Listeyi yeniden aç ve onayla.");}
     let progress=|stage: &str| core.emit("record-delete",json!({"revision":args["revision"],"stage":stage}));
     progress("Silinecek dosyalar kontrol ediliyor…");
+    let _backups=core.backup_cleanup.writing();
     let plan=workspace_cleanup::plan_selected(core,&ids)?;
     let mut roots=plan.roots();
     roots.push(std::path::PathBuf::from(string(&selection.project,"directory")?));

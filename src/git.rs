@@ -70,6 +70,33 @@ pub(crate) fn worktree_root(directory: &Path) -> Result<PathBuf> {
     )?)?)
 }
 
+pub(crate) fn add_worktree(repository: &Path, destination: &Path, options: &[&str], revision: &str) -> Result<()> {
+    let destination = external_path(destination);
+    let target = destination.to_str().context("Git çalışma alanı yolu geçersiz.")?;
+    let mut args = Vec::new();
+    let mut cwd = repository;
+    let mut path = target;
+    // Git for Windows passes <target>/.git to a child as GIT_DIR, which has a
+    // PATH_MAX - 40 byte limit independent of core.longpaths. Run in the new
+    // slot and explicitly select the original checkout before creating a branch.
+    // Retrying after a failed add could encounter a branch it already created.
+    let (git_dir, work_tree);
+    if cfg!(windows) && target.len() + "/.git".len() > 220 {
+        let source = external_path(repository);
+        let metadata = source.join(".git");
+        git_dir = format!("--git-dir={}", metadata.to_str().context("Git depo yolu geçersiz.")?);
+        work_tree = format!("--work-tree={}", source.to_str().context("Git depo yolu geçersiz.")?);
+        args.extend([git_dir.as_str(), work_tree.as_str()]);
+        cwd = destination.parent().context("Çalışma alanı klasörü bulunamadı")?;
+        path = destination.file_name().and_then(|s| s.to_str()).context("Git çalışma alanı yolu geçersiz.")?;
+    }
+    args.extend(["worktree", "add"]);
+    args.extend_from_slice(options);
+    args.extend(["--", path, revision]);
+    git(cwd, &args)?;
+    Ok(())
+}
+
 #[derive(PartialEq)]
 struct Checkout {
     reference: Option<String>,
@@ -489,6 +516,7 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         "merge_continue" => git(&root, &["-c", "core.editor=true", "merge", "--continue"])?,
         "merge_abort" => git(&root, &["merge", "--abort"])?,
         "conflict_resolve" => {
+            let _backups = core.backup_cleanup.writing();
             let name = string(args, "path")?;
             let p = safe_path(&root, name)?;
             let original = read_optional(&p)?;

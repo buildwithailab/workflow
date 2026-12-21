@@ -19,6 +19,7 @@ mod atlassian;
 mod database;
 mod custom_usage;
 mod data_management;
+mod backup_cleanup;
 mod diagnostics;
 mod files;
 mod git;
@@ -183,6 +184,9 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         },
         "preferences" => {
             validate_usage_preferences(args)?;
+            backup_cleanup::validate_preferences(args)?;
+            let _settings = (args.get("autoBackupCleanup").is_some() || args.get("backupCleanupTime").is_some())
+                .then(|| core.backup_cleanup.writing());
             if args.get("rollbackBackup").is_some_and(|value| !value.is_boolean()) {
                 bail!("Geri alma yedeği seçimi geçersiz.");
             }
@@ -430,6 +434,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                     bail!("Önce oturumu durdur")
                 }
                 core.sharing_reviews.lock().unwrap().invalidate(sid);
+                let _backups = core.backup_cleanup.writing();
                 return workspace_archive::set(core, sid, patch);
             }
             let updated = core.update_session(sid, patch)?;
@@ -946,6 +951,7 @@ fn main() {
         notification_popup::initialize(&core, webview_directory)?;
         #[cfg(any(windows, target_os = "macos"))]
         updates::start(&core);
+        backup_cleanup::start(&core)?;
         notifications::start(&core)?;
         #[cfg(all(target_os = "macos", feature = "desktop-tests"))]
         crate::platform::macos::test_bridge::start(&core)?;

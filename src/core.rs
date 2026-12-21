@@ -298,6 +298,7 @@ pub struct Core {
     pub(crate) model_catalog: crate::models::CatalogCache,
     pub(crate) rpc_helpers: crate::models::RpcHelpers,
     pub(crate) custom_usage: crate::custom_usage::Queries,
+    pub(crate) backup_cleanup: crate::backup_cleanup::State,
     pub(crate) atlassian: crate::atlassian::State,
     pub(crate) rest: crate::rest_fallback::State,
     pub(crate) database: crate::database::State,
@@ -355,6 +356,7 @@ impl Core {
             model_catalog: crate::models::CatalogCache::default(),
             rpc_helpers: crate::models::RpcHelpers::default(),
             custom_usage: crate::custom_usage::Queries::default(),
+            backup_cleanup: crate::backup_cleanup::State::default(),
             atlassian: crate::atlassian::State::default(),
             database:crate::database::State::default(),
             git_push:crate::git_push::State::default(),
@@ -501,6 +503,7 @@ impl Core {
         Ok(out)
     }
     pub fn shutdown(&self) {
+        self.backup_cleanup.shutdown();
         self.rpc_helpers.shutdown();
         self.rest.shutdown();
         self.git_push.shutdown();

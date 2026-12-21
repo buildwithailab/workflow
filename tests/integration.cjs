@@ -3400,6 +3400,10 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_BACKUP_CLEANUP_ONLY === "1") {
+    await require("./backup-cleanup.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_ROLLBACK_ONLY === "1") {
     await require("./rollback-backup.cjs")({start,stop,api,until,page:()=>page,temporary,gitProject});
     return;
@@ -3573,6 +3577,7 @@ async function test() {
     return;
   }
   if (process.platform === "win32") {
+    await require("./backup-cleanup.cjs")({start,stop,api,until,page:()=>page,temporary});
     await require("./rollback-backup.cjs")({start,stop,api,until,page:()=>page,temporary,gitProject});
     await testProjectInstructionSize();
     await testBaselineSnapshots();

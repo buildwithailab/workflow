@@ -65,6 +65,22 @@ test("old stop responses cannot clear a replacement run's question or send ticke
  f.context.db.active=[{id:f.selected.id,runId:replacement}];f.view.ticket=ticket;f.view.terminalPrompt=prompt;f.view.terminalRunId=replacement;
  f.requests[0].resolve(true);await pending;assert.equal(f.view.ticket,ticket);assert.equal(f.view.terminalPrompt,prompt);
 });
+test("pending questions and permissions explain why Send is disabled without consuming a draft",()=>{
+ for(const provider of ["codex","claude","copilot","gemini"]){
+  const f=lifecycle(provider),v=f.view,paint=()=>f.context.paintChatComposer(f.selected,v);
+  v.draft="Generated follow-up";
+  for(const [kind,reason] of [["approval","izin isteğini"],["question","soruyu"]]){
+   v.terminalPrompt={kind,text:"Generated prompt"};paint();
+   assert(f.element("#chat-send").disabled);
+   assert(f.element("#chat-status").textContent.includes(reason));
+  }
+  v.terminalPrompt=null;paint();
+  assert(!f.element("#chat-send").disabled);
+  assert.equal(f.element("#chat-status").textContent,"");
+  assert.equal(v.draft,"Generated follow-up");
+  assert.equal(f.requests.length,0);
+ }
+});
 test("unverified sends keep the draft and an inline error without retrying",async()=>{
  for(const provider of ["codex","claude","copilot"]){
   const f=lifecycle(provider);f.view.draft="Generated draft";

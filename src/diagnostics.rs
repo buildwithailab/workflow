@@ -94,6 +94,8 @@ impl Entry {
         let message = error.to_string();
         self.reason_code = if message.contains("taslağı doğrulanamadı") {
             Some("draft_not_verified")
+        } else if message.contains("'$GIT_DIR' too big") {
+            Some("git_dir_too_long")
         } else if message.contains("hazır değil") {
             Some("provider_not_ready")
         } else if message.contains("zaman aşım") {
