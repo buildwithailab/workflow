@@ -56,6 +56,8 @@ struct Tokens {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_tokens: Option<u64>,
     total_tokens: Option<u64>,
     source: Option<&'static str>,
 }
@@ -72,6 +74,7 @@ impl Tokens {
             input_tokens: input,
             output_tokens: output,
             cached_input_tokens: cached,
+            cache_write_tokens: None,
             total_tokens: total,
             source: [input, output, cached, total]
                 .iter()
@@ -85,6 +88,7 @@ impl Tokens {
 struct Reading {
     context: Window,
     tokens: Tokens,
+    last_cache: Option<CacheUsage>,
 }
 
 impl Reading {
@@ -94,6 +98,7 @@ impl Reading {
             "sessionId":session["id"], "provider":session["provider"], "accountId":session["accountId"],
             "runId":session["runId"], "conversationId":session["conversationId"],
             "context":self.context, "tokens":self.tokens, "available":available,
+            "lastCache":self.last_cache,
             "source":available.then_some("provider-log"), "observedAt":observed.filter(|_| available)
         })
     }
@@ -115,6 +120,7 @@ fn model_totals<'a>(
     source: &'static str,
 ) -> Tokens {
     let mut count_rows = 0;
+    let mut writes = Some(0);
     let (mut input, mut output, mut cached) = (Some(0), Some(0), Some(0));
     for row in rows {
         count_rows += 1;
@@ -127,7 +133,9 @@ fn model_totals<'a>(
         );
         let fresh = count(&row["inputTokens"]);
         let all_input = if claude {
-            plus(plus(fresh, read), count(&row["cacheCreationInputTokens"]))
+            let created = count(&row["cacheCreationInputTokens"]);
+            writes = plus(writes, created);
+            plus(plus(fresh, read), created)
         } else {
             fresh
         };
@@ -138,7 +146,9 @@ fn model_totals<'a>(
     if count_rows == 0 {
         return Tokens::default();
     }
-    Tokens::new(input, output, cached, plus(input, output), source)
+    let mut tokens = Tokens::new(input, output, cached, plus(input, output), source);
+    if claude { tokens.cache_write_tokens = writes; }
+    tokens
 }
 
 #[derive(Deserialize)]
@@ -174,6 +184,40 @@ struct ClaudeInput {
     input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_5m_input_tokens: Option<u64>,
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheUsage {
+    read: Option<u64>,
+    written: Option<u64>,
+    written_5m: Option<u64>,
+    written_1h: Option<u64>,
+}
+
+impl ClaudeInput {
+    fn cache_usage(&self) -> Option<CacheUsage> {
+        let valid = |value: Option<u64>| value.filter(|n| *n <= MAX_COUNT);
+        let read = valid(self.cache_read_input_tokens);
+        let written = valid(self.cache_creation_input_tokens);
+        let mut five = valid(self.cache_creation.as_ref().and_then(|c| c.ephemeral_5m_input_tokens));
+        let mut hour = valid(self.cache_creation.as_ref().and_then(|c| c.ephemeral_1h_input_tokens));
+        // The split is a subset of writes, never additional input tokens.
+        if written.is_some_and(|total| five.unwrap_or(0) + hour.unwrap_or(0) > total
+            || (five.is_some() && hour.is_some() && plus(five, hour) != written)) {
+            five = None;
+            hour = None;
+        }
+        [read, written, five, hour].iter().any(Option::is_some)
+            .then_some(CacheUsage { read, written, written_5m: five, written_1h: hour })
+    }
 }
 
 fn apply(reading: &mut Reading, provider: &str, thread: &str, line: &[u8]) {
@@ -205,10 +249,12 @@ fn apply(reading: &mut Reading, provider: &str, thread: &str, line: &[u8]) {
             return;
         }
         let Ok(row) = serde_json::from_slice::<ClaudeAssistant>(line) else {
+            reading.last_cache = None;
             reading.context = Window::default();
             return;
         };
         if row.message.role == "assistant" && row.message.model != Some("<synthetic>") {
+            reading.last_cache = row.message.usage.as_ref().and_then(ClaudeInput::cache_usage);
             let used = row.message.usage.and_then(|u| {
                 plus(
                     plus(u.input_tokens, u.cache_read_input_tokens),
@@ -242,7 +288,12 @@ fn apply(reading: &mut Reading, provider: &str, thread: &str, line: &[u8]) {
             ("claude", "cost-state") | ("copilot", "session.usage_checkpoint") => {
                 reading.tokens = Tokens::default()
             }
-            ("claude", "system") if header.subtype != Some("compact_boundary") => {}
+            ("claude", "system") => {
+                if header.subtype == Some("compact_boundary") {
+                    reading.last_cache = None;
+                    reading.context = Window::default();
+                }
+            }
             ("codex", "event_msg") | ("copilot", "session.shutdown") => {
                 *reading = Reading::default()
             }
@@ -284,6 +335,7 @@ fn apply(reading: &mut Reading, provider: &str, thread: &str, line: &[u8]) {
                     .map(|m| model_totals(m.values(), true, "cost-state"))
                     .unwrap_or_default();
             } else if kind == "system" && v["subtype"] == "compact_boundary" {
+                reading.last_cache = None;
                 reading.context = Window::default();
             }
         }
@@ -543,7 +595,27 @@ fn find_file(
     open_bound(root, candidate?, session, thread)
 }
 
+// Only summarize Workflow's recorded verification results. Never attach
+// report text or infer whether an arbitrary shell command ran tests.
+fn verification_summary(state: &Value) -> Option<Value> {
+    if state["phase"] != "reported" { return None; }
+    let results = state["results"].as_array()?;
+    if results.is_empty() { return None; }
+    let count = |status: &str| results.iter().filter(|r| r["status"] == status).count();
+    let (passed, failed, blocked) = (count("passed"), count("failed"), count("blocked"));
+    if passed + failed + blocked != results.len() { return None; }
+    Some(json!({"passed":passed, "failed":failed, "blocked":blocked}))
+}
+
 pub(crate) fn snapshot(core: &Arc<Core>, sid: &str) -> Result<Value> {
+    let mut result = read_usage(core, sid)?;
+    if let Some(counts) = verification_summary(&core.db.lock().unwrap()["verifications"][sid]) {
+        result["verification"] = counts;
+    }
+    Ok(result)
+}
+
+fn read_usage(core: &Arc<Core>, sid: &str) -> Result<Value> {
     let session = core.session(sid)?;
     let empty = || Reading::default().response(&session, None);
     let Some(thread) = session["conversationId"].as_str().filter(|v| !v.is_empty()) else {
@@ -684,6 +756,32 @@ mod tests {
     }
 
     #[test]
+    fn verification_counts_only_reported_results_and_omits_text() {
+        let mut v = json!({"phase":"reported","results":[{"status":"passed","evidence":"synthetic"},
+            {"status":"failed"},{"status":"blocked"},{"status":"passed"}]});
+        assert_eq!(verification_summary(&v), Some(json!({"passed":2,"failed":1,"blocked":1})));
+        v["phase"] = json!("stale");
+        assert!(verification_summary(&v).is_none());
+    }
+
+    #[test]
+    fn claude_cache_split_is_per_request_not_cumulative_and_expires_on_compaction() {
+        let mut r = Reading::default();
+        let thread = crate::core::id();
+        let mut event = json!({"type":"assistant","sessionId":thread,"message":{"role":"assistant",
+            "usage":{"input_tokens":5,"cache_read_input_tokens":8,"cache_creation_input_tokens":6,
+            "cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":5}}}});
+        feed(&mut r, "claude", &thread, event.clone());
+        assert_eq!(r.context.used_tokens, Some(19));
+        assert_eq!(json!(r.last_cache), json!({"read":8,"written":6,"written5m":1,"written1h":5}));
+        event["message"]["usage"]["cache_creation"]["ephemeral_1h_input_tokens"] = json!(7);
+        feed(&mut r, "claude", &thread, event);
+        assert_eq!(json!(r.last_cache), json!({"read":8,"written":6,"written5m":null,"written1h":null}));
+        feed(&mut r, "claude", &thread, json!({"type":"system","subtype":"compact_boundary","sessionId":thread}));
+        assert!(r.last_cache.is_none());
+    }
+
+    #[test]
     fn claude_reads_authoritative_cost_state_and_ignores_stream_placeholders() {
         let mut r = Reading::default();
         let thread = crate::core::id();
@@ -707,6 +805,7 @@ mod tests {
         assert_eq!(r.tokens.total_tokens, Some(120));
         assert_eq!(r.tokens.input_tokens, Some(80));
         assert_eq!(r.tokens.cached_input_tokens, Some(50));
+        assert_eq!(r.tokens.cache_write_tokens, Some(8));
         assert_eq!(r.context.used_tokens, Some(40));
         let mut foreign = cost.clone();
         foreign["sessionId"] = json!(crate::core::id());

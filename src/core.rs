@@ -125,6 +125,11 @@ pub(crate) fn atomic_with_mode(file: &Path, bytes: &[u8], mode: Option<u32>) -> 
     Ok(result?)
 }
 pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf> {
+    checked_relative(&root.canonicalize()?, rel)
+}
+
+// The caller owns the canonical root for the duration of this lookup.
+fn checked_relative(root: &Path, rel: &str) -> Result<PathBuf> {
     fn allowed(component: Component<'_>) -> bool {
         let Component::Normal(name) = component else {
             return false;
@@ -133,12 +138,11 @@ pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf> {
         !name.eq_ignore_ascii_case(".git")
             && (!cfg!(windows) || (!name.contains(':') && !name.ends_with(['.', ' '])))
     }
-    let root = root.canonicalize()?;
     let p = Path::new(rel);
     if p.is_absolute() || rel.contains('\0') || !p.components().all(allowed) {
         bail!("Geçersiz göreli dosya yolu")
     }
-    let mut at = root.clone();
+    let mut at = root.to_path_buf();
     for component in p.components() {
         at.push(component);
         match fs::symlink_metadata(&at) {
@@ -148,7 +152,7 @@ pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf> {
             Ok(_) => {
                 at = at.canonicalize()?;
                 if !at
-                    .strip_prefix(&root)
+                    .strip_prefix(root)
                     .is_ok_and(|p| p.components().all(allowed))
                 {
                     bail!("Dosya çalışma alanı dışında")
@@ -160,6 +164,66 @@ pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf> {
     }
     Ok(at)
 }
+// Snapshot walks visit siblings consecutively. On Windows keep just the last
+// parent chain open, without write/delete sharing, while processing its files.
+// A missing directory or a sharing conflict falls back to a full lookup.
+// Never cache a file, a negative lookup, or a path across snapshot operations.
+pub(crate) struct SnapshotPaths<'a> {
+    root: &'a Path,
+    #[cfg(windows)]
+    parent: Option<(String, PathBuf, Vec<fs::File>)>,
+}
+
+impl<'a> SnapshotPaths<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self { root, #[cfg(windows)] parent: None }
+    }
+
+    #[cfg(windows)]
+    fn pin_parent(&self, directory: &str) -> Result<(String, PathBuf, Vec<fs::File>)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let mut handles = Vec::new();
+        let mut at = self.root.canonicalize()?;
+        for part in std::iter::once("").chain(directory.split('/').filter(|part| !part.is_empty())) {
+            if handles.len() >= 64 { bail!("Klasör derinliği sınırı aşıldı."); }
+            if !part.is_empty() { at = checked_relative(&at, part)?; }
+            let handle = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(&at)?;
+            let meta = handle.metadata()?;
+            if !meta.is_dir() || is_link(&meta) { bail!("Çalışma alanı klasörü doğrulanamadı."); }
+            handles.push(handle);
+        }
+        Ok((directory.to_owned(), at, handles))
+    }
+
+    // Atomic replacement needs rename access to the parent. Drop the read
+    // handles and resolve the complete path again before modifying a checkout.
+    pub(crate) fn for_replace(&mut self, rel: &str) -> Result<PathBuf> {
+        #[cfg(windows)]
+        { self.parent = None; }
+        safe_path(self.root, rel)
+    }
+
+    pub(crate) fn resolve(&mut self, rel: &str) -> Result<PathBuf> {
+        #[cfg(windows)]
+        if !rel.starts_with('/') && !rel.contains('\\') {
+            let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            if self.parent.as_ref().is_none_or(|(old, ..)| old != dir) {
+                self.parent = None;
+                self.parent = self.pin_parent(dir).ok();
+            }
+            if let Some((_, parent, _)) = &self.parent {
+                return checked_relative(parent, name);
+            }
+        }
+        safe_path(self.root, rel)
+    }
+}
+
 pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -576,6 +640,31 @@ pub fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn sibling_lookup_pins_only_the_current_parent_and_validates_each_leaf() {
+        let base = std::env::temp_dir().join(id());
+        let dir = base.join("parent/child");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("one"), b"one").unwrap();
+        fs::write(dir.join("two"), b"two").unwrap();
+        let mut paths = SnapshotPaths::new(&base);
+        for name in ["parent/child/one", "parent/child/two", "parent/child/new"] {
+            assert_eq!(paths.resolve(name).unwrap(), safe_path(&base, name).unwrap());
+            assert!(paths.parent.is_some());
+        }
+        assert!(fs::rename(&dir, base.join("old")).is_err());
+        for bad in ["parent/child/.git", "parent/child/..", "parent/child/one:data",
+                    "parent/child/name.", "parent/../two", "../two", "/two"] {
+            assert!(paths.resolve(bad).is_err());
+        }
+        paths.resolve("parent/child/one").unwrap();
+        atomic(&paths.for_replace("parent/child/one").unwrap(), b"changed").unwrap();
+        fs::rename(&dir, base.join("old")).unwrap();
+        drop(paths);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn streamed_workspace_json_replaces_atomically_and_failed_serialization_keeps_original() {
         struct Fail;

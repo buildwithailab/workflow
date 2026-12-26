@@ -184,8 +184,19 @@ pub(crate) fn cleanup_preflight(data: &Path, project: &Path, root: &Path) -> Res
     }
     // One process for the three paths of the same checkout. Keep every
     // preflight fresh, including the one immediately before Git removal.
-    let source_common = dunce::canonicalize(project.join(git(project, &["rev-parse", "--git-common-dir"])?))?;
-    let raw = crate::core::git_bytes(root, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"])?;
+    // These read-only lookups are independent. Overlap Git startup on VDI,
+    // without reusing a result across the preview and deletion barriers.
+    let (source_common, raw, registrations) = std::thread::scope(|scope| -> Result<_> {
+        let common = std::thread::Builder::new().spawn_scoped(scope, || {
+            dunce::canonicalize(project.join(git(project, &["rev-parse", "--git-common-dir"])?))
+                .map_err(anyhow::Error::from)
+        })?;
+        let count = std::thread::Builder::new().spawn_scoped(scope, || cleanup_registration_count(project, root))?;
+        let raw = crate::core::git_bytes(root, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"]);
+        let common = common.join().map_err(|_| anyhow::anyhow!("Git ana depo kontrolü tamamlanamadı."))?;
+        let count = count.join().map_err(|_| anyhow::anyhow!("Git çalışma alanı kontrolü tamamlanamadı."))?;
+        Ok((common?, raw?, count?))
+    })?;
     let lines: Vec<_> = std::str::from_utf8(&raw)?.lines().collect();
     let [admin, common, top] = lines.as_slice() else { bail!("Git yönetim kaydı doğrulanamadı."); };
     if lines.iter().any(|line| line.is_empty()) || !Path::new(admin).is_absolute() || !Path::new(top).is_absolute() {
@@ -206,7 +217,7 @@ pub(crate) fn cleanup_preflight(data: &Path, project: &Path, root: &Path) -> Res
         }
     }
     tree.check_registered(root)?;
-    if cleanup_registration_count(project, root)? != 1 {
+    if registrations != 1 {
         bail!("Git çalışma alanı ana deponun çalışma alanları listesinde doğrulanamadı.");
     }
     match fs::symlink_metadata(tree.admin.join("locked")) {

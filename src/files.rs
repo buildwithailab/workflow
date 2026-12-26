@@ -115,19 +115,30 @@ fn capture_snapshot(
     source: &Path,
     mut save: impl FnMut(&[u8]) -> Result<String>,
 ) -> Result<(HashMap<String, String>, HashMap<String, u32>)> {
-    capture_files(source, |_, bytes, _| save(bytes))
+    capture_files(source, false, |_, bytes, _| save(bytes))
 }
 
 fn capture_files(
     source: &Path,
+    detach_checkout_links: bool,
     mut save: impl FnMut(&str, &[u8], Option<u32>) -> Result<String>,
 ) -> Result<(HashMap<String, String>, HashMap<String, u32>)> {
     let mut modes = HashMap::new();
+    let mut paths = SnapshotPaths::new(source);
     let files = scan_with(source, |relative, _| {
-        let path = safe_path(source, relative)?;
+        use std::io::Read;
+        let path = paths.resolve(relative)?;
         let mode = file_mode(&path)?;
         if let Some(mode) = mode { modes.insert(relative.to_owned(), mode); }
-        let bytes = fs::read(path)?;
+        let mut file = fs::File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        // The selected checkout is itself the source. Reuse this open file
+        // for the link check instead of reading it again to compare bytes.
+        if detach_checkout_links && !independent_checkout(&file, mode) {
+            drop(file);
+            atomic_with_mode(&paths.for_replace(relative)?, &bytes, mode)?;
+        }
         save(relative, &bytes, mode)
     })?;
     Ok((files, modes))
@@ -156,10 +167,10 @@ fn independent_checkout(file: &fs::File, mode: Option<u32>) -> bool {
     { let _ = (file, mode); false }
 }
 
-fn materialize_file(path: &Path, bytes: &[u8], mode: Option<u32>, checkout: bool) -> Result<()> {
+fn materialize_file(paths: &mut SnapshotPaths<'_>, rel: &str, bytes: &[u8], mode: Option<u32>, checkout: bool) -> Result<()> {
     if checkout {
         use std::io::Read;
-        if let Ok(file) = fs::File::open(path) {
+        if let Ok(file) = fs::File::open(paths.resolve(rel)?) {
             if independent_checkout(&file, mode) && file.metadata()?.len() == bytes.len() as u64 {
                 let mut current = Vec::with_capacity(bytes.len());
                 file.take(bytes.len() as u64 + 1).read_to_end(&mut current)?;
@@ -167,7 +178,7 @@ fn materialize_file(path: &Path, bytes: &[u8], mode: Option<u32>, checkout: bool
             }
         }
     }
-    atomic_with_mode(path, bytes, mode)
+    atomic_with_mode(&paths.for_replace(rel)?, bytes, mode)
 }
 
 // Only for a new, unpublished, non-Git copy. There is no previous file to
@@ -275,21 +286,24 @@ pub fn create_workspace(core: &Core, project: &Value, sid: &str, direct: bool,
         }
         let (before, modes) = if let Some(snapshot) = snapshot {
             if !direct {
-                for (rel, digest) in &snapshot.0 {
+                let mut destinations = SnapshotPaths::new(&root);
+                let mut entries: Vec<_> = snapshot.0.iter().collect();
+                entries.sort_unstable_by_key(|(rel, _)| *rel);
+                for (rel, digest) in entries {
                     let bytes = blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
-                    materialize_file(&safe_path(&root, rel)?, &bytes, snapshot.1.get(rel).copied(), kind == "worktree")?;
+                    materialize_file(&mut destinations, rel, &bytes, snapshot.1.get(rel).copied(), kind == "worktree")?;
                 }
             }
             snapshot
         } else {
             // Copy dirty and untracked files from the source in one pass.
             // Keep only hashes and modes for transfer conflict detection.
-            capture_files(&source, |rel, bytes, mode| {
-                let destination = safe_path(&root, rel)?;
+            let mut destinations = SnapshotPaths::new(&root);
+            capture_files(&source, false, |rel, bytes, mode| {
                 if kind == "copy" {
-                    write_new_copy(&destination, bytes, mode)?;
+                    write_new_copy(&destinations.resolve(rel)?, bytes, mode)?;
                 } else {
-                    materialize_file(&destination, bytes, mode, true)?;
+                    materialize_file(&mut destinations, rel, bytes, mode, true)?;
                 }
                 Ok(hash(bytes))
             })?
@@ -347,13 +361,12 @@ fn create_branch_workspace(core: &Core, project: &Value, sid: &str, source: &Pat
         let root = safe_path(&worktree, &subdir.to_string_lossy())?;
         if !root.is_dir() { bail!("Seçili dalda proje alt klasörü bulunamadı."); }
         // Capture the chosen checkout itself. Never overlay the original project's dirty files.
-        let (before, modes) = capture_files(&root, |relative, bytes, mode| {
+        let (before, modes) = capture_files(&root, true, |_, bytes, _| {
             let digest = if backup {
                 let digest = store(core, bytes)?;
                 blob(core, &json!(digest))?.context("Başlangıç yedeği bulunamadı")?;
                 digest
             } else { hash(bytes) };
-            materialize_file(&safe_path(&root, relative)?, bytes, mode, true)?;
             Ok(digest)
         })?;
         let reference = Some(format!("refs/heads/{}", selection.branch));
@@ -1023,13 +1036,14 @@ mod tests {
         fs::hard_link(&source, &target).unwrap();
         let mode = file_mode(&source).unwrap();
         assert!(write_new_copy(&target, b"unexpected", mode).is_err());
-        materialize_file(&target, b"generated", mode, true).unwrap();
+        let mut destinations = SnapshotPaths::new(&dir.0);
+        materialize_file(&mut destinations, "checkout", b"generated", mode, true).unwrap();
         let (identity, _held) = filesystem_identity(&target).unwrap();
-        materialize_file(&target, b"generated", mode, true).unwrap();
+        materialize_file(&mut destinations, "checkout", b"generated", mode, true).unwrap();
         assert_eq!(filesystem_identity(&target).unwrap().0, identity);
         fs::write(&target, b"changed").unwrap();
         assert_eq!(fs::read(&source).unwrap(), b"generated");
-        materialize_file(&target, b"restored", mode, true).unwrap();
+        materialize_file(&mut destinations, "checkout", b"restored", mode, true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"restored");
     }
     impl Drop for SnapshotDirectory {

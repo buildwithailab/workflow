@@ -132,21 +132,24 @@ struct Tree {
     bytes: u64,
 }
 
-fn children(path: &Path, budget: &mut Budget) -> Result<Vec<PathBuf>> {
+fn children(path: &Path, budget: &mut Budget) -> Result<Vec<(PathBuf, fs::DirEntry)>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(path)? {
         budget.visit()?;
         if paths.len() >= MAX_DIRECTORY_ENTRIES {
             bail!("Tek klasördeki dosya sayısı inceleme sınırını aşıyor.");
         }
-        paths.push(entry?.path());
+        let entry = entry?;
+        paths.push((entry.path(), entry));
     }
-    paths.sort_unstable();
+    paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(paths)
 }
 
 fn session_slots(folder: &Path, selected: Option<&BTreeSet<String>>, budget: &mut Budget) -> Result<Vec<PathBuf>> {
-    let Some(ids) = selected else { return children(folder, budget); };
+    let Some(ids) = selected else {
+        return Ok(children(folder, budget)?.into_iter().map(|(path, _)| path).collect());
+    };
     let mut slots = Vec::new();
     for id in ids {
         if uuid::Uuid::parse_str(id)?.to_string() != *id { bail!("Kayıt kimliği geçersiz."); }
@@ -164,7 +167,7 @@ fn session_slots(folder: &Path, selected: Option<&BTreeSet<String>>, budget: &mu
 }
 
 fn metadata_only(slot: &Path, budget: &mut Budget) -> Result<bool> {
-    for path in children(slot, budget)? {
+    for (path, _) in children(slot, budget)? {
         let meta = fs::symlink_metadata(&path)?;
         if !meta.is_file()
             || is_link(&meta)
@@ -183,15 +186,22 @@ fn walk(
     slot: &Path,
     path: &Path,
     worktree: bool,
-    depth: usize,
+    entry: Option<&fs::DirEntry>,
     budget: &mut Budget,
     tree: &mut Tree,
     root_metadata: &fs::Metadata,
 ) -> Result<()> {
-    if depth > MAX_DEPTH {
+    let rel = path.strip_prefix(slot)?;
+    if rel.components().count() > MAX_DEPTH {
         bail!("Klasör derinliği inceleme sınırını aşıyor.");
     }
-    let meta = fs::symlink_metadata(path)?;
+    // Windows returns ordinary file metadata as part of directory enumeration.
+    // DirEntry::metadata never follows links. Always recheck directories before
+    // descending and keep the reparse-point check for every entry.
+    let meta = match entry {
+        Some(child) if cfg!(windows) && child.file_type()?.is_file() => child.metadata()?,
+        _ => fs::symlink_metadata(path)?,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -207,7 +217,6 @@ fn walk(
         // every supported platform, including Windows junctions and reparse points.
         bail!("Çalışma alanında dosya sistemi bağlantısı bulundu. Klasör korundu.");
     }
-    let rel = path.strip_prefix(slot)?;
     field(&mut tree.digest, rel.as_os_str().as_encoded_bytes());
     tree.digest
         .update([meta.is_dir() as u8, meta.permissions().readonly() as u8]);
@@ -240,12 +249,12 @@ fn walk(
         {
             bail!("Kopyadaki Git deposunun başka çalışma alanı kayıtları var.");
         }
-        for child in children(path, budget)? {
+        for (child, entry) in children(path, budget)? {
             walk(
                 slot,
                 &child,
                 worktree,
-                depth + 1,
+                Some(&entry),
                 budget,
                 tree,
                 root_metadata,
@@ -321,7 +330,7 @@ fn inspect(
         slot,
         slot,
         session.kind == "worktree",
-        0,
+        None,
         budget,
         &mut tree,
         &fs::metadata(data)?,
@@ -655,7 +664,7 @@ pub(crate) fn artifacts(core: &Core, plan: &Plan, paths: &[String]) -> Result<Ar
         if !path.try_exists()? { continue; }
         outside_accounts(&path, &plan.account_locations)?;
         let mut tree = Tree::default();
-        walk(&path, &path, false, 0, &mut budget, &mut tree, &metadata)?;
+        walk(&path, &path, false, None, &mut budget, &mut tree, &metadata)?;
         checked.push((relative.clone(), format!("{:x}", tree.digest.finalize())));
     }
     Ok(Artifacts(checked))
@@ -666,7 +675,7 @@ pub(crate) fn remove_artifacts(core: &Core, plan: &Plan, artifacts: &Artifacts) 
         let path = safe_path(&core.directory, relative)?;
         outside_accounts(&path, &account_locations(&plan.account_paths)?)?;
         let mut tree = Tree::default();
-        walk(&path, &path, false, 0, &mut Budget::new(), &mut tree, &fs::metadata(&core.directory)?)?;
+        walk(&path, &path, false, None, &mut Budget::new(), &mut tree, &fs::metadata(&core.directory)?)?;
         if format!("{:x}", tree.digest.finalize()) != *expected {
             bail!("Oturum dosyaları değişti. Silme işlemini yeniden onayla.");
         }

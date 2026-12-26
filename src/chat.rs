@@ -762,6 +762,13 @@ fn read_turns(
     Ok(())
 }
 
+pub(crate) fn valid_approval(provider: &str, mode: &str) -> bool {
+    matches!((provider, mode),
+        ("codex" | "copilot", "default" | "manual" | "auto")
+        | ("gemini", "default" | "manual" | "edits" | "plan")
+        | ("claude", "default" | "manual" | "auto" | "edits" | "plan"))
+}
+
 pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value> {
     let session = core.session(string(args, "id")?)?;
     if !matches!(
@@ -806,14 +813,11 @@ pub(crate) fn dispatch(core: &Core, action: &str, args: &Value) -> Result<Value>
         "approval" => {
             let mode = string(args, "mode")?;
             let provider = string(&session, "provider")?;
-            match (provider, mode) {
-                ("codex", "default" | "manual" | "auto")
-                | ("gemini", "default" | "manual" | "edits" | "plan")
-                | ("claude", "default" | "manual" | "auto" | "edits" | "plan") => {}
-                ("copilot", "manual" | "auto") => {
-                    terminal::apply_copilot_approval(core, args, mode)?
-                }
-                _ => bail!("Onay seviyesi geçersiz."),
+            if !valid_approval(provider, mode) || (provider == "copilot" && mode == "default") {
+                bail!("Onay seviyesi geçersiz.");
+            }
+            if provider == "copilot" {
+                terminal::apply_copilot_approval(core, args, mode)?;
             }
             core.update_session(string(&session, "id")?, json!({"approvalMode":mode}))
         }

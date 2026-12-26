@@ -982,6 +982,27 @@ fn is_codex_mcp_bootstrap_error(bytes: &[u8]) -> bool {
         && output.ends_with("expected a sequence\nin `mcp_servers.workflow.args`")
 }
 
+// Session-local Claude Code overrides. Never edit a provider profile or
+// override FORCE_PROMPT_CACHING_5M. A request is not proof of a cache hit.
+fn configure_prompt_cache(cmd: &mut CommandBuilder, session: &Value, preferences: &Value) -> Option<Value> {
+    if session["provider"] != "claude" || session["login"] == true { return None; }
+    let mut requested = json!({});
+    for (key, name, scope) in [
+        ("claudePromptCacheTtl", "CLAUDE_CODE_PROMPT_CACHE_TTL", "main"),
+        ("claudeSubagentPromptCacheTtl", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "subagent"),
+    ] {
+        let ttl = match preferences[key].as_str() {
+            Some(ttl @ ("5m" | "1h")) => {
+                cmd.env(name, ttl);
+                ttl
+            }
+            _ => "default",
+        };
+        requested[scope] = json!(ttl);
+    }
+    Some(requested)
+}
+
 fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>, size: (u16, u16)) -> Result<Value> {
     let initial = core.session(session_id)?;
     if let Some(t) = core.terms.lock().unwrap().get(session_id) {
@@ -1091,6 +1112,7 @@ fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>, size:
     let mut cmd = command(&exe, &args);
     profile.apply_pty(&mut cmd);
     network.apply_pty(&mut cmd);
+    let cache_request = configure_prompt_cache(&mut cmd, &session, &core.db.lock().unwrap()["preferences"]);
     cmd.cwd(&directory);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -1125,6 +1147,7 @@ fn start(core: &Arc<Core>, session_id: &str, review: Option<(&str, bool)>, size:
         .unwrap()
         .insert(session_id.into(), t.clone());
     let mut patch = json!({"runId":run_id,"lastUsedAt":now(),"state":"running"});
+    if let Some(requested) = cache_request { patch["requestedPromptCache"] = requested; }
     if provider != "codex" && session["login"] != true && session["conversationId"].is_null() {
         patch["conversationId"] = json!(session_id)
     };
@@ -6143,6 +6166,21 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn initial_model_is_passed_once_on_start_and_resume_for_all_providers() {
+        for provider in ["codex", "claude", "copilot", "gemini"] {
+            let mut s = json!({"id":"fixture-session","provider":provider});
+            assert!(!provider_arguments(&s, None).unwrap().iter().any(|a| a == "--model"));
+            s["model"] = json!("fixture-model");
+            for resume in [None, Some("fixture-thread")] {
+                let args = provider_arguments(&s, resume).unwrap();
+                assert_eq!(args.iter().filter(|a| *a == "--model").count(), 1);
+                assert!(args.windows(2).any(|pair| pair == ["--model", "fixture-model"]));
+                assert_eq!(args.iter().any(|a| a == "fixture-thread"), resume.is_some());
+            }
+        }
+    }
+
     #[test]
     fn conversation_keeps_model_and_exact_resume_id() {
         let session = json!({"id":"session-id","provider":"codex","login":false,"model":"chosen-model","effort":"high"});

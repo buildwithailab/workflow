@@ -27,6 +27,13 @@ fn main() -> io::Result<()> {
     }
     let login = env::args().nth(1).as_deref() == Some("--login-fixture");
     let provider = env::args().nth(2).unwrap_or_else(|| "codex".into());
+    if env::var_os("WORKFLOW_TEST_CACHE_OVERRIDE").is_some() && !login {
+        let requested = provider == "claude";
+        for (key, expected) in [("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"), ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "5m")] {
+            assert!(env::var(key).ok().as_deref() == requested.then_some(expected), "unexpected cache override");
+        }
+        println!("Cache scope verified");
+    }
     if env::current_dir()?.join("terminal-layout-fixture").is_file() {
         return layout_terminal(&provider);
     }

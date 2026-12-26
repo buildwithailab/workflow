@@ -172,17 +172,43 @@ function bindTerminalHistory(v, id) {
       if (dy > 0 && list.scrollHeight-y-list.clientHeight < 160) load(r,false);
     });
     list.addEventListener("wheel", e => {
+      const shifted = e.shiftKey && mode !== "focus" && !e.altKey && !e.ctrlKey && !e.metaKey;
+      const delta = e.deltaY || (shifted ? e.deltaX : 0);
+      if (shifted) e.preventDefault();
       if (r.busy) return;
-      if (e.deltaY < 0 && list.scrollTop <= 1) load(r,true);
-      if (e.deltaY > 0 && list.scrollTop+list.clientHeight >= list.scrollHeight-1) {
+      if (delta < 0 && list.scrollTop <= 1) load(r,true);
+      else if (delta > 0 && list.scrollTop+list.clientHeight >= list.scrollHeight-1) {
         if (r.last > 0) load(r,false);
         else close(false,true);
+      } else if (shifted) {
+        list.scrollTop += delta * (e.deltaMode === 1 ? r.line : e.deltaMode === 2 ? list.clientHeight : 1);
       }
-    },{passive:true});
+    },{passive:false});
     load(r,true);
   }
+  let partialLines = 0;
   host.addEventListener("wheel", e => {
-    if (reader || e.ctrlKey || e.metaKey || e.altKey || e.deltaY >= 0 || term.buffer.active.viewportY > 0) return;
+    if (reader || e.ctrlKey || e.metaKey || e.altKey) return;
+    // xterm ignores Shift+wheel in mouse-reporting mode. Scroll locally so a
+    // history gesture never becomes input for the provider under the pointer.
+    if (e.shiftKey && mode !== "focus") {
+      const delta = e.deltaY || e.deltaX;
+      if (!delta) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (delta < 0 && term.buffer.active.viewportY === 0) {
+        partialLines = 0;
+        begin();
+        return;
+      }
+      const line = Math.ceil(term.options.fontSize * term.options.lineHeight);
+      partialLines += delta * (e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? term.rows : 1 / line);
+      const lines = Math.trunc(partialLines);
+      partialLines -= lines;
+      if (lines) term.scrollLines(lines);
+      return;
+    }
+    if (e.deltaY >= 0 || term.buffer.active.viewportY > 0) return;
     if (!e.shiftKey && (term.buffer.active.type === "alternate" || term.modes.mouseTrackingMode !== "none")) return;
     begin();
     if (reader) { e.preventDefault(); e.stopPropagation(); }

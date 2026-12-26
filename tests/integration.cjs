@@ -2870,7 +2870,7 @@ async function testCustomUsage() {
 async function testSessionUsage() {
   const profile=path.join(temporary,'session-usage-profile'),folder=path.join(temporary,'session-usage-project');
   fs.mkdirSync(folder);
-  await start('',profile);
+  await start('',profile,{WORKFLOW_TEST_CACHE_OVERRIDE:"1",CLAUDE_CODE_PROMPT_CACHE_TTL:undefined,CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:undefined});
   const project=await api('app','add_project',{directory:folder}),sessions=[];
   const writeLines=(file,events)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,events.map(value=>JSON.stringify(value)).join('\n')+'\n');};
   for(const provider of ['codex','claude','copilot']) {
@@ -2883,7 +2883,7 @@ async function testSessionUsage() {
       {type:'session_meta',payload:{id:thread,cwd:folder,timestamp}},
       {type:'event_msg',payload:{type:'token_count',info:{model_context_window:100,last_token_usage:{input_tokens:35,output_tokens:5,total_tokens:40},total_token_usage:{input_tokens:170,output_tokens:30,cached_input_tokens:50,total_tokens:200}}}}
     ]:provider==='claude'?[
-      {type:'assistant',sessionId:thread,cwd:folder,timestamp,isSidechain:false,message:{id:'synthetic-message',role:'assistant',model:'synthetic-model',content:[],usage:{input_tokens:10,cache_read_input_tokens:20,cache_creation_input_tokens:10}}},
+      {type:'assistant',sessionId:thread,cwd:folder,timestamp,isSidechain:false,message:{id:'synthetic-message',role:'assistant',model:'synthetic-model',content:[],usage:{input_tokens:10,cache_read_input_tokens:20,cache_creation_input_tokens:10,cache_creation:{ephemeral_5m_input_tokens:3,ephemeral_1h_input_tokens:7}}}},
       {type:'cost-state',sessionId:thread,modelUsage:{'synthetic-model':{inputTokens:100,cacheReadInputTokens:50,cacheCreationInputTokens:20,outputTokens:30}}}
     ]:[
       {type:'session.start',timestamp,data:{sessionId:thread,context:{cwd:folder}}},
@@ -2894,6 +2894,10 @@ async function testSessionUsage() {
     sessions.push({...session,conversationId:thread,file,records});
     const measured=await api('session_usage','read',{id:session.id});
     assert.equal(measured.available,true);assert.equal(measured.tokens.totalTokens,200);
+    if(provider==="claude") {
+      assert.deepEqual(measured.lastCache,{read:20,written:10,written5m:3,written1h:7});
+      assert.equal(measured.tokens.cacheWriteTokens,20);
+    } else assert.equal(measured.lastCache,null);
     assert.equal(measured.context.usedPercent,provider==='codex'?40:null);
     assert.equal(measured.context.limitTokens,provider==='codex'?100:null);
     assert.equal(measured.context.usedTokens,provider==='codex'||provider==='claude'?40:null);
@@ -2906,6 +2910,28 @@ async function testSessionUsage() {
   assert.equal(await page.locator('#usage-token-warning').inputValue(),'');
   assert.equal(await page.locator('#usage-context-warning').inputValue(),'');
   assert(await page.locator('#session-usage-visible').isChecked());
+  const info=page.getByRole("button",{name:"About prompt cache duration",exact:true});
+  const help=page.locator("#prompt-cache-help");
+  assert.equal(await info.getAttribute("aria-controls"),"prompt-cache-help");
+  assert.equal(await info.getAttribute("aria-expanded"),"false");
+  assert(await help.isHidden());
+  await info.click();
+  assert.equal(await info.getAttribute("aria-expanded"),"true");
+  assert(await help.isVisible());
+  assert.deepEqual(await help.locator("dt").allTextContents(),["Provider default","5 minutes","1 hour"]);
+  assert.equal(await page.locator("#session-usage-settings select").count(),2);
+  assert((await help.innerText()).includes("Cache writes cost more."));
+  await info.press("Space");
+  assert(await help.isHidden());
+  assert.equal(await info.getAttribute("aria-expanded"),"false");
+  for(const [field,value] of [["claudePromptCacheTtl","1h"],["claudeSubagentPromptCacheTtl","5m"]]){
+    const picker=page.locator("#"+field);
+    assert.equal(await picker.inputValue(),"default");
+    await picker.selectOption(value);
+    await until(async()=>(await api("app","state")).preferences[field]===value,"cache setting saved");
+    await assert.rejects(api("app","preferences",{[field]:"invalid"}));
+  }
+  if(process.env.WORKFLOW_TEST_SETTINGS_CAPTURE) await page.locator("#dialog").screenshot({path:path.join(root,"target/session-ux-dev/usage-settings.png")});
   await page.locator('#dialog-footer button').first().click();
   for(const s of sessions) {
     await page.evaluate(async id=>{await window.workflow.selectSession(id,true);await readSessionUsage(id);},s.id);
@@ -2914,6 +2940,9 @@ async function testSessionUsage() {
     await page.locator('#session-usage-popover').waitFor({state:'visible'});
     assert(await page.locator('#session-usage-popover').getByText('200',{exact:true}).isVisible());
     assert(!await page.locator('#session-usage-popover').innerText().then(value=>value.includes('≈')));
+    const panel=page.locator('#session-usage-popover');
+    assert.equal(await panel.getByText("1 hr · written",{exact:true}).count(),s.provider==="claude"?1:0);
+    if(s.provider==="claude" && process.env.WORKFLOW_TEST_SETTINGS_CAPTURE) await panel.screenshot({path:path.join(root,"target/session-ux-dev/cache-details.png")});
     await page.locator('#session-usage-popover .usage-detail-head button').click();
     await page.locator('#session-chat-view').click();
     const chatMeter=page.locator('#chat-session-usage .session-usage-meter');
@@ -2946,6 +2975,7 @@ async function testSessionUsage() {
     assert.equal((await api('session_usage','read',{id:s.id})).tokens.totalTokens,200);
     await page.locator('#session-chat-view').click();await page.locator('#session-terminal-view').click();
     const current=await api('app','state');assert.equal(current.active.length,1);assert.equal(current.active[0].runId,run.runId);
+    assert.deepEqual(current.sessions.find(value=>value.id===s.id).requestedPromptCache,s.provider==="claude"?{main:"1h",subagent:"5m"}:undefined);
     assert.equal(current.sessions.find(value=>value.id===s.id).conversationId,s.conversationId);
     await api('terminal','write',{id:s.id,runId:run.runId,data:'synthetic-usage-check\r'});
     await until(async()=>Buffer.from((await api('terminal','attach',{id:s.id,screenOnly:true})).data,'base64').toString().includes('Received: synthetic-usage-check'),'provider input continuity');
@@ -2957,12 +2987,41 @@ async function testSessionUsage() {
     assert.equal((await api('session_usage','read',{id:s.id})).tokens.totalTokens,200);
     console.log('PASS '+s.provider+' session usage, absent capacity, thresholds, hide/show, live continuity and missing-journal guard');
   }
+  const gemini=await api("app","create_session",{projectId:project.id,provider:"gemini",workspaceMode:"direct",tools:false});
+  const run=await api("terminal","start",{id:gemini.id});
+  await until(async()=>Buffer.from((await api("terminal","attach",{id:gemini.id})).data,"base64").toString().includes("Cache scope verified"),"Gemini isolated from Claude cache settings");
+  await api("terminal","stop",{id:gemini.id,runId:run.runId});
   await api('app','preferences',{usageTokenWarning:12345,usageContextWarning:75.5,sessionUsageVisible:false});
   for(const invalid of [{usageTokenWarning:-1},{usageTokenWarning:0},{usageTokenWarning:1.5},{usageContextWarning:101},{sessionUsageVisible:'true'}])
     await assert.rejects(api('app','preferences',invalid));
   await stop();await start('',profile);
   const restored=await api('app','state');assert.equal(restored.active.length,0);assert.equal(restored.preferences.usageTokenWarning,12345);
   assert.equal(restored.preferences.usageContextWarning,75.5);assert.equal(restored.preferences.sessionUsageVisible,false);
+  assert.equal(restored.preferences.claudePromptCacheTtl,"1h");
+  assert.equal(restored.preferences.claudeSubagentPromptCacheTtl,"5m");
+  await page.evaluate(()=>localStorage.setItem("workflow-language","tr"));
+  await page.reload();
+  await until(()=>page.evaluate(()=>!!window.workflow),"localized usage settings");
+  await page.locator("#app-settings").click();
+  await page.locator("#dialog").getByRole("button",{name:"Oturum kullanımı",exact:true}).click();
+  const about=page.getByRole("button",{name:"Önbellek süresi hakkında bilgi",exact:true});
+  const tips=page.locator("#prompt-cache-help");
+  assert(await tips.isHidden());
+  await about.press("Enter");
+  assert.deepEqual(await tips.locator("dt").allTextContents(),["Sağlayıcı varsayılanı","5 dakika","1 saat"]);
+  for(const theme of ["dark","light"]) {
+    await page.evaluate(t=>window.workflowTheme.setPreference(t),theme);
+    assert(await tips.isVisible());
+    assert(await tips.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    if(process.env.WORKFLOW_TEST_SETTINGS_CAPTURE) await page.locator("#dialog").screenshot({path:path.join(root,"target/session-ux-dev/cache-help-"+theme+".png")});
+  }
+  await about.click();
+  assert(await tips.isHidden());
+  assert.equal(await page.locator("#claudePromptCacheTtl").inputValue(),"1h");
+  assert.equal(await page.locator("#claudeSubagentPromptCacheTtl").inputValue(),"5m");
+  assert.equal((await api("app","state")).active.length,0);
+  await page.locator("#dialog-footer button").first().click();
+  console.log("PASS cache help opens and closes in Turkish and English, preserves settings and isolates all four providers");
   assert(!fs.existsSync(path.join(folder,'.git')),'usage never initializes project Git');
   await stop();
   console.log('PASS session usage settings persist, empty defaults, strict OR warnings, unknown values and no automatic providers; controlled fixtures only');
@@ -3143,13 +3202,32 @@ async function testTerminalMemory() {
     const v = views.get(id);
     return v?.ready && !v.outputBusy && !v.queue.length && !v.earlier.hidden;
   }), [focusOwner.id, peerCard.id]), "two terminal cards ready");
+  const savedZoom = await page.locator("#zoom").textContent();
+  const surface = page.locator(".session-card.focused .terminal-host .xterm-screen");
+  await page.evaluate(id => views.get(id).term.scrollToBottom(), focusOwner.id);
+  await surface.hover();
+  await page.keyboard.down("Shift");
+  try { await page.mouse.wheel(0, -120); } finally { await page.keyboard.up("Shift"); }
+  await until(() => page.evaluate(id => {
+    const b = views.get(id).term.buffer.active;
+    return b.viewportY < b.baseY;
+  }, focusOwner.id), "Shift + wheel scrolls terminal history in Grid", 5000);
+  assert.equal(await page.locator("#zoom").textContent(), savedZoom);
   for (const delayed of [false, true]) {
     const id = delayed ? focusOwner.id : peerCard.id;
     await page.evaluate(({ownerId, id, delayed}) => {
       const v = views.get(id);
       views.get(ownerId).term.focus();
+      const wheel = deltaY => v.host.dispatchEvent(new WheelEvent("wheel", {deltaY, shiftKey:true, bubbles:true, cancelable:true}));
       v.term.scrollToTop();
-      v.host.dispatchEvent(new WheelEvent("wheel", {deltaY:-120, bubbles:true, cancelable:true}));
+      const scale = camera.gridZoom || 1;
+      if (v.term.buffer.active.baseY > 0) {
+        wheel(120);
+        if (!v.term.buffer.active.viewportY) throw Error("Shift + wheel did not scroll terminal content");
+        v.term.scrollToTop();
+      }
+      wheel(-120);
+      if ((camera.gridZoom || 1) !== scale) throw Error("Shift + wheel changed workspace zoom");
       if (delayed) {
         const field = document.createElement("input");
         field.id = "history-focus-check";
@@ -3400,6 +3478,14 @@ async function test() {
     );
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  if (process.env.WORKFLOW_TEST_ISOLATED_PERF_ONLY === "1") {
+    await require("./isolated-perf.cjs")({start,stop,api,page:()=>page,temporary});
+    return;
+  }
+  if (process.env.WORKFLOW_TEST_SESSION_UX_ONLY === "1") {
+    await require("./session-ux.cjs")({start,stop,api,until,page:()=>page,temporary});
+    return;
+  }
   if (process.env.WORKFLOW_TEST_BACKUP_CLEANUP_ONLY === "1") {
     await require("./backup-cleanup.cjs")({start,stop,api,until,page:()=>page,temporary});
     return;
@@ -3577,6 +3663,7 @@ async function test() {
     return;
   }
   if (process.platform === "win32") {
+    await require("./session-ux.cjs")({start,stop,api,until,page:()=>page,temporary});
     await require("./backup-cleanup.cjs")({start,stop,api,until,page:()=>page,temporary});
     await require("./rollback-backup.cjs")({start,stop,api,until,page:()=>page,temporary,gitProject});
     await testProjectInstructionSize();

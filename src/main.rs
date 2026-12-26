@@ -124,6 +124,11 @@ fn route(core: &Arc<Core>, domain: &str, action: &str, args: &Value) -> Result<V
     }
 }
 fn validate_usage_preferences(args:&Value)->Result<()> {
+    for key in ["claudePromptCacheTtl", "claudeSubagentPromptCacheTtl"] {
+        if args.get(key).is_some_and(|v| !matches!(v.as_str(), Some("default" | "5m" | "1h"))) {
+            bail!("Claude Code önbellek süresi geçersiz.");
+        }
+    }
     if args.get("sessionUsageVisible").is_some_and(|value| !value.is_boolean()) {
         bail!("Kullanım göstergesi seçimi geçersiz.");
     }
@@ -141,6 +146,18 @@ fn validate_usage_preferences(args:&Value)->Result<()> {
 #[cfg(test)]
 mod usage_preference_tests {
     use super::*;
+    #[test]
+    fn only_known_cache_lifetimes_are_accepted() {
+        for key in ["claudePromptCacheTtl", "claudeSubagentPromptCacheTtl"] {
+            for ttl in ["default", "5m", "1h"] {
+                assert!(validate_usage_preferences(&json!({(key):ttl})).is_ok());
+            }
+            for ttl in [Value::Null, json!(true), json!("60m"), json!(300)] {
+                assert!(validate_usage_preferences(&json!({(key):ttl})).is_err());
+            }
+        }
+    }
+
     #[test]
     fn empty_defaults_and_independent_measured_thresholds_are_valid() {
         for value in [json!({}),json!({"sessionUsageVisible":false}),json!({"usageTokenWarning":null,"usageContextWarning":null}),
@@ -353,6 +370,7 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
         }
         "create_session" => {
             let project = core.project(string(args, "projectId")?)?;
+            models::validate_initial_model(core, &project, args)?;
             let roots = [PathBuf::from(string(&project, "directory")?)];
             let repository = core.repository_operations.lock(&roots)?;
             repository.validate(&roots)?;
@@ -629,6 +647,13 @@ fn prepare_session(core: &Core, project: &Value, args: &Value, backup: bool) -> 
         "addons":args["addons"].as_array().cloned().unwrap_or_default(), "login":args["login"]==true,
         "model":args["model"].as_str().map(str::to_string).or_else(||models::configured(provider,&account)),
     });
+    if !args["effort"].is_null() {
+        session["effort"] = args["effort"].clone();
+    }
+    // Interactive Copilot permissions are persisted by chat::approval only after confirmation.
+    if provider != "copilot" && !args["approvalMode"].is_null() {
+        session["approvalMode"] = args["approvalMode"].clone();
+    }
     if !w["baselineRef"].is_null() {
         session["baselineRef"] = w["baselineRef"].clone();
     }

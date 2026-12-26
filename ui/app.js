@@ -652,6 +652,38 @@ bindListSearch(sessionSearch, () => {
 // Only retain nodes for the current sidebar and tab strip. Selection and
 // activity changes should not rebuild every button or dismiss an open menu.
 const rowKey = s => [s.id, s.name, s.provider];
+
+// Group the full project before folder and text filters. This is only a
+// visual relationship: a directed permission never grants reverse access.
+function sessionLinkGroups(members, links) {
+  const result = new Map();
+  if (!links?.length) return result;
+  const graph = new Map(members.map(s => [s.id, []]));
+  for (const {source, target} of links) {
+    if (source === target || !graph.has(source) || !graph.has(target)) continue;
+    graph.get(source).push(target);
+    graph.get(target).push(source);
+  }
+  let index = 0;
+  for (const [id, neighbors] of graph) {
+    if (!neighbors.length || result.has(id)) continue;
+    let label = "";
+    for (let n = ++index; n; n = Math.floor((n - 1) / 26))
+      label = String.fromCharCode(65 + (n - 1) % 26) + label;
+    const group = {label, color:(index - 1) % 8, count:0};
+    const pending = [id];
+    result.set(id, group);
+    while (pending.length) {
+      group.count++;
+      for (const other of graph.get(pending.pop())) {
+        if (result.has(other)) continue;
+        result.set(other, group);
+        pending.push(other);
+      }
+    }
+  }
+  return result;
+}
 function refreshSessionButtons(root, key, tabs) {
   if (root.rowsKey !== key) return false;
   for (const b of root.sessionButtons) {
@@ -694,14 +726,27 @@ function renderSessionList() {
     const expanded = query ? !filteredCollapsed.has(key) : expandedSessionFolders.has(folderLayoutKey(projectId, key));
     groups.push({ folder, key, entries, expanded, total:members.length });
   }
+  const groupIndex = workspaceIndex().byProject.get(projectId);
+  const links = groupIndex ? (groupIndex.linkGroups ??= sessionLinkGroups(groupIndex.sessions, db.links)) : new Map();
+  const sidebarKey = s => [...rowKey(s), links.get(s.id)];
   const signature = JSON.stringify([projectId,folderId,!!query,groups.map(g =>
-    [g.key,g.folder.label,g.total,g.entries.length,g.expanded,g.expanded && g.entries.map(rowKey)])]);
+    [g.key,g.folder.label,g.total,g.entries.length,g.expanded,g.expanded && g.entries.map(sidebarKey)])]);
   if (refreshSessionButtons(root, signature, false)) return;
   if (workspaceMenuAnchor && root.contains(workspaceMenuAnchor)) workspaceMenu.hidePopover();
   const entry = (s) => {
     const b = button("", () => selectSession(s.id), "session-entry" + (s.id === focusId ? " active" : ""), s.name);
     b.dataset.sessionId = s.id;
     b.setAttribute("aria-pressed", String(s.id === focusId));
+    const group = links.get(s.id);
+    if (group) {
+      const badge = el("span", "session-link-group", group.label);
+      badge.dataset.tone = group.color;
+      badge.title = tr("Bağlantı grubu {group} · {count} oturum", {group:group.label, count:group.count});
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", badge.title);
+      b.title = s.name + " · " + badge.title;
+      b.append(badge);
+    }
     b.append(
       el("span", "provider-icon " + s.provider, icons[s.provider]),
       el("span", "name", s.name),
@@ -1554,6 +1599,9 @@ function createDeferredCard(s) {
   content.append(el("p", "help", tr("Terminal görünümü gerektiğinde yüklenir.")),
     button(tr("Oturumu göster"), () => selectSession(s.id, true)));
   card.append(head, content);
+  card.addEventListener("click", e => {
+    if (!e.target.closest("button")) selectSession(s.id);
+  });
   return card;
 }
 
@@ -1564,8 +1612,15 @@ function scheduleTerminalRendering() {
 
 function renderCards() {
   const sessions = visibleSessions();
+  const cards = $("#cards"), scroller = $("#viewport");
+  // Replacing a preview with xterm can move WKWebView's scroll position
+  // during layout. Preserve only the current grid, never a different list.
+  const keepGrid = mode === "grid" && !shownChatId && cards.childElementCount === sessions.length &&
+    sessions.every((s, index) => cards.children[index].dataset.id === s.id);
+  const gridTop = keepGrid ? scroller.scrollTop : null;
+  cards.classList.toggle("multiple-sessions", sessions.length > 1);
   const ids = new Set(sessions.map(s => s.id));
-  const viewport = $("#viewport").getBoundingClientRect();
+  const viewport = scroller.getBoundingClientRect();
   const rectangles = new Map((mode === "grid" ? [...sessionCards] : []).map(([id, card]) => {
     const r = card.getBoundingClientRect();
     return [id, { x: r.x - viewport.x, y: r.y - viewport.y, width: r.width, height: r.height }];
@@ -1585,7 +1640,7 @@ function renderCards() {
     if (!mounted.has(s.id)) {
       if (v || !previous) {
         const deferred = createDeferredCard(s);
-        if (previous) previous.replaceWith(deferred); else $("#cards").append(deferred);
+        if (previous) previous.replaceWith(deferred); else cards.append(deferred);
         disposeTerminalView(s.id, true);
         sessionCards.set(s.id, deferred);
         previous = deferred;
@@ -1604,7 +1659,7 @@ function renderCards() {
       v = createCard(s, index);
       views.set(s.id, v);
       sessionCards.set(s.id, v.card);
-      if (previous) previous.replaceWith(v.card); else $("#cards").append(v.card);
+      if (previous) previous.replaceWith(v.card); else cards.append(v.card);
       if (!chatOnly) attach(v, s).catch(error);
     }
     if (chatOnly) pauseTerminalDisplay(v, s.id);
@@ -1669,6 +1724,8 @@ function renderCards() {
     v.overlayText.textContent =
       tr("Bu oturum kapalı. Üstteki ▶ ile aynı konuşmaya devam et.");
   });
+  // Restore synchronously so a later user scroll or zoom always wins.
+  if (gridTop !== null && scroller.scrollTop !== gridTop) scroller.scrollTop = gridTop;
   drawEdges();
   refreshTerminalLocations().catch(() => {});
   requestAnimationFrame(fitTerminals);
@@ -2045,9 +2102,12 @@ function createCard(s, index) {
   });
   v.observer = observer;
   observer.observe(holder);
-  card.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".card-summary")) return;
+  function activateCard() {
     if (focusId !== s.id) {
+      // The map drag handle cancels native focus changes on pointerdown.
+      // Never leave keyboard input attached to a different highlighted card.
+      const previous = views.get(focusId);
+      if (previous?.holder.contains(document.activeElement)) previous.term.blur();
       focusId = s.id;
       renderSessionList();
       renderSessionTabs();
@@ -2060,6 +2120,16 @@ function createCard(s, index) {
       refreshPanel();
       remember();
     }
+  }
+  holder.addEventListener("focusin", () => {
+    if (!shownChatId && views.get(s.id) === v) activateCard();
+  });
+  card.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".card-summary")) activateCard();
+  });
+  head.addEventListener("click", e => {
+    if (e.target.closest("button") || e.button !== 0 || focusId !== s.id || shownChatId) return;
+    if (v.ready && !v.replaying && !holder.inert && active(s.id)) term.focus();
   });
   head.addEventListener("pointerdown", (e) => {
     if (e.target.closest("button") || mode !== "map" || e.button !== 0) return;
@@ -2093,7 +2163,6 @@ function createCard(s, index) {
         saveCard(s.id, { size: { width, height } });
     }
   });
-  title.ondblclick = () => selectSession(s.id, true);
   return v;
 }
 const TERMINAL_QUEUE_LIMIT = 768 * 1024;
@@ -2997,8 +3066,11 @@ function applyCamera() {
   world.style.transform =
     `translate(${camera.x}px,${camera.y}px) scale(${camera.z})`;
   world.style.setProperty("--edge-node-scale", Math.max(1, 0.6 / camera.z));
+  const scale = mode === "grid" ? camera.gridZoom || 1 : camera.z;
+  world.style.setProperty("--selection-width", 2 / scale + "px");
+  world.style.setProperty("--grid-zoom", camera.gridZoom || 1);
   linkTooltip.hidden = true;
-  $("#zoom").textContent = Math.round(camera.z * 100) + "%";
+  $("#zoom").textContent = Math.round(scale * 100) + "%";
   scheduleNotificationContext();
   scheduleTerminalRendering();
 }
@@ -3011,6 +3083,7 @@ function setMode(value) {
   mode = value;
   document.body.classList.toggle("grid", mode !== "map");
   document.body.classList.toggle("focus", mode === "focus");
+  $("#fit").textContent = tr(mode === "grid" ? "Boyutu sıfırla" : "Tümünü göster");
   for (const n of ["map", "grid", "focus"])
     $("#view-" + n).classList.toggle("selected", n === mode);
   applyCamera();
@@ -3022,9 +3095,28 @@ function setMode(value) {
 }
 function zoom(amount, x, y) {
   if (mode === "focus") setMode("map");
-  const rect = $("#viewport").getBoundingClientRect();
+  const viewport = $("#viewport");
+  const rect = viewport.getBoundingClientRect();
   x ??= rect.width / 2;
   y ??= rect.height / 2;
+  if (mode === "grid") {
+    // Keep the pointed-at row visible even if the new grid fits another column.
+    const anchor = document.elementFromPoint(rect.left + x, rect.top + y)?.closest(".session-card")
+      || sessionCards.get(focusId);
+    const before = anchor?.getBoundingClientRect();
+    const old = camera.gridZoom || 1;
+    const scale = Math.max(0.5, Math.min(1.5, old * amount));
+    if (old === scale) return;
+    camera.gridZoom = scale;
+    applyCamera();
+    if (before?.height) {
+      const after = anchor.getBoundingClientRect();
+      const fraction = Math.max(0, Math.min(1, (rect.top + y - before.top) / before.height));
+      viewport.scrollTop += after.top - before.top + fraction * (after.height - before.height);
+    }
+    remember();
+    return;
+  }
   const z = Math.max(0.2, Math.min(1.5, camera.z * amount)),
     ratio = z / camera.z;
   camera.x = x - (x - camera.x) * ratio;
@@ -3205,6 +3297,22 @@ function drawEdges() {
     if (direction === focusedNode && !$("#dialog").open) node.focus({ preventScroll: true });
   }
 }
+// Delegate to the persistent surface: a preview can become a live terminal
+// between clicks. In focus mode leave double-click selection to the terminal.
+$("#cards").addEventListener("dblclick", (e) => {
+  if (mode === "focus" || shownChatId || gesture || connecting || e.button !== 0 ||
+      e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+      e.target.closest("button, a, input, textarea, select, [role=button], [contenteditable], .terminal-reader, .preview-output, .card-notice, .xterm-viewport")) return;
+  const card = e.target.closest(".session-card");
+  const id = card?.dataset.id;
+  if (!id || sessionCards.get(id) !== card) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (focusId !== id) selectSession(id);
+  if (focusId !== id || shownChatId) return;
+  views.get(id)?.term.clearSelection();
+  focusCard();
+}, true);
 $("#viewport").addEventListener("pointerdown", (e) => {
   if (
     shownChatId || mode !== "map" ||
@@ -3283,16 +3391,26 @@ window.addEventListener("pointerup", (e) => {
 $("#viewport").addEventListener(
   "wheel",
   (e) => {
-    if (shownChatId || mode !== "map" || !e.ctrlKey) return;
+    if (shownChatId || mode === "focus" || gesture || connecting || e.altKey || e.shiftKey || !e.deltaY) return;
+    // Keep zoom continuous across live terminals. Intercept before xterm can
+    // report the wheel to a CLI. Explicit history and preview panes scroll.
+    if (!e.ctrlKey && !e.metaKey) {
+      if (e.target.closest(".terminal-reader, .preview-output, .card-notice")) return;
+      if (mode === "grid" && !e.target.closest(".session-card")) return;
+    }
     e.preventDefault();
+    e.stopPropagation();
     const r = $("#viewport").getBoundingClientRect();
-    zoom(Math.exp(-e.deltaY * 0.002), e.clientX - r.left, e.clientY - r.top);
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1;
+    const delta = Math.max(-180, Math.min(180, e.deltaY * unit));
+    zoom(Math.exp(-delta * 0.002), e.clientX - r.left, e.clientY - r.top);
   },
-  { passive: false },
+  { capture: true, passive: false },
 );
 $("#zoom-out").onclick = () => zoom(1 / 1.15);
 $("#zoom-in").onclick = () => zoom(1.15);
 $("#fit").onclick = () => {
+  if (mode === "grid") return zoom(1 / (camera.gridZoom || 1));
   if (mode === "focus") setMode("map");
   fitMap();
 };
@@ -3956,6 +4074,31 @@ async function openProviderLogin(provider, accountId = defaultAccount) {
     if (!closed) status.textContent = uiError(e);
   }
 }
+// Only an explicit choice on creation can send a permission command. Never
+// replay it when attaching, switching views or resuming the session.
+async function applyInitialCopilotApproval(id, runId, mode) {
+  const current = () => runId && db.active.some(item => item.id === id && item.runId === runId);
+  const deadline = performance.now() + 15000;
+  const busyInput = () => views.get(id)?.hasPendingInput() || chatView(id).sending;
+  try {
+    while (current() && performance.now() < deadline && !busyInput()) {
+      const state = await api("chat", "interaction", { id });
+      if (!current() || state.terminalRunId !== runId || state.mismatch || state.terminalPrompt || busyInput()) break;
+      if (state.ticket) {
+        if (state.ticket.runId !== runId || state.ticket.inputRevision !== 0) break;
+        await api("chat", "approval", { id, mode, ...state.ticket });
+        await sync();
+        return;
+      }
+      if (state.blocked !== "composer") break;
+      await new Promise(resolve => setTimeout(resolve, 180));
+    }
+  } catch {
+    // A late or failed confirmation is not permission to retry the command.
+  }
+  if (current()) toast(tr("Copilot onay seviyesi doğrulanamadı. Oturumun model ayarlarından kontrol et."), true);
+}
+
 async function newSession(provider = "codex") {
   if (!db.projects.some((p) => !p.removed)) {
     await newProject();
@@ -3983,6 +4126,94 @@ async function newSession(provider = "codex") {
     tools = check(tr("Oturum ve tarayıcı bağlantı araçları"), true),
     addonChoices = [];
   let selected = provider;
+  const accountModel = el("div", "session-account-model");
+  const modelControls = el("div", "session-model-controls");
+  const modelChoice = select([]);
+  modelChoice.id = "new-session-model";
+  const modelRefresh = button("↻", () => loadModels(true), "icon quiet");
+  modelRefresh.title = tr("Model listesini yenile");
+  modelRefresh.setAttribute("aria-label", modelRefresh.title);
+  const modelNote = el("small", "help");
+  modelNote.setAttribute("role", "status");
+  modelNote.hidden = true;
+  modelControls.append(modelChoice, modelRefresh);
+  accountModel.append(field(tr("Hesap"), accountChoice), field(tr("Model"), modelControls));
+
+  const launchLevels = el("div", "session-account-model");
+  const effortChoice = select([]), approvalChoice = select([]);
+  effortChoice.id = "new-session-effort";
+  approvalChoice.id = "new-session-approval";
+  launchLevels.append(field(tr("Düşünme seviyesi"), effortChoice), field(tr("Onay seviyesi"), approvalChoice));
+  const approvalNote = el("small", "help", tr("Copilot, onay seçimini boş giriş satırı hazır olduğunda uygular."));
+  approvalNote.hidden = true;
+  approvalChoice.onchange = () => {
+    approvalNote.hidden = selected !== "copilot" || approvalChoice.value === "default";
+  };
+  let modelRevision = 0, modelTimer, launchModels = [];
+  function paintEffort(preserve = false) {
+    const previous = preserve && effortChoice.value;
+    const model = launchModels.find(m => m.id === modelChoice.value);
+    const levels = (model?.efforts || []).map(({ reasoningEffort }) =>
+      new Option(tr(reasoningLabels[reasoningEffort] || reasoningEffort), reasoningEffort));
+    const placeholder = levels.length ? "Sağlayıcı varsayılanı"
+      : selected === "gemini" || modelChoice.value ? "Seviye bilgisi yok" : "Önce model seç";
+    effortChoice.replaceChildren(new Option(tr(placeholder), ""), ...levels);
+    effortChoice.disabled = !levels.length;
+    if (previous && levels.some(level => level.value === previous)) effortChoice.value = previous;
+  }
+  function loadModels(refresh = false) {
+    clearTimeout(modelTimer);
+    const revision = ++modelRevision;
+    const previous = refresh && modelChoice.value ? modelChoice.selectedOptions[0] : null;
+    const fallback = new Option(tr("Sağlayıcı varsayılanı"), "");
+    const scope = { projectId: projects.value, provider: selected, accountId: accountChoice.value };
+    if (!previous) {
+      modelChoice.replaceChildren(fallback);
+      launchModels = [];
+      paintEffort();
+    }
+    effortChoice.disabled = true;
+    if (!refresh) {
+      approvalChoice.replaceChildren(...approvalModes(selected).map(mode => new Option(tr(approvalLabels[mode]), mode)));
+      approvalChoice.value = "default";
+      approvalNote.hidden = true;
+    }
+    modelNote.hidden = true;
+    modelChoice.disabled = modelRefresh.disabled = true;
+    modelChoice.setAttribute("aria-busy", "true");
+    setButtonLoading(modelRefresh, true);
+    // Do not start a CLI lookup for every intermediate provider during quick switches.
+    modelTimer = setTimeout(async () => {
+      const current = () => revision === modelRevision && modelChoice.isConnected && $("#dialog").open;
+      if (!current()) return;
+      let models = [];
+      try {
+        models = await api("models", "for_project", { ...scope, refresh });
+      } catch {
+        // A missing CLI or unavailable account must not block the default launch path.
+      }
+      if (!current()) return;
+      const options = models.map(m => new Option(m.name || m.id, m.id));
+      const stale = previous && !models.some(m => m.id === previous.value);
+      if (stale) {
+        previous.disabled = true;
+        options.push(previous);
+      }
+      modelChoice.replaceChildren(fallback, ...options);
+      modelChoice.value = previous?.value || "";
+      launchModels = models;
+      paintEffort(!!previous);
+      modelChoice.disabled = modelRefresh.disabled = false;
+      modelChoice.setAttribute("aria-busy", "false");
+      setButtonLoading(modelRefresh, false);
+      modelNote.hidden = !!models.length && !stale;
+      modelNote.textContent = tr(stale
+        ? "Seçilen model doğrulanamadı. Listeyi yenile veya başka bir seçim yap."
+        : "Model listesi alınamadı. Varsayılanla devam edebilir veya listeyi yenileyebilirsin.");
+    }, refresh ? 0 : 150);
+  }
+  modelChoice.onchange = () => { modelNote.hidden = true; paintEffort(); };
+  accountChoice.onchange = () => loadModels();
   function paint() {
     const saved = accountChoice.value;
     accountChoice.replaceChildren();
@@ -4003,8 +4234,10 @@ async function newSession(provider = "codex") {
         const b = button(
           "",
           () => {
+            if (selected === id) return;
             selected = id;
             paint();
+            loadModels();
           },
           id === selected ? "selected" : "",
         );
@@ -4151,6 +4384,7 @@ async function newSession(provider = "codex") {
   projects.onchange = () => {
     paintFolders();
     paintWorkspace(true);
+    loadModels();
   };
   workspaceMode.onchange = () => paintWorkspace(true);
   paintFolders();
@@ -4161,7 +4395,10 @@ async function newSession(provider = "codex") {
       field(tr("Proje"), projects),
       folderField,
       providerChoice,
-      field(tr("Hesap"), accountChoice),
+      accountModel,
+      modelNote,
+      launchLevels,
+      approvalNote,
       field(tr("Oturum adı"), name),
       field(tr("Çalışma alanı"), workspaceMode),
       branchField,
@@ -4171,15 +4408,21 @@ async function newSession(provider = "codex") {
       addonsBox,
     ],
     async () => {
+      if (modelChoice.value && (modelChoice.disabled || modelChoice.selectedOptions[0]?.disabled))
+        throw Error(tr("Seçilen model doğrulanamadı. Listeyi yenile veya başka bir seçim yap."));
       const selectedBranch = workspaceMode.value === "isolated" ? branchChoice.value : "";
       const branch = branchRows.find(row=>row.ref===selectedBranch);
       if (selectedBranch && (!branch || branch.inUse || branch.localExists || branchChoice.disabled))
         throw Error(tr("Dal listesi değişti; listeyi yenileyip yeniden seç."));
+      const approvalMode = approvalChoice.value;
       const s = await api("app", "create_session", {
         projectId: projects.value,
         folderId: folders.value || null,
         provider: selected,
         accountId: accountChoice.value,
+        model: modelChoice.value || null,
+        effort: effortChoice.disabled ? null : effortChoice.value || null,
+        approvalMode,
         name: name.value || names[selected] + tr(" · Oturum"),
         workspaceMode: workspaceMode.value,
         workspaceBranch: selectedBranch || null,
@@ -4191,12 +4434,15 @@ async function newSession(provider = "codex") {
             : addonChoices.filter(([, n]) => n.checked).map(([id]) => id),
       });
       await sync();
-      selectSession(s.id);
-      await toggleTerminal(s.id);
-      setTimeout(fitMap, 250);
+      selectSession(s.id, mode === "grid");
+      const launched = await toggleTerminal(s.id);
+      if (s.provider === "copilot" && launched?.runId && approvalMode !== "default")
+        void applyInitialCopilotApproval(s.id, launched.runId, approvalMode);
+      if (mode === "map" && focusId === s.id) fitMap();
     },
     tr("Oturumu aç"),
   );
+  loadModels();
 }
 async function addonLibrary() {
   const catalog = await api("addons", "list");

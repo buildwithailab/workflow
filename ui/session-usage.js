@@ -165,10 +165,16 @@ function positionSessionUsage() {
   panel.style.left=Math.max(10,Math.min(innerWidth-box.width-10,rect.right-box.width))+"px";
   panel.style.top=Math.max(10,Math.min(innerHeight-box.height-10,rect.top-box.height-8))+"px";
 }
+const promptCacheLabels = { default:"Sağlayıcı varsayılanı", "5m":"5 dakika", "1h":"1 saat" };
+function promptCacheLabel(key) {
+  return Object.hasOwn(promptCacheLabels, key) ? tr(promptCacheLabels[key]) : "—";
+}
+
 function paintSessionUsagePopover() {
   if(!sessionUsagePopup) return;
   const {id}=sessionUsagePopup, entry=cachedSessionUsage(id), data=entry?.data;
-  const key=JSON.stringify([data,db.preferences?.sessionUsageVisible,usageThresholds()]);
+  const owner=session(id);
+  const key=JSON.stringify([data,owner?.model,owner?.effort,owner?.requestedPromptCache,db.preferences?.sessionUsageVisible,usageThresholds()]);
   if(sessionUsagePopup.painted===key) return;
   sessionUsagePopup.painted=key;
   const panel=$("#session-usage-popover"), context=data?.context, tokens=data?.tokens, warnings=usageWarnings(data);
@@ -182,10 +188,45 @@ function paintSessionUsagePopover() {
   if(usageNumber(context?.usedPercent)!==null) body.append(el("p","help",tr("Bağlam oranı, ölçülen tokenın bildirilen kapasiteye bölünmesiyle hesaplanır.")));
   body.append(el("div","usage-detail-divider"),el("small","help",tr("TOKEN · OTURUM TOPLAMI")));
   for(const [label,key] of [["Girdi","inputTokens"],["Çıktı","outputTokens"],["Önbellekten okunan","cachedInputTokens"],["Toplam token","totalTokens"]]) row(label,usageExact(tokens?.[key]));
+  if(owner?.provider==="claude") {
+    if(usageNumber(tokens?.cacheWriteTokens)!==null) row("Önbelleğe yazılan",usageExact(tokens.cacheWriteTokens));
+    const read=usageNumber(tokens?.cachedInputTokens), total=usageNumber(tokens?.inputTokens);
+    if(read!==null && total>0 && read<=total) {
+      row("Önbellek okuma oranı",(read/total).toLocaleString(uiLanguage,{style:"percent",maximumFractionDigits:1}));
+      body.lastElementChild.title=tr("Okuma oranı, önbellekten okunan tokenların toplam girdideki payıdır.");
+    }
+    const cache=data?.lastCache;
+    if(cache) {
+      body.append(el("div","usage-detail-divider"),el("small","help",tr("SON İSTEK · ÖNBELLEK")));
+      row("Önbellekten okunan",usageExact(cache.read));
+      row("Önbelleğe yazılan",usageExact(cache.written));
+      if(usageNumber(cache.written5m)!==null) row("5 dk · yazılan",usageExact(cache.written5m));
+      if(usageNumber(cache.written1h)!==null) row("1 sa · yazılan",usageExact(cache.written1h));
+    }
+    if(owner.model || owner.effort || owner.requestedPromptCache) body.append(el("div","usage-detail-divider"));
+    if(owner.model) row("Seçilen model",owner.model);
+    if(owner.effort) row("Düşünme seviyesi",tr(reasoningLabels[owner.effort] || owner.effort));
+    if(owner.requestedPromptCache) {
+      body.append(el("small","help",tr("Son açılışta istenen süre")));
+      row("Ana sohbet",promptCacheLabel(owner.requestedPromptCache.main));
+      row("Alt ajanlar ve arka plan",promptCacheLabel(owner.requestedPromptCache.subagent));
+    }
+  }
+  if(data?.verification) {
+    body.append(el("div","usage-detail-divider"),el("small","help",tr("DOĞRULAMA · MODEL RAPORU")));
+    row("Geçen adımlar",usageExact(data.verification.passed));
+    row("Başarısız adımlar",usageExact(data.verification.failed));
+    row("Engellenen adımlar",usageExact(data.verification.blocked));
+  }
   const note=el("p","help",tr(data?.available?"Yalnızca sağlayıcının ölçtüğü değerler gösterilir. Alınamayan alanlar boş bırakılır.":"Bu konuşma için sağlayıcıdan kullanım bilgisi alınamadı."));
   if(data?.observedAt && !Number.isNaN(Date.parse(data.observedAt))) note.textContent+=" "+tr("Son okuma: {time}",{time:new Date(data.observedAt).toLocaleTimeString(uiLanguage)});
   if(warnings.tokens || warnings.context) body.append(el("p","usage-threshold-notice",tr(warnings.tokens && warnings.context?"Token ve bağlam eşikleri aşıldı.":warnings.tokens?"Oturum token eşiği aşıldı.":"Bağlam doluluk eşiği aşıldı.")));
   const foot=el("div","usage-detail-actions");
+  if(owner?.provider==="claude") foot.append(button(tr("Önbellek ayarları"),()=>{
+    closeSessionUsage();
+    openSessionUsageSettings();
+    $("#claudePromptCacheTtl").focus();
+  },"quiet"));
   foot.append(button(tr("Göstergeyi gizle"),()=>saveSessionUsagePreferences({sessionUsageVisible:false}).then(closeSessionUsage).catch(error),"quiet"));
   panel.replaceChildren(head,body,note,foot);
   if(panel.matches(":popover-open")) positionSessionUsage();
@@ -223,6 +264,47 @@ function sessionUsageSettings() {
   });
   box.append(toggle,field(tr("Oturum toplam token eşiği"),tokens),field(tr("Bağlam doluluk eşiği (%)"),context),
     el("p","help",tr("Boş alanlar uyarı üretmez. Ölçülen değerlerden biri eşiğini aşarsa oturumda uyarı görünür. Göstergeyi gizlemek bu uyarıları kapatmaz.")),saveButton,status);
+  const cacheFields=el("div","session-account-model");
+  const cacheStatus=el("small","help");
+  cacheStatus.setAttribute("role","status");
+  for(const [key,label] of [["claudePromptCacheTtl","Ana sohbet"],["claudeSubagentPromptCacheTtl","Alt ajanlar ve arka plan"]]) {
+    const picker=select(Object.keys(promptCacheLabels).map(id=>({id,label:promptCacheLabel(id)})),db.preferences?.[key] || "default");
+    picker.id=key;
+    picker.onchange=async()=>{
+      picker.disabled=true;
+      cacheStatus.textContent="";
+      try {
+        await saveSessionUsagePreferences({[key]:picker.value});
+        cacheStatus.textContent=tr("Önbellek süresi kaydedildi.");
+      } catch(e) {
+        picker.value=db.preferences?.[key] || "default";
+        error(e);
+      } finally { picker.disabled=false; }
+    };
+    cacheFields.append(field(tr(label),picker));
+  }
+  const heading=el("div","cache-settings-heading");
+  const help=el("div","cache-settings-help");
+  help.id="prompt-cache-help";
+  help.hidden=true;
+  const info=button("i",()=>{
+    help.hidden=!help.hidden;
+    info.setAttribute("aria-expanded",String(!help.hidden));
+    if(!help.hidden) help.scrollIntoView({block:"nearest"});
+  },"cache-settings-info",tr("Önbellek süresi hakkında bilgi"));
+  info.setAttribute("aria-label",info.title);
+  info.setAttribute("aria-controls",help.id);
+  info.setAttribute("aria-expanded","false");
+  heading.append(el("strong","",tr("Claude Code · İstek önbelleği")),info);
+  const choices=el("dl");
+  for(const [id,description] of [
+    ["default","Claude Code karar verir. Süre, hesap veya kurum ayarlarına göre değişebilir."],
+    ["5m","Yazma maliyeti daha düşüktür. Uzun aralarda içerik yeniden yazılabilir."],
+    ["1h","Uzun aralarda içerik yeniden kullanılabilir. Yazma maliyeti daha yüksektir."],
+  ]) choices.append(el("dt","",promptCacheLabel(id)),el("dd","",tr(description)));
+  help.append(choices,el("p","help",tr("Codex, GitHub Copilot ve Gemini CLI için Workflow’da süre seçimi yok.")));
+  box.append(el("div","usage-detail-divider"),heading,help,cacheFields,
+    el("p","help",tr("Seçimler otomatik kaydedilir. Claude Code 2.1.242 ve üzeri sürümlerde oturumu açarken uygulanır. Kurum ayarları öncelikli olabilir.")),cacheStatus);
   return box;
 }
 function resetSessionUsage() {

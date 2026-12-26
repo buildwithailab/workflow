@@ -694,104 +694,161 @@ pub(crate) fn provider_response_error(method: &str, thread: Option<&str>, error:
     }
     anyhow::anyhow!("Sağlayıcı model listesini döndürmedi")
 }
+fn fetch_catalog(
+    core: &Core, provider: &str, exe: &Path, directory: &Path, profile: &Profile,
+) -> Result<Vec<Value>> {
+    usage::require_account(core, provider, profile)?;
+    if provider == "gemini" {
+        // Stable CLI routing aliases, not a claim of account entitlements.
+        return Ok([("auto","Auto"),("pro","Pro"),("flash","Flash"),("flash-lite","Flash Lite")]
+            .into_iter().map(|(id,name)| json!({"id":id,"name":name,"efforts":[],"defaultEffort":null})).collect());
+    }
+    let mut rpc = Rpc::new(provider, exe, directory, profile)?;
+    let models = match provider {
+        "codex" => {
+            rpc.request("initialize",json!({"clientInfo":{"name":"workflow","version":"0.1.0"},"capabilities":{"experimentalApi":false}}))?;
+            rpc.send(json!({"method":"initialized"}))?;
+            let r = rpc.request("model/list", json!({"limit":100,"includeHidden":false}))?;
+            r["data"].as_array().into_iter().flatten().filter_map(normalized_codex_model).collect::<Vec<_>>()
+        }
+        "claude" => {
+            let r = rpc.request("initialize", json!({}))?;
+            r["models"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(normalized_claude_model)
+                .collect()
+        }
+        _ => {
+            rpc.request(
+                "connect",
+                json!({"clientInfo":{"editorName":"Workflow","editorVersion":"0.1.0"}}),
+            )?;
+            let r = rpc.request("models.list", json!({}))?;
+            r["models"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(normalized_copilot_model)
+                .collect()
+        }
+    };
+    Ok(models)
+}
+
+fn valid_model_id(model: &str) -> bool {
+    !model.is_empty() && model.len() <= 120
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c))
+}
+
+// Both new and existing sessions use the same CLI, cache and account checks.
+// Only an existing session gets a pending live-model selection.
+fn load_catalog(
+    core: &Core,
+    scope: &Value,
+    refresh: bool,
+    resolve_profile: impl Fn() -> Result<Profile>,
+) -> Result<(String, Vec<Value>)> {
+    let provider = string(scope, "provider")?;
+    let directory = Path::new(string(scope, "directory")?);
+    let current = || -> Result<_> {
+        let profile = resolve_profile()?;
+        let (exe, key) = catalog_context(core, scope, &profile)?;
+        Ok((profile, exe, key))
+    };
+    // A first read may create defaults or refresh account files. Retry once
+    // without following a switch to a different project, provider or account.
+    for attempt in 0..2 {
+        let (profile, exe, context) = current()?;
+        let result = core.model_catalog.load(&context, attempt > 0 || refresh, || {
+            let models = fetch_catalog(core, provider, &exe, directory, &profile)?;
+            if current()?.2 != context {
+                return Err(ContextChanged.into());
+            }
+            Ok(models)
+        });
+        let models = match result {
+            Err(error) if error.is::<ContextChanged>() => continue,
+            other => other?,
+        };
+        if current()?.2 == context {
+            return Ok((context, models));
+        }
+        core.model_catalog.invalidate(&context);
+    }
+    Err(ContextChanged.into())
+}
+
+fn project_models(core: &Core, project: &Value, args: &Value, refresh: bool) -> Result<Vec<Value>> {
+    // Resolve the path from Workflow's project, never from a client-supplied directory.
+    let scope = json!({"provider": args["provider"], "accountId": args["accountId"], "directory": project["directory"]});
+    let (_, mut models) = load_catalog(core, &scope, refresh, || {
+        crate::validate_session_inputs(core, project, args)
+    })?;
+    models.retain(|m| m["id"].as_str().is_some_and(valid_model_id));
+    Ok(models)
+}
+
+fn validate_effort(model: &Value, value: &Value) -> Result<()> {
+    if value.is_null() { return Ok(()); }
+    let valid = value.as_str().is_some_and(|level| {
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&level)
+            && (model["defaultEffort"] == level || model["efforts"].as_array().is_some_and(|options| {
+                options.iter().any(|option| option["reasoningEffort"] == level)
+            }))
+    });
+    if !valid { bail!("Düşünme seviyesi geçersiz"); }
+    Ok(())
+}
+
+pub(crate) fn validate_initial_model(core: &Core, project: &Value, args: &Value) -> Result<()> {
+    let provider = string(args, "provider")?;
+    if !args["approvalMode"].is_null()
+        && !args["approvalMode"].as_str().is_some_and(|mode| crate::chat::valid_approval(provider, mode)) {
+        bail!("Onay seviyesi geçersiz.");
+    }
+    if args["model"].is_null() {
+        if !args["effort"].is_null() { bail!("Düşünme seviyesi geçersiz"); }
+        return Ok(());
+    }
+    let model = string(args, "model")?;
+    if !valid_model_id(model) {
+        bail!("Model kimliği geçersiz");
+    }
+    let models = project_models(core, project, args, false)?;
+    let selected = models.iter().find(|m| m["id"] == model).context("Model bu hesapta listelenmedi")?;
+    validate_effort(selected, &args["effort"])
+}
+
 pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
+    if action == "for_project" {
+        let project = core.project(string(args, "projectId")?)?;
+        return Ok(json!(project_models(core, &project, args, args["refresh"] == true)?));
+    }
     let sid = string(args, "id")?;
     let s = core.session(sid)?;
     let provider = string(&s, "provider")?;
     if action == "list" {
-        // A first read may create defaults or refresh account files. Query the
-        // resulting context once more, but never follow a session/account switch.
-        for attempt in 0..2 {
-        let current = core.session(sid)?;
-        if ["provider", "accountId", "directory"].iter().any(|key| current[key] != s[key]) {
-            core.pending.lock().unwrap().remove(&format!("models:{sid}"));
-            bail!("Model listesi değişti; listeyi yeniden aç.");
-        }
-        let profile = Profile::get(core, provider, &s["accountId"])?;
-        let (exe, context) = catalog_context(core, &current, &profile)?;
-        let models = core.model_catalog.load(&context, attempt > 0 || args["refresh"] == true, || {
-        usage::require_account(core, provider, &profile)?;
-        if provider == "gemini" {
-            // Stable CLI routing aliases, not a claim of account entitlements.
-            return Ok([("auto","Auto"),("pro","Pro"),("flash","Flash"),("flash-lite","Flash Lite")]
-                .into_iter().map(|(id,name)| json!({"id":id,"name":name,"efforts":[],"defaultEffort":null})).collect());
-        }
-        let mut rpc = Rpc::new(
-            provider,
-            &exe,
-            std::path::Path::new(string(&s, "directory")?),
-            &profile,
-        )?;
-        let models = match provider {
-            "codex" => {
-                rpc.request("initialize",json!({"clientInfo":{"name":"workflow","version":"0.1.0"},"capabilities":{"experimentalApi":false}}))?;
-                rpc.send(json!({"method":"initialized"}))?;
-                let r = rpc.request("model/list", json!({"limit":100,"includeHidden":false}))?;
-                r["data"].as_array().into_iter().flatten().filter_map(normalized_codex_model).collect::<Vec<_>>()
+        let key = format!("models:{sid}");
+        let result = load_catalog(core, &s, args["refresh"] == true, || {
+            let current = core.session(sid)?;
+            if ["provider", "accountId", "directory"].iter().any(|key| current[key] != s[key]) {
+                bail!("Model listesi değişti; listeyi yeniden aç.");
             }
-            "claude" => {
-                let r = rpc.request("initialize", json!({}))?;
-                r["models"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(normalized_claude_model)
-                    .collect()
-            }
-            _ => {
-                rpc.request(
-                    "connect",
-                    json!({"clientInfo":{"editorName":"Workflow","editorVersion":"0.1.0"}}),
-                )?;
-                let r = rpc.request("models.list", json!({}))?;
-                r["models"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(normalized_copilot_model)
-                    .collect()
-            }
-        };
-        let current=core.session(sid)?;
-        let current_profile=Profile::get(core,string(&current,"provider")?,&current["accountId"])?;
-        if ["provider","accountId","directory"].iter().any(|key|current[key]!=s[key])
-            || catalog_context(core,&current,&current_profile)?.1!=context {return Err(ContextChanged.into());}
-        Ok(models)
+            Profile::get(core, provider, &s["accountId"])
         });
-        let models=match models {
-            Ok(models)=>models,
-            Err(error)=>{core.pending.lock().unwrap().remove(&format!("models:{sid}"));if error.is::<ContextChanged>(){continue;}return Err(error);}
-        };
-        let current = core.session(sid)?;
-        let current_profile =
-            Profile::get(core, string(&current, "provider")?, &current["accountId"])?;
-        if ["provider", "accountId", "directory"].iter().any(|key| current[key] != s[key]) {
-            core.pending.lock().unwrap().remove(&format!("models:{sid}"));
-            bail!("Model listesi değişti; listeyi yeniden aç.");
-        }
-        if catalog_context(core, &current, &current_profile)?.1 != context {
-            core.model_catalog.invalidate(&context);
-            core.pending.lock().unwrap().remove(&format!("models:{sid}"));
-            continue;
-        }
-        core.pending.lock().unwrap().insert(
-            format!("models:{sid}"),
-            json!({"context":context,"models":models}),
-        );
+        let (context, models) = result.inspect_err(|_| {
+            core.pending.lock().unwrap().remove(&key);
+        })?;
+        core.pending.lock().unwrap().insert(key, json!({"context":context,"models":models}));
         return Ok(json!(models));
-        }
-        bail!("Model listesi değişti; listeyi yeniden aç.");
     }
     if action == "apply" {
         let model = string(args, "model")?;
-        if model.is_empty()
-            || model.len() > 120
-            || !model
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c))
-        {
+        if !valid_model_id(model) {
             bail!("Model kimliği geçersiz")
         };
         let cached = core
@@ -812,21 +869,7 @@ pub fn dispatch(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
             .find(|m| m["id"] == model)
             .context("Model bu hesapta listelenmedi")?;
         let effort = args["effort"].as_str();
-        if matches!(provider, "codex" | "claude" | "copilot" | "gemini")
-            && effort.is_some_and(|value| {
-                ![
-                    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-                ]
-                .contains(&value)
-                    || !model_info["efforts"].as_array().is_some_and(|options| {
-                        options
-                            .iter()
-                            .any(|option| option["reasoningEffort"] == value)
-                    }) && model_info["defaultEffort"] != value
-            })
-        {
-            bail!("Düşünme seviyesi geçersiz");
-        }
+        validate_effort(model_info, &args["effort"])?;
         let live = core
             .terms
             .lock()
