@@ -17,6 +17,13 @@ function config() {
     const setting = name => JSON.parse(args.find(a => a.startsWith(name + "=")).slice(name.length + 1));
     return { instructions: setting("developer_instructions"), mcp: setting("mcp_servers.workflow.args") };
   }
+  if (provider === "gemini") {
+    const instructions = fs.readFileSync(path.join(arg("--include-directories"), "GEMINI.md"), "utf8");
+    const cfg = JSON.parse(fs.readFileSync(path.join(env.GEMINI_CLI_HOME, ".gemini", "settings.json"), "utf8"));
+    assert(env.WORKFLOW_GEMINI_LEASE);
+    return { instructions, mcp: cfg.mcpServers.workflow.args.map(a =>
+      a === "${WORKFLOW_GEMINI_LEASE}" ? env.WORKFLOW_GEMINI_LEASE : a) };
+  }
   const copilot = provider === "copilot";
   const file = copilot ? path.join(env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS.split(",").at(-1), "workflow.instructions.md")
     : arg("--append-system-prompt-file");
@@ -43,11 +50,12 @@ async function main() {
   const { instructions, mcp } = config();
   assert(instructions.includes("WORKFLOW_CLI") && instructions.includes("--rest connection_capabilities"));
   assert(instructions.includes("without waiting for the user to mention REST"));
-  for (const tool of ["browser_open","browser_read","browser_action","browser_assert"])
-    assert(instructions.includes(tool),"missing embedded browser instruction");
+  for (const tool of ["browser_open","browser_read","browser_action","browser_assert",
+    "session_catalog","read_context","read_files","request_work","read_result","report_result"])
+    assert(instructions.includes(tool),"missing fallback instruction");
   assert(command && env.WORKFLOW_REST_RUN && env.WORKFLOW_REST_ENDPOINT);
   publish("ready", true);
-  const deadline = Date.now() + 360000;
+  const deadline = Date.now() + 600000;
   const adapters = [];
   async function connect() {
       const adapter = cp.spawn(command, mcp, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });

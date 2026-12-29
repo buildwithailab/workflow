@@ -512,6 +512,9 @@ fn app_action(core: &Arc<Core>, action: &str, args: &Value) -> Result<Value> {
                 .iter()
                 .position(|j| j["id"] == jid)
                 .context("İstek bulunamadı")?;
+            if decision == "accept" {
+                mcp::check_job_link(&db, &db["jobs"][index])?;
+            }
             let job = &mut db["jobs"][index];
             if job["state"] != "pending" {
                 bail!("İstek durumu değişti")

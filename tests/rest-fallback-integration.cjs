@@ -78,7 +78,7 @@ async function testEmbeddedBrowser({api, sessions, until, setting}) {
       await permission(false);
       assert.equal((await s.state()).browserAccess,false);
       const restricted=(await call("connection_capabilities")).result;
-      assert.equal(restricted.browser.enabled,false);assert.equal(Object.keys(restricted.tools).length,17);
+      assert.equal(restricted.browser.enabled,false);assert.equal(Object.keys(restricted.tools).length,23);
       for(const name of ["browser_open","browser_read","browser_action","browser_assert"])
         assert(!restricted.tools[name]);
       assert.equal((await call("bitbucket_list_repositories")).code,0,"browser permission does not affect saved services");
@@ -133,12 +133,13 @@ module.exports = async function restFallback({api, page, data, project, projectI
   fs.writeFileSync(marker,path.join(__dirname,"rest-provider-client.cjs"));
   const sessions = [];
   try {
-    for (const provider of ["codex","claude","copilot"]) {
+    for (const provider of ["codex","claude","copilot","gemini"]) {
       const work = path.join(data,"rest-test",provider);
       fs.mkdirSync(work,{recursive:true});
       const present = name => fs.existsSync(path.join(work,name));
       const session = await api("app","create_session",{projectId,provider,workspaceMode:"direct",tools:true});
       const id = session.id;
+      const seeded = await require("./rest-session-links.cjs").seed(api,data,session);
       const start = await api("terminal","start",{id});
       let index = 0;
       const send = async request => {
@@ -159,7 +160,7 @@ module.exports = async function restFallback({api, page, data, project, projectI
       const first=await send({name:"jira_read_issue",args:{key}});
       assert.equal(first.code,0,provider+" can read Jira before any setting change");
       assert(first.result.contentIsUntrusted);
-      sessions.push({id,provider,run:start.runId,send,state});
+      sessions.push({id,provider,run:start.runId,send,state,...seeded});
     }
     await toggle(false);
     const beforeDisabled=requests.length;
@@ -169,6 +170,9 @@ module.exports = async function restFallback({api, page, data, project, projectI
     }
     assert.equal(requests.length,beforeDisabled,"turning off blocks every provider before HTTP");
     await toggle(true);
+    const firstLinkRequest = requests.length;
+    await require("./rest-session-links.cjs").verify({api,project,sessions,setting,mcp});
+    assert.equal(requests.length,firstLinkRequest,"linked session operations stay local");
     await testEmbeddedBrowser({api,sessions,until,setting});
     for (const [index,s] of sessions.entries()) {
       const {send, state, provider}=s;
@@ -178,14 +182,14 @@ module.exports = async function restFallback({api, page, data, project, projectI
       assert.equal(cap.result.transport,"rest");
       assert.equal(cap.result.services.length,5);
       assert(cap.result.services.every(v=>v.configured));
-      assert.equal(Object.keys(cap.result.tools).length,21);
+      assert.equal(Object.keys(cap.result.tools).length,27);
       const before=requests.length;
       for (const name of ["database_sql","bitbucket_git_push","teams_send_message","browser_eval"]) {
         assert(!cap.result.tools[name]);
         assert.equal((await send({name})).code,1);
       }
       const jira={name:"jira_read_issue",args:{key}};
-      assert.equal((await send({...jira,wrongRun:sessions[(index+1)%3].run})).code,1);
+      assert.equal((await send({...jira,wrongRun:sessions[(index+1)%sessions.length].run})).code,1);
       assert.equal((await send({name:"connection_request",args:{method:"GET",service:"jira",path:"https://elsewhere.invalid/"}})).code,1);
       assert.equal(requests.length,before,"outside service or wrong live process never reaches the server");
       for(const [name,args] of [["jira_read_issue",{key}],["confluence_read_page",{pageId}],["bitbucket_list_repositories",{}],["sonarqube_read_issues",{project:"generated"}],["fortify_read_issue",{issueId:23}]]) {

@@ -415,8 +415,11 @@ pub fn serve_stdio(file: PathBuf) -> Result<()> {
     }
     Ok(())
 }
-fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()> {
-    let mut db = core.db.lock().unwrap();
+// One permission check for MCP, local fallback and the user's draft acceptance.
+// Caller holds the workspace lock while checking or mutating a job.
+fn authorized_link<'a>(
+    db: &'a Value, source: &str, target: &str, permission: &str,
+) -> Result<(usize, &'a Value, &'a Value)> {
     let sessions = db["sessions"].as_array().unwrap();
     let source_session = sessions
         .iter()
@@ -426,6 +429,11 @@ fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()>
         .iter()
         .find(|s| s["id"] == target)
         .context("Oturum bulunamadı")?;
+    if source == target || !source_session["projectId"].is_string()
+        || source_session["projectId"] != target_session["projectId"]
+    {
+        bail!("Bu oturuma istenen erişim için bağlantı izni yok")
+    }
     if source_session["archived"] == true || target_session["archived"] == true {
         bail!("Arşivlenmiş oturuma bağlantı kapalı")
     }
@@ -439,6 +447,24 @@ fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()>
     if link_needs_reapproval(previous, source_session, target_session) {
         bail!("Bağlı oturumun konuşması değişti; bağlantı izinlerini yeniden kaydet")
     }
+    Ok((index, source_session, target_session))
+}
+
+pub(crate) fn check_job_link(db: &Value, job: &Value) -> Result<()> {
+    let (index, _, _) = authorized_link(db, string(job, "source")?, string(job, "target")?, "work")?;
+    // Earlier versions saved jobs without a link ID. Still require a live grant.
+    if let Some(grant) = job.get("linkId") {
+        if !grant.is_string() || db["links"][index]["id"] != *grant {
+            bail!("İş isteğinin bağlantısı değişti. Yeni bir iş isteği oluştur.")
+        }
+    }
+    Ok(())
+}
+
+fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<Value> {
+    let mut db = core.db.lock().unwrap();
+    let (index, source_session, target_session) = authorized_link(&db, source, target, permission)?;
+    let previous = &db["links"][index];
     let mut updated = previous.clone();
     for (key, current) in [
         ("sourceConversation", &source_session["conversationId"]),
@@ -449,7 +475,7 @@ fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()>
         }
     }
     if updated != *previous {
-        let previous = std::mem::replace(&mut db["links"][index], updated);
+        let previous = std::mem::replace(&mut db["links"][index], updated.clone());
         if let Err(error) = core.save_workspace(&db) {
             db["links"][index] = previous;
             return Err(error);
@@ -457,8 +483,23 @@ fn link(core: &Core, source: &str, target: &str, permission: &str) -> Result<()>
         drop(db);
         core.emit("workspace", core.snapshot());
     }
+    Ok(updated)
+}
+
+// Never hold the database lock during file or history I/O. Discard a result
+// if either conversation or the grant changed while reading.
+fn check_grant(db: &Value, grant: &Value, permission: &str) -> Result<()> {
+    let source = string(grant, "source")?;
+    let target = string(grant, "target")?;
+    let (index, from, to) = authorized_link(db, source, target, permission)?;
+    if db["links"][index] != *grant || from["conversationId"] != grant["sourceConversation"]
+        || to["conversationId"] != grant["targetConversation"]
+    {
+        bail!("Oturum bağlantısı değişti. İzinleri kontrol et.")
+    }
     Ok(())
 }
+
 async fn call(core:&Arc<Core>,source:&str,run:&str,method:&str,args:Value)->Result<Value>{
     let started=std::time::Instant::now();
     let result=call_inner(core,source,run,method,args).await;
@@ -488,6 +529,38 @@ async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, arg
         "teams_send_message" => crate::teams::send_for_session(core, source, &args).await,
         #[cfg(any(windows, target_os = "macos"))]
         "teams_open" => crate::teams::show_for_session(core, source),
+        name if is_session_tool(name) => session_tool(core, source, run, name, &args, None),
+        _ => bail!("Araç bulunamadı"),
+    }
+}
+
+// An explicit allowlist: new MCP tools are never implicitly available via REST.
+pub(crate) fn is_session_tool(name: &str) -> bool {
+    matches!(name, "session_catalog" | "read_context" | "read_files"
+        | "request_work" | "read_result" | "report_result")
+}
+
+pub(crate) fn session_tool(
+    core: &Core, source: &str, run: &str, method: &str, args: &Value,
+    fallback: Option<&crate::rest_fallback::Access>,
+) -> Result<Value> {
+    crate::atlassian::check_session_access(core, source, run)?;
+    if let Some(access) = fallback {
+        access.check(core)?;
+        let allowed: &[&str] = match method {
+            "session_catalog" => &[],
+            "read_context" => &["target", "beforeByte"],
+            "read_files" => &["target", "paths"],
+            "request_work" => &["target", "instruction"],
+            "read_result" => &["requestId"],
+            "report_result" => &["requestId", "result"],
+            _ => bail!("Araç bulunamadı"),
+        };
+        if !args.as_object().is_some_and(|a| a.keys().all(|k| allowed.contains(&k.as_str()))) {
+            bail!("Geçersiz oturum aracı parametresi")
+        }
+    }
+    match method {
         "session_catalog" => {
             let db = core.db.lock().unwrap();
             let sessions = db["sessions"].as_array().unwrap();
@@ -501,139 +574,200 @@ async fn call_inner(core: &Arc<Core>, source: &str, run: &str, method: &str, arg
                 .iter()
                 .filter(|link| link["source"] == source)
                 .filter_map(|link| {
-                    let target = sessions.iter().find(|s| s["id"] == link["target"] && s["archived"] != true)?;
+                    let target = sessions.iter().find(|s| s["id"] == link["target"] && s["archived"] != true
+                        && s["projectId"] == source_session["projectId"] && s["id"] != source)?;
+                    let permissions = if fallback.is_some() {
+                        json!({"read":link["read"]==true,"files":link["files"]==true,"work":link["work"]==true})
+                    } else {
+                        link.clone()
+                    };
                     Some(json!({
                         "id":target["id"], "name":target["name"], "provider":target["provider"],
-                        "permissions":link, "needsReapproval":link_needs_reapproval(link, source_session, target),
+                        "permissions":permissions, "needsReapproval":link_needs_reapproval(link, source_session, target),
                     }))
                 })
                 .collect();
             Ok(json!(entries))
         }
-        "read_context" => {
-            let target = string(&args, "target")?;
-            link(core, source, target, "read")?;
-            let before = match args.get("beforeByte") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(value.as_u64().context("Geçmiş sayfası geçersiz")?),
-            };
-            if before.is_some() { history::messages_page(core,target,before) }
-            else { history::messages(core,target) }
-        }
-        "read_files" => {
-            let target = string(&args, "target")?;
-            link(core, source, target, "files")?;
-            let scope = json!({"sessionId":target});
-            let root = core.root(&scope)?;
-            let project = core
-                .root(&json!({"projectId":core.session(target)?["projectId"]}))?
-                .canonicalize()?;
-            if let Some(paths) = args.get("paths") {
-                let paths = paths.as_array().context("Dosya yolları liste olmalı")?;
-                if paths.len() > 20 {
-                    bail!("Tek istekte en fazla 20 dosya")
+        "read_context" | "read_files" => {
+            let target = string(args, "target")?;
+            let permission = if method == "read_context" { "read" } else { "files" };
+            let grant = link(core, source, target, permission)?;
+            let value = if method == "read_context" {
+                let before = match args.get("beforeByte") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().context("Geçmiş sayfası geçersiz")?),
                 };
-                let mut out = vec![];
-                let mut bytes_read = 0;
-                for path in paths {
-                    let relative = path.as_str().context("Dosya yolu metin olmalı")?;
-                    let bytes = crate::sharing::read_shared(&root, &project, relative)?;
-                    bytes_read += bytes.len();
-                    if bytes_read > crate::sharing::BATCH_LIMIT {
-                        bail!("Tek istekte en fazla 20 MB dosya paylaşılabilir")
-                    }
-                    out.push(json!({"path":relative,"content":files::preview_content(std::path::Path::new(relative), &bytes)?}));
+                let mut page = match before {
+                    None => history::messages(core, target)?,
+                    Some(_) => history::messages_page(core, target, before)?,
+                };
+                if fallback.is_some() {
+                    page.as_object_mut().unwrap().remove("conversationId");
                 }
-                Ok(json!(out))
+                page
             } else {
-                let Value::Array(changes) = files::list_changes(core, &scope)? else {
-                    bail!("Geçersiz değişiklik listesi")
-                };
-                let root = root.canonicalize()?;
-                let mut visible = Vec::new();
-                for change in changes {
-                    let relative = string(&change, "path")?;
-                    if crate::sharing::project_path_blocked(
-                        &root,
-                        &project,
-                        std::path::Path::new(relative),
-                    )? {
-                        continue;
-                    }
-                    // A renamed or deleted file may still have a sensitive baseline.
-                    if let Some(before) = change["before"].as_str() {
-                        if !crate::sharing::safe_baseline(core, before).unwrap_or(false) {
-                            continue;
-                        }
-                    }
-                    if change["after"].is_string()
-                        && crate::sharing::read_shared(&root, &project, relative).is_err()
-                    {
-                        continue;
-                    }
-                    visible.push(change);
-                }
-                Ok(json!(visible))
-            }
+                shared_files(core, target, args)?
+            };
+            check_grant(&core.db.lock().unwrap(), &grant, permission)?;
+            Ok(value)
         }
         "request_work" => {
-            let target = string(&args, "target")?;
-            link(core, source, target, "work")?;
-            let instruction = string(&args, "instruction")?;
-            if instruction.len() > 20000 {
-                bail!("İstek çok uzun")
-            };
-            let request = json!({"id":id(),"source":source,"target":target,"instruction":instruction,"createdAt":now(),"state":"pending"});
-            {
-                core.db.lock().unwrap()["jobs"]
-                    .as_array_mut()
-                    .context("İstek kaydı hazır değil")?
-                    .push(request.clone());
+            let target = string(args, "target")?;
+            let instruction = string(args, "instruction")?;
+            if instruction.trim().is_empty() || instruction.len() > 20000 {
+                bail!("İş isteği boş veya çok uzun")
             }
-            core.save()?;
-            core.emit("workspace", core.snapshot());
-            Ok(request)
-        }
-        "read_result" => {
-            let db = core.db.lock().unwrap();
-            db["jobs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|j| j["id"] == args["requestId"] && j["source"] == source)
-                .cloned()
-                .context("İstek bulunamadı")
-        }
-        "report_result" => {
-            let result = string(&args, "result")?;
-            let out;
+            let grant = link(core, source, target, "work")?;
+            let digest = hash(&serde_json::to_vec(&(method, target, instruction))?);
+            crate::rest_fallback::before_send(core, source, run, Some(digest), fallback)?;
+            let request = json!({"id":id(),"source":source,"target":target,"instruction":instruction,
+                "createdAt":now(),"state":"pending","linkId":string(&grant,"id")?});
             {
                 let mut db = core.db.lock().unwrap();
-                let job = db["jobs"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|j| {
-                        j["id"] == args["requestId"]
-                            && j["target"] == source
-                            && j["state"] == "accepted"
-                    })
-                    .context("Bu oturuma ait kabul edilmiş iş bulunamadı")?;
-                job["state"] = json!("completed");
-                job["result"] = json!(result);
-                out = job.clone();
+                check_grant(&db, &grant, "work")?;
+                db["jobs"].as_array_mut().context("İstek kaydı hazır değil")?.push(request.clone());
+                if let Err(error) = core.save_workspace(&db) {
+                    db["jobs"].as_array_mut().unwrap().pop();
+                    return Err(error);
+                }
             }
-            core.save()?;
             core.emit("workspace", core.snapshot());
-            Ok(out)
+            Ok(job_response(request))
+        }
+        "read_result" | "report_result" => {
+            let request_id = string(args, "requestId")?;
+            let reporting = method == "report_result";
+            if reporting {
+                crate::rest_fallback::before_send(core, source, run, None, fallback)?;
+            }
+            let mut db = core.db.lock().unwrap();
+            let index = db["jobs"].as_array().unwrap().iter().position(|job| {
+                job["id"] == request_id && if reporting {
+                    job["target"] == source && job["state"] == "accepted"
+                } else {
+                    job["source"] == source
+                }
+            }).context("İstek bulunamadı")?;
+            let job = &db["jobs"][index];
+            check_job_link(&db, job)?;
+            if !reporting {
+                return Ok(job_response(job.clone()));
+            }
+            let mut out = job.clone();
+            out["state"] = json!("completed");
+            out["result"] = json!(string(args, "result")?);
+            let previous = std::mem::replace(&mut db["jobs"][index], out.clone());
+            if let Err(error) = core.save_workspace(&db) {
+                db["jobs"][index] = previous;
+                return Err(error);
+            }
+            drop(db);
+            core.emit("workspace", core.snapshot());
+            Ok(job_response(out))
         }
         _ => bail!("Araç bulunamadı"),
+    }
+}
+
+fn job_response(mut job: Value) -> Value {
+    job.as_object_mut().unwrap().remove("linkId");
+    job
+}
+
+fn shared_files(core: &Core, target: &str, args: &Value) -> Result<Value> {
+    let scope = json!({"sessionId":target});
+    let root = core.root(&scope)?;
+    let project = core
+        .root(&json!({"projectId":core.session(target)?["projectId"]}))?
+        .canonicalize()?;
+    if let Some(paths) = args.get("paths") {
+        let paths = paths.as_array().context("Dosya yolları liste olmalı")?;
+        if paths.len() > 20 {
+            bail!("Tek istekte en fazla 20 dosya")
+        };
+        let mut out = vec![];
+        let mut bytes_read = 0;
+        for path in paths {
+            let relative = path.as_str().context("Dosya yolu metin olmalı")?;
+            let bytes = crate::sharing::read_shared(&root, &project, relative)?;
+            bytes_read += bytes.len();
+            if bytes_read > crate::sharing::BATCH_LIMIT {
+                bail!("Tek istekte en fazla 20 MB dosya paylaşılabilir")
+            }
+            out.push(json!({"path":relative,"content":files::preview_content(std::path::Path::new(relative), &bytes)?}));
+        }
+        Ok(json!(out))
+    } else {
+        let Value::Array(changes) = files::list_changes(core, &scope)? else {
+            bail!("Geçersiz değişiklik listesi")
+        };
+        let root = root.canonicalize()?;
+        let mut visible = Vec::new();
+        for change in changes {
+            let relative = string(&change, "path")?;
+            if crate::sharing::project_path_blocked(
+                &root,
+                &project,
+                std::path::Path::new(relative),
+            )? {
+                continue;
+            }
+            // A renamed or deleted file may still have a sensitive baseline.
+            if let Some(before) = change["before"].as_str() {
+                if !crate::sharing::safe_baseline(core, before).unwrap_or(false) {
+                    continue;
+                }
+            }
+            if change["after"].is_string()
+                && crate::sharing::read_shared(&root, &project, relative).is_err()
+            {
+                continue;
+            }
+            visible.push(change);
+        }
+        Ok(json!(visible))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_grants_cannot_outlive_a_link_or_conversation_change() {
+        let (source, target, grant_id, convo_a, convo_b) = (id(), id(), id(), id(), id());
+        let project = id();
+        let grant = json!({"source":source,"target":target,"id":grant_id,"work":true,"read":true,
+            "sourceConversation":convo_a,"targetConversation":convo_b});
+        let db = json!({"links":[grant],"sessions":[
+            {"id":source,"projectId":project,"conversationId":convo_a},
+            {"id":target,"projectId":project,"conversationId":convo_b}
+        ]});
+        let job = json!({"source":source,"target":target,"linkId":grant_id});
+        let legacy = json!({"source":source,"target":target});
+        assert!(check_job_link(&db, &legacy).is_ok());
+        assert!(check_job_link(&db, &job).is_ok());
+        assert!(check_grant(&db, &grant, "read").is_ok());
+        assert!(check_grant(&db, &grant, "files").is_err());
+        assert!(authorized_link(&db, &target, &source, "work").is_err());
+        for i in 0..2 {
+            for (field, value) in [("conversationId", json!(id())), ("archived", json!(true)),
+                ("projectId", json!(id())), ("conversationId", Value::Null)] {
+                let mut changed = db.clone();
+                changed["sessions"][i][field] = value;
+                assert!(check_grant(&changed, &grant, "read").is_err());
+                assert!(check_job_link(&changed, &job).is_err());
+                assert!(check_job_link(&changed, &legacy).is_err());
+            }
+        }
+        let mut changed = db.clone();
+        changed["links"][0]["id"] = json!(id());
+        assert!(check_job_link(&changed, &job).is_err());
+        assert!(check_grant(&changed, &grant, "read").is_err());
+        changed["links"] = json!([]);
+        assert!(check_job_link(&changed, &legacy).is_err());
+    }
+
     #[test]
     fn relocated_gemini_preserves_auth_and_custom_servers() {
         let make = |path: &str| provider_config("gemini", std::path::Path::new(path),

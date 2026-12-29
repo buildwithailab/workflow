@@ -642,6 +642,7 @@ function bindListSearch(control, refresh) {
     }
   };
 }
+const linkPreview = createSessionLinkPreview($("#project-sessions"));
 const sessionSearch = $("#session-search"), filteredCollapsed = new Set();
 bindListSearch(sessionSearch, () => {
   filteredCollapsed.clear();
@@ -702,6 +703,7 @@ function renderSessionList() {
   const root = $("#project-sessions");
   const focused = root.contains(document.activeElement) ? document.activeElement : null;
   const hasProject = !!project();
+  if (!hasProject || sessionSearch.dataset.projectId !== projectId) linkPreview.close();
   if (sessionSearch.dataset.projectId !== (projectId || "")) {
     sessionSearch.dataset.projectId = projectId || "";
     sessionSearch.value = "";
@@ -727,26 +729,20 @@ function renderSessionList() {
     groups.push({ folder, key, entries, expanded, total:members.length });
   }
   const groupIndex = workspaceIndex().byProject.get(projectId);
-  const links = groupIndex ? (groupIndex.linkGroups ??= sessionLinkGroups(groupIndex.sessions, db.links)) : new Map();
+  const links = linkPreview.visible && groupIndex ? (groupIndex.linkGroups ??= sessionLinkGroups(groupIndex.sessions, db.links)) : new Map();
   const sidebarKey = s => [...rowKey(s), links.get(s.id)];
   const signature = JSON.stringify([projectId,folderId,!!query,groups.map(g =>
     [g.key,g.folder.label,g.total,g.entries.length,g.expanded,g.expanded && g.entries.map(sidebarKey)])]);
-  if (refreshSessionButtons(root, signature, false)) return;
+  if (refreshSessionButtons(root, signature, false)) {
+    linkPreview.refresh();
+    return;
+  }
   if (workspaceMenuAnchor && root.contains(workspaceMenuAnchor)) workspaceMenu.hidePopover();
   const entry = (s) => {
     const b = button("", () => selectSession(s.id), "session-entry" + (s.id === focusId ? " active" : ""), s.name);
     b.dataset.sessionId = s.id;
     b.setAttribute("aria-pressed", String(s.id === focusId));
     const group = links.get(s.id);
-    if (group) {
-      const badge = el("span", "session-link-group", group.label);
-      badge.dataset.tone = group.color;
-      badge.title = tr("Bağlantı grubu {group} · {count} oturum", {group:group.label, count:group.count});
-      badge.setAttribute("role", "img");
-      badge.setAttribute("aria-label", badge.title);
-      b.title = s.name + " · " + badge.title;
-      b.append(badge);
-    }
     b.append(
       el("span", "provider-icon " + s.provider, icons[s.provider]),
       el("span", "name", s.name),
@@ -756,6 +752,7 @@ function renderSessionList() {
     const row = el("div", "session-entry-row");
     const options = workspaceMenuButton(tr("Oturum seçenekleri"), () => sessionMenu(s.id), "icon quiet session-entry-options");
     options.dataset.sessionOptions = s.id;
+    if (group) row.append(linkPreview.badge(s, group));
     row.append(b, options);
     return row;
   };
@@ -800,11 +797,13 @@ function renderSessionList() {
   if (query && !groups.length) root.append(el("p", "help", tr("Klasör veya oturum bulunamadı.")));
   root.rowsKey = signature;
   root.sessionButtons = root.querySelectorAll(".session-entry");
+  linkPreview.refresh(true);
   if (focused) {
-    const { sessionId, sessionOptions, folderId, folderMenu } = focused.dataset;
+    const { sessionId, sessionOptions, folderId, folderMenu, linkSession } = focused.dataset;
     [...root.querySelectorAll("button")].find((b) =>
       (sessionId !== undefined && b.dataset.sessionId === sessionId) ||
       (sessionOptions !== undefined && b.dataset.sessionOptions === sessionOptions) ||
+      (linkSession !== undefined && b.dataset.linkSession === linkSession) ||
       (folderId !== undefined && b.dataset.folderId === folderId) ||
       (folderMenu !== undefined && b.dataset.folderMenu === folderMenu),
     )?.focus({ preventScroll: true });
@@ -2804,8 +2803,8 @@ async function showWorkflowTools(s) {
       off: "REST yedeği kapalı. Ayarlar → Bağlantılar bölümünden açabilirsin.",
       standby: "MCP etkin. REST yedeği beklemede.",
       available: status.browserAccess
-        ? "MCP bağlantısı yok. Yerel komutla kayıtlı servislere ve bu oturumun dahili tarayıcısına erişilebilir. Sağlayıcı komut onayı isteyebilir."
-        : "MCP bağlantısı yok. Kayıtlı servisler için REST komutu kullanılabilir. Dahili tarayıcıda ajan erişimi kapalı.",
+        ? "MCP bağlantısı yok. Yerel komutla kayıtlı servislere, izin verilen oturumlara ve dahili tarayıcıya erişilebilir. Sağlayıcı komut onayı isteyebilir."
+        : "MCP bağlantısı yok. REST komutu kayıtlı servisler ve izin verilen oturumlar için kullanılabilir. Dahili tarayıcıda ajan erişimi kapalı.",
       unavailable: "REST bağlantı durumu doğrulanamadı."
     }[status.restFallback];
     if (rest) details.push(el("p","help",tr(rest)));
@@ -3509,7 +3508,14 @@ function openAppearance(back = null) {
     };
     box.append(label);
   }
-  modal(tr("Görünüm"), [box, note],undefined,undefined,back);
+  const links = check(tr("Sol menüde oturum bağlantılarını göster"), linkPreview.visible);
+  links.input.id = "show-session-links";
+  links.input.onchange = () => {
+    if (!linkPreview.setVisible(links.input.checked))
+      note.textContent = tr("Görünüm değişti ancak tercih kaydedilemedi. Uygulamayı yeniden açınca tekrar seçmen gerekebilir.");
+    renderSessionList();
+  };
+  modal(tr("Görünüm"), [box, links.label, note],undefined,undefined,back);
   $("#dialog-footer button").textContent = tr("Kapat");
   const refresh = () => {
     for (const input of box.querySelectorAll("input")) input.checked = input.value === workflowTheme.getPreference();

@@ -1,4 +1,4 @@
-//! Process-bound service and embedded browser commands without a live Workflow MCP.
+//! Process-bound service, linked-session and embedded browser commands without a live Workflow MCP.
 //! The helper never opens a profile, reads a lease or handles a service credential.
 use crate::{atlassian, browser, core::*, git_push::channel, terminal::LiveTerminal};
 use anyhow::{bail, Context, Result};
@@ -333,6 +333,7 @@ pub(crate) fn before_send(
 fn supported(name: &str) -> bool {
     matches!(name, "connection_capabilities" | "connection_request")
         || crate::connections::is_service_read(name)
+        || crate::mcp::is_session_tool(name)
         || browser::agent_method(name).is_some()
 }
 
@@ -391,6 +392,10 @@ fn execute(core: &Arc<Core>, peer: u32, request: &Value) -> Result<Value> {
                 "browser":{"enabled":enabled,"mode":"embedded"},"transport":"rest",
                 "credentialsExportSupported":false,"writesRequireUserRequest":true})
         }
+        name if crate::mcp::is_session_tool(name) => {
+            // Source and run always come from the authenticated process, never stdin.
+            crate::mcp::session_tool(core, sid, run, name, args, Some(&access))?
+        }
         "connection_request" => atlassian::request_tool(core, sid, run, args, Some(&access))?,
         name if browser::agent_method(name).is_some() => browser_tool(core, &access, name, args)?,
         _ => atlassian::tool(core, sid, run, name, args, Some(&access))?,
@@ -401,6 +406,17 @@ fn execute(core: &Arc<Core>, peer: u32, request: &Value) -> Result<Value> {
 
 fn serve(core: &Arc<Core>, peer: u32, request: Value, mut stream: channel::Stream) -> Result<()> {
     let result = match execute(core, peer, &request) {
+        Ok(value) if request["name"].as_str().is_some_and(crate::mcp::is_session_tool) => {
+            // Retain MCP array/object shapes. Flag all peer text as data, including names.
+            let reply = json!({"result":value,"contentIsUntrusted":true});
+            let bytes = serde_json::to_vec(&reply)?;
+            if bytes.len() < (8 * LIMIT) as usize {
+                stream.write_all(&bytes)?;
+                stream.write_all(b"\n")?;
+                return Ok(());
+            }
+            json!({"error":"Session response too large. Request fewer files or a smaller result.","automaticRetry":false})
+        }
         Ok(value) => json!({"result":value}),
         Err(e) => json!({"error":e.to_string(),"automaticRetry":false}),
     };
@@ -500,7 +516,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                 json!({"error":message,"automaticRetry":false})
             }),
         _ => {
-            json!({"error":"Pipe one UTF-8 JSON object to --rest connection_capabilities or a listed service or embedded browser tool."})
+            json!({"error":"Pipe one UTF-8 JSON object to --rest connection_capabilities or a listed service, linked session or embedded browser tool.","automaticRetry":false})
         }
     };
     let success = result.get("result").is_some() && result["result"]["success"] != false
@@ -527,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_limited_to_saved_services_and_permitted_embedded_browser_tools() {
+    fn commands_are_limited_to_saved_services_linked_sessions_and_embedded_browser_tools() {
         let catalog = crate::mcp::tools();
         let count = catalog
             .as_array()
@@ -535,11 +551,15 @@ mod tests {
             .iter()
             .filter(|t| supported(t["name"].as_str().unwrap()))
             .count();
-        assert_eq!(count, 21);
+        assert_eq!(count, 27);
         let enabled = schemas(true);
         let disabled = schemas(false);
-        assert_eq!(enabled.len(), 21);
-        assert_eq!(disabled.len(), 17);
+        assert_eq!(enabled.len(), 27);
+        assert_eq!(disabled.len(), 23);
+        for name in ["session_catalog", "read_context", "read_files", "request_work", "read_result", "report_result"] {
+            assert!(enabled.contains_key(name));
+            assert_eq!(enabled[name], disabled[name]);
+        }
         for name in ["browser_open", "browser_read", "browser_action", "browser_assert"] {
             assert!(enabled.contains_key(name));
             assert!(!disabled.contains_key(name));
@@ -554,7 +574,7 @@ mod tests {
             "browser_external",
             "browser_eval",
             "browser_close",
-            "read_files",
+            "accept_work",
             "verification_request",
             "jira_unknown",
         ] {
